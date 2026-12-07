@@ -25,8 +25,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            artifact_name: release-windows-x86_64
           - os: ubuntu-latest
             artifact_name: release-linux-x86_64
           - os: macos-latest
@@ -60,19 +58,6 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --release --bin robs --bin robs-setup
-
-      - name: Package Windows release (.exe & .zip)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path staging, dist | Out-Null
-          Copy-Item target/release/robs.exe staging/robs.exe
-          Copy-Item target/release/robs-setup.exe staging/robs-setup.exe
-          Copy-Item target/release/robs.exe dist/robs-windows-x86_64.exe
-          Copy-Item target/release/robs-setup.exe dist/robs-setup-windows-x86_64.exe
-          Copy-Item README.md staging/
-          Copy-Item -Recurse docs staging/docs
-          Compress-Archive -Path staging/* -DestinationPath "dist/robs-windows-x86_64.zip" -Force
 
       - name: Package Linux release (.deb & .tar.gz)
         if: runner.os == 'Linux'
