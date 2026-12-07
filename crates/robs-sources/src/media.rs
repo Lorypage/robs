@@ -61,6 +61,7 @@ pub struct MediaSource {
     width: u32,
     height: u32,
     generation: u64,
+    last_preview_key: Option<(u32, u32, MediaState, usize)>,
     external_frame: Option<VideoFrameRgba>,
     preview_frame: Option<VideoFrameRgba>,
 }
@@ -85,6 +86,7 @@ impl MediaSource {
             width: DEFAULT_PREVIEW_WIDTH,
             height: DEFAULT_PREVIEW_HEIGHT,
             generation: 0,
+            last_preview_key: None,
             external_frame: None,
             preview_frame: None,
         }
@@ -290,12 +292,21 @@ impl MediaSource {
     }
 
     fn render_preview_frame(&mut self) {
-        self.generation = self.generation.saturating_add(1);
         let progress = if self.duration_ms > 0 {
             (self.cursor_frac_ms / self.duration_ms as f64).clamp(0.0, 1.0)
         } else {
             0.0
         };
+        let w = self.width as usize;
+        let margin_x = (w / 16).min(w / 4);
+        let bar_w = w.saturating_sub(margin_x).saturating_sub(margin_x);
+        let filled_w = ((progress * bar_w as f64).round() as usize).min(bar_w);
+        let key = (self.width, self.height, self.state, filled_w);
+        if self.preview_frame.is_some() && self.last_preview_key == Some(key) {
+            return;
+        }
+        self.last_preview_key = Some(key);
+        self.generation = self.generation.saturating_add(1);
         let data = render_media_preview(self.width, self.height, self.state, progress);
         self.preview_frame = Some(VideoFrameRgba {
             width: self.width,
@@ -491,6 +502,7 @@ impl SourceRuntime for MediaSource {
             self.cursor_ms = 0;
             self.cursor_frac_ms = 0.0;
             self.preview_frame = None;
+            self.last_preview_key = None;
             self.external_frame = None;
         }
     }
