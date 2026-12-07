@@ -5,10 +5,14 @@ members = [
     "crates/robs-audio",
     "crates/robs-gpu",
     "crates/robs-sources",
+    "crates/robs-capture",
+    "crates/robs-media",
+    "crates/robs-websocket",
+    "crates/robs-migrate",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
 repository = "https://github.com/robs-foundation/robs"
@@ -21,6 +25,10 @@ robs-core = { path = "crates/robs-core" }
 robs-audio = { path = "crates/robs-audio" }
 robs-gpu = { path = "crates/robs-gpu" }
 robs-sources = { path = "crates/robs-sources" }
+robs-capture = { path = "crates/robs-capture" }
+robs-media = { path = "crates/robs-media" }
+robs-websocket = { path = "crates/robs-websocket" }
+robs-migrate = { path = "crates/robs-migrate" }
 
 # Core utilities
 bitflags = { version = "2.9", features = ["serde"] }
@@ -34,6 +42,7 @@ tracing = "0.1"
 uuid = { version = "1.16", features = ["v4", "serde"] }
 crossbeam-channel = "0.5"
 bytemuck = { version = "1.25", features = ["derive"] }
+dirs = "6.0"
 
 # GPU & graphics (pinned to match egui-wgpu 0.38)
 wgpu = "30.0"
@@ -44,3 +53,13 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 gif = "0.14"
 ab_glyph = "0.2"
 fontdb = "0.24"
+
+# Audio I/O & platform capture
+cpal = "0.16"
+
+# Async, networking & crypto (WebSocket v5)
+tokio = { version = "1.45", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+sha2 = "0.10"
+base64 = "0.22"

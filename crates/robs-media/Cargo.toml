@@ -1,0 +1,17 @@
+[package]
+name = "robs-media"
+description = "Clean-room packet interleaver, Hybrid Fragmented MP4/MOV & FLV muxers, pure-Rust RTMP streamer, Replay Buffer, services, and encoders for ROBS."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+robs-core.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
