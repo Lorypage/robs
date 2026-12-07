@@ -1,13 +1,14 @@
-//! OBS-compatible Scenes dock supporting List Mode, Grid Mode, inline rename,
-//! context menu actions, and scene reordering.
+//! OBS Studio 28+ Yami Scenes dock supporting List Mode, Grid Mode, inline rename,
+//! right-click context menu actions, and scene reordering.
 
 use egui::{
-    Align, Button, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Sense,
-    Stroke, StrokeKind, TextEdit, Vec2,
+    Button, Color32, CornerRadius, FontId, Frame, Key, Margin, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, TextEdit, Vec2,
+    text::{LayoutJob, TextFormat, TextWrapping},
 };
 use robs_core::SceneId;
 
-use crate::icons::{Icon, icon_button};
+use crate::icons::{Icon, flat_icon_button};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 use crate::theme;
@@ -15,8 +16,14 @@ use crate::theme;
 /// Fixed height reserved for the pinned bottom toolbar panel in the Scenes dock.
 const TOOLBAR_HEIGHT: f32 = 28.0;
 
+/// Uniform height in logical pixels for each scene list row (OBS Yami standard).
+const SCENE_ROW_HEIGHT: f32 = 26.0;
+
 /// Minimum width per tile when laying out scenes in Grid Mode.
 const GRID_MIN_TILE_WIDTH: f32 = 96.0;
+
+/// Crisp light-grey text color for unselected scene rows (`#E6E8EE`).
+const TEXT_UNSELECTED: Color32 = Color32::from_rgb(0xE6, 0xE8, 0xEE);
 
 /// Computes a unique scene name based on `base` that does not collide with `existing`.
 ///
@@ -71,12 +78,13 @@ enum SceneAction {
     ToggleGridMode,
 }
 
-/// Renders the OBS-style Scenes dock.
+/// Renders the OBS Studio Yami Scenes dock.
 ///
-/// Supports both **List Mode** and **Grid Mode** (`engine.global.ui.scenes_grid_mode`),
-/// single-click scene switching (`set_preview_scene` in Studio Mode, `set_program_scene`
-/// otherwise), inline renaming via `ui_state.rename_scene_target`, right-click context
-/// menus, and a pinned bottom toolbar (`+`, `-`, `Up`, `Down`, List/Grid toggle).
+/// Supports both **List Mode** and **Grid Mode** (`engine.global.ui.scenes_grid_mode`,
+/// toggled via right-click context menu or View menu), single-click scene switching
+/// (`set_preview_scene` in Studio Mode, `set_program_scene` otherwise), inline renaming
+/// via `ui_state.rename_scene_target`, and a fixed `28px` flat bottom toolbar
+/// (`Plus`, `Trash`, `ArrowUp`, `ArrowDown`).
 pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiState) {
     let snap = {
         let engine = runtime.engine.read();
@@ -103,41 +111,39 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
     let rename_focus_id = ui.scope_id().with("scene_inline_rename_needs_focus");
     let mut action: Option<SceneAction> = None;
 
-    // Pinned bottom toolbar: +, -, Up, Down, List/Grid toggle.
+    // Pinned 28px flat bottom toolbar: Plus, Trash, ArrowUp, ArrowDown.
     egui::Panel::bottom("robs_scenes_toolbar")
         .exact_size(TOOLBAR_HEIGHT)
         .resizable(false)
+        .show_separator_line(true)
         .frame(
             Frame::new()
                 .fill(theme::BG_BASE)
-                .inner_margin(Margin {
-                    left: 0,
-                    right: 0,
-                    top: 4,
-                    bottom: 2,
-                }),
+                .inner_margin(Margin::symmetric(4, 2)),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
                 let btn_size = Vec2::new(24.0, 22.0);
 
-                if icon_button(ui, btn_size, Icon::Plus, theme::TEXT, "Add Scene").clicked() {
+                if flat_icon_button(ui, btn_size, Icon::Plus, TEXT_UNSELECTED, "Add Scene")
+                    .clicked()
+                {
                     action = Some(SceneAction::Create);
                 }
 
                 let can_remove = active_scene_id.is_some() && snap.scenes.len() > 1;
                 let remove_tint = if can_remove {
-                    theme::TEXT
+                    TEXT_UNSELECTED
                 } else {
                     theme::TEXT_MUTED
                 };
                 if ui
                     .add_enabled_ui(can_remove, |ui| {
-                        icon_button(
+                        flat_icon_button(
                             ui,
                             btn_size,
-                            Icon::Minus,
+                            Icon::Trash,
                             remove_tint,
                             "Remove Selected Scene",
                         )
@@ -155,13 +161,13 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
 
                 let can_up = active_idx.is_some_and(|idx| idx > 0);
                 let up_tint = if can_up {
-                    theme::TEXT
+                    TEXT_UNSELECTED
                 } else {
                     theme::TEXT_MUTED
                 };
                 if ui
                     .add_enabled_ui(can_up, |ui| {
-                        icon_button(ui, btn_size, Icon::ArrowUp, up_tint, "Move Scene Up")
+                        flat_icon_button(ui, btn_size, Icon::ArrowUp, up_tint, "Move Scene Up")
                     })
                     .inner
                     .clicked()
@@ -173,13 +179,19 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
 
                 let can_down = active_idx.is_some_and(|idx| idx + 1 < snap.scenes.len());
                 let down_tint = if can_down {
-                    theme::TEXT
+                    TEXT_UNSELECTED
                 } else {
                     theme::TEXT_MUTED
                 };
                 if ui
                     .add_enabled_ui(can_down, |ui| {
-                        icon_button(ui, btn_size, Icon::ArrowDown, down_tint, "Move Scene Down")
+                        flat_icon_button(
+                            ui,
+                            btn_size,
+                            Icon::ArrowDown,
+                            down_tint,
+                            "Move Scene Down",
+                        )
                     })
                     .inner
                     .clicked()
@@ -188,17 +200,6 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                         action = Some(SceneAction::MoveDown(id));
                     }
                 }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (mode_icon, mode_tip) = if snap.grid_mode {
-                        (Icon::List, "Switch to List Mode")
-                    } else {
-                        (Icon::Grid, "Switch to Grid Mode")
-                    };
-                    if icon_button(ui, btn_size, mode_icon, theme::TEXT, mode_tip).clicked() {
-                        action = Some(SceneAction::ToggleGridMode);
-                    }
-                });
             });
         });
 
@@ -237,7 +238,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
     }
 }
 
-/// Renders scenes in OBS's vertical list view.
+/// Renders scenes in OBS's vertical list view with `26px` rows and `#284CB8` selection.
 fn render_list_mode(
     ui: &mut egui::Ui,
     snap: &ScenesSnapshot,
@@ -246,7 +247,9 @@ fn render_list_mode(
     rename_focus_id: egui::Id,
     action: &mut Option<SceneAction>,
 ) {
+    ui.spacing_mut().item_spacing.y = 2.0;
     let scene_count = snap.scenes.len();
+
     for (idx, (scene_id, name)) in snap.scenes.iter().enumerate() {
         let is_active = active_scene_id == Some(*scene_id);
         let is_program_in_studio = snap.studio_mode && snap.program_scene == Some(*scene_id);
@@ -260,42 +263,46 @@ fn render_list_mode(
             continue;
         }
 
-        let desired_size = Vec2::new((ui.available_width() - 2.0).max(40.0), 24.0);
+        let desired_size = Vec2::new((ui.available_width() - 2.0).max(40.0), SCENE_ROW_HEIGHT);
         let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
 
-        let bg = if is_active {
-            theme::PRIMARY
-        } else if response.hovered() {
-            theme::BUTTON_HOVER
-        } else {
-            Color32::TRANSPARENT
-        };
+        if ui.is_rect_visible(rect) {
+            let bg = if is_active {
+                theme::PRIMARY
+            } else if response.hovered() {
+                theme::BUTTON_HOVER
+            } else {
+                Color32::TRANSPARENT
+            };
 
-        if bg != Color32::TRANSPARENT {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(3), bg);
+            if bg != Color32::TRANSPARENT {
+                ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+            }
+
+            let text_color = if is_active {
+                theme::TEXT
+            } else {
+                TEXT_UNSELECTED
+            };
+
+            let mut text_x = rect.min.x + 8.0;
+            if is_program_in_studio {
+                let dot_center = egui::pos2(rect.min.x + 10.0, rect.center().y);
+                ui.painter().circle_filled(dot_center, 3.5, theme::GREEN);
+                text_x += 10.0;
+            }
+
+            let max_text_w = (rect.max.x - text_x - 8.0).max(12.0);
+            paint_truncated_label(
+                ui.painter(),
+                egui::pos2(text_x, rect.center().y),
+                max_text_w,
+                name,
+                FontId::proportional(13.0),
+                text_color,
+                is_active,
+            );
         }
-
-        let text_color = if is_active {
-            theme::TEXT
-        } else {
-            ui.visuals().text_color()
-        };
-
-        let mut text_x = rect.min.x + 8.0;
-        if is_program_in_studio {
-            let dot_center = egui::pos2(rect.min.x + 10.0, rect.center().y);
-            ui.painter().circle_filled(dot_center, 3.5, theme::GREEN);
-            text_x += 10.0;
-        }
-
-        ui.painter().text(
-            egui::pos2(text_x, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            name,
-            egui::FontId::proportional(13.0),
-            text_color,
-        );
 
         if response.double_clicked() {
             *action = Some(SceneAction::StartRename(*scene_id, name.clone()));
@@ -309,6 +316,7 @@ fn render_list_mode(
             name,
             idx,
             scene_count,
+            snap.grid_mode,
             action,
         );
     }
@@ -359,6 +367,8 @@ fn render_grid_mode(
                 let mut label = RichText::new(name).size(12.5);
                 if is_active {
                     label = label.color(theme::TEXT).strong();
+                } else {
+                    label = label.color(TEXT_UNSELECTED);
                 }
 
                 let mut btn = Button::new(label)
@@ -392,11 +402,33 @@ fn render_grid_mode(
                     name,
                     idx,
                     scene_count,
+                    snap.grid_mode,
                     action,
                 );
             }
         });
     }
+}
+
+/// Paints a single-line label left-aligned vertically centered at `left_center`,
+/// cleanly truncated with an ellipsis when wider than `max_width`.
+fn paint_truncated_label(
+    painter: &egui::Painter,
+    left_center: egui::Pos2,
+    max_width: f32,
+    text: &str,
+    font_id: FontId,
+    color: Color32,
+    bold: bool,
+) {
+    let mut job = LayoutJob::single_section(text.to_owned(), TextFormat::simple(font_id, color));
+    job.wrap = TextWrapping::truncate_at_width(max_width.max(8.0));
+    let galley = painter.layout_job(job);
+    let pos = egui::pos2(left_center.x, left_center.y - galley.size().y * 0.5);
+    if bold {
+        painter.galley(egui::pos2(pos.x + 0.45, pos.y), galley.clone(), color);
+    }
+    painter.galley(pos, galley, color);
 }
 
 /// Renders an inline single-line `TextEdit` editing `ui_state.rename_scene_target`.
@@ -433,14 +465,15 @@ fn render_inline_rename_editor(
     }
 }
 
-/// Attaches the right-click context menu (`Rename`, `Duplicate`, `Move Up`, `Move Down`, `Remove`)
-/// to a scene row or tile.
+/// Attaches the right-click context menu (`Rename`, `Duplicate`, `Move Up`, `Move Down`,
+/// `Grid Mode` / `List Mode`, `Remove`) to a scene row or tile.
 fn attach_scene_context_menu(
     response: &egui::Response,
     scene_id: SceneId,
     name: &str,
     idx: usize,
     scene_count: usize,
+    grid_mode: bool,
     action: &mut Option<SceneAction>,
 ) {
     let scene_name = name.to_owned();
@@ -454,10 +487,7 @@ fn attach_scene_context_menu(
             ui.close();
         }
         ui.separator();
-        if ui
-            .add_enabled(idx > 0, Button::new("Move Up"))
-            .clicked()
-        {
+        if ui.add_enabled(idx > 0, Button::new("Move Up")).clicked() {
             *action = Some(SceneAction::MoveUp(scene_id));
             ui.close();
         }
@@ -466,6 +496,12 @@ fn attach_scene_context_menu(
             .clicked()
         {
             *action = Some(SceneAction::MoveDown(scene_id));
+            ui.close();
+        }
+        ui.separator();
+        let mode_label = if grid_mode { "List Mode" } else { "Grid Mode" };
+        if ui.button(mode_label).clicked() {
+            *action = Some(SceneAction::ToggleGridMode);
             ui.close();
         }
         ui.separator();

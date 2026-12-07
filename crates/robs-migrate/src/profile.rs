@@ -8,12 +8,15 @@ use std::path::Path;
 use robs_core::hotkeys::{
     HotkeyAction, HotkeyBinding, HotkeyRegistry, KeyCombination, KeyModifiers,
 };
-use robs_core::persistence::{GlobalConfig, OutputMode, ProfileConfig};
+use robs_core::persistence::{
+    DockAreaPosition, DockLayoutConfig, DockPlacement, GlobalConfig, OutputMode, ProfileConfig,
+};
 use robs_core::types::{ColorFormat, ColorRange, ColorSpace, ScaleType, SpeakerLayout};
 use serde::Deserialize;
 
+use crate::detect::detect_obs_installation;
 use crate::error::{MigrateError, MigrateResult};
-use crate::ini::{parse_bool_str, ObsIni};
+use crate::ini::{ObsIni, parse_bool_str};
 
 /// Result of importing a single legacy OBS Studio profile directory.
 #[derive(Clone, Debug, Default)]
@@ -76,7 +79,9 @@ pub fn import_global_config(
     if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "PreviewLocked") {
         cfg.ui.preview_locked = v;
     }
-    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "LockUI") {
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "DocksLocked")
+        .or_else(|| lookup_bool(user_ini, global_ini, "BasicWindow", "LockUI"))
+    {
         cfg.ui.docks_locked = v;
     }
     if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "ShowSourceIcons") {
@@ -90,6 +95,11 @@ pub fn import_global_config(
     }
     if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "VerticalVolControl") {
         cfg.ui.mixer_vertical = v;
+    }
+    if let Some(dock_state_b64) = lookup_ini(user_ini, global_ini, "BasicWindow", "DockState") {
+        if let Some(layout) = parse_obs_dock_state_base64(dock_state_b64) {
+            cfg.ui.dock_layout = layout;
+        }
     }
     if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "GridMode") {
         cfg.ui.scenes_grid_mode = v;
@@ -124,6 +134,603 @@ pub fn import_global_config(
     }
 
     cfg
+}
+
+/// Qt `QMainWindow::saveState()` header magic (`0x0000_00FF`).
+const QT_MAINWINDOW_STATE_MAGIC: u32 = 0x0000_00FF;
+/// Qt `QDockAreaLayout::DockWidgetStateMarker` (`0xFD`).
+const QT_DOCK_STATE_MARKER: u8 = 0xFD;
+/// Qt `QDockAreaLayoutInfo::SequenceMarker` (`0xFC`).
+const QT_SEQUENCE_MARKER: u8 = 0xFC;
+/// Qt `QDockAreaLayoutInfo::WidgetMarker` (`0xFB`).
+const QT_WIDGET_MARKER: u8 = 0xFB;
+/// Qt `QDockAreaLayoutInfo::TabMarker` (`0xFA`).
+const QT_TAB_MARKER: u8 = 0xFA;
+/// Qt `QDockAreaLayout::FloatingDockWidgetTabMarker` (`0xF9`).
+const QT_FLOATING_TAB_MARKER: u8 = 0xF9;
+/// Qt `QDockAreaLayoutInfo` item visibility flag (bit 0).
+const QT_DOCK_FLAG_VISIBLE: u8 = 0x01;
+/// Qt `QDockAreaLayoutInfo` item floating flag (bit 1).
+const QT_DOCK_FLAG_FLOATING: u8 = 0x02;
+
+/// Minimum/maximum clamped dock area dimensions in logical pixels.
+const MIN_SIDE_DOCK_WIDTH: f32 = 180.0;
+const MAX_SIDE_DOCK_WIDTH: f32 = 520.0;
+const MIN_HORIZ_DOCK_HEIGHT: f32 = 140.0;
+const MAX_HORIZ_DOCK_HEIGHT: f32 = 520.0;
+const MIN_DOCK_ITEM_SIZE: f32 = 80.0;
+const MAX_DOCK_ITEM_SIZE: f32 = 4000.0;
+
+/// Parses a Qt 5/6 `QMainWindow::saveState()` Base64 blob (stored by OBS Studio under
+/// `[BasicWindow] DockState=...` in `user.ini` or `global.ini`) into a ROBS [`DockLayoutConfig`].
+///
+/// Maps OBS Studio's built-in docks (`scenesDock`, `sourcesDock`, `mixerDock`,
+/// `transitionsDock`, `controlsDock`, and `statsDock`) to their corresponding
+/// [`DockAreaPosition`], visibility, ordering along the area's primary axis, and relative
+/// size hints while safely skipping third-party plugin / browser docks.
+///
+/// Returns `None` if `b64` is not valid Base64, does not start with a valid Qt `QMainWindow`
+/// state header (`0x0000_00FF`), or contains no recognized OBS Studio docks.
+#[must_use]
+pub fn parse_obs_dock_state_base64(b64: &str) -> Option<DockLayoutConfig> {
+    let bytes = decode_base64(b64)?;
+    parse_obs_dock_state_bytes(&bytes)
+}
+
+/// Inspects the platform-standard legacy OBS Studio configuration directory (`user.ini` and
+/// `global.ini`) and extracts the persisted `(DockLayoutConfig, mixer_vertical)` UI layout,
+/// if available.
+///
+/// Intended as a lightweight, read-only helper so ROBS installations migrated before dock
+/// layout persistence was introduced can automatically inherit the user's real OBS Studio
+/// dock placement and audio mixer orientation on launch.
+#[must_use]
+pub fn load_obs_ui_layout_from_default() -> Option<(DockLayoutConfig, bool)> {
+    let install = detect_obs_installation()?;
+    load_obs_ui_layout_from_dir(&install.config_root)
+}
+
+/// Reads `(DockLayoutConfig, mixer_vertical)` from `user.ini` / `global.ini` inside `obs_root`.
+fn load_obs_ui_layout_from_dir(obs_root: &Path) -> Option<(DockLayoutConfig, bool)> {
+    let global_ini = ObsIni::from_file(&obs_root.join("global.ini")).ok();
+    let user_ini = ObsIni::from_file(&obs_root.join("user.ini")).ok();
+
+    if global_ini.is_none() && user_ini.is_none() {
+        return None;
+    }
+
+    let dock_layout = lookup_ini(
+        user_ini.as_ref(),
+        global_ini.as_ref(),
+        "BasicWindow",
+        "DockState",
+    )
+    .and_then(parse_obs_dock_state_base64);
+
+    let mixer_vertical = lookup_bool(
+        user_ini.as_ref(),
+        global_ini.as_ref(),
+        "BasicWindow",
+        "VerticalVolControl",
+    );
+
+    match (dock_layout, mixer_vertical) {
+        (Some(layout), mv) => Some((layout, mv.unwrap_or(false))),
+        (None, Some(mv)) => Some((DockLayoutConfig::default(), mv)),
+        (None, None) => None,
+    }
+}
+
+/// Intermediate parsed dock widget record prior to per-area sorting and deduplication.
+#[derive(Clone, Debug)]
+struct ParsedDockEntry {
+    kind: &'static str,
+    area: DockAreaPosition,
+    visible: bool,
+    item_pos: i32,
+    size_px: f32,
+    seq: usize,
+}
+
+/// Accumulates parsed dock area dimensions and dock entries from a Qt state stream.
+#[derive(Default)]
+struct DockStateAccumulator {
+    left_width: Option<f32>,
+    right_width: Option<f32>,
+    top_height: Option<f32>,
+    bottom_height: Option<f32>,
+    entries: Vec<ParsedDockEntry>,
+    seq: usize,
+}
+
+impl DockStateAccumulator {
+    fn record_area_size(&mut self, area: DockAreaPosition, width: u32, height: u32) {
+        match area {
+            DockAreaPosition::Left if width > 0 => {
+                self.left_width =
+                    Some((width as f32).clamp(MIN_SIDE_DOCK_WIDTH, MAX_SIDE_DOCK_WIDTH));
+            }
+            DockAreaPosition::Right if width > 0 => {
+                self.right_width =
+                    Some((width as f32).clamp(MIN_SIDE_DOCK_WIDTH, MAX_SIDE_DOCK_WIDTH));
+            }
+            DockAreaPosition::Top if height > 0 => {
+                self.top_height =
+                    Some((height as f32).clamp(MIN_HORIZ_DOCK_HEIGHT, MAX_HORIZ_DOCK_HEIGHT));
+            }
+            DockAreaPosition::Bottom if height > 0 => {
+                self.bottom_height =
+                    Some((height as f32).clamp(MIN_HORIZ_DOCK_HEIGHT, MAX_HORIZ_DOCK_HEIGHT));
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> Option<DockLayoutConfig> {
+        if self.entries.is_empty() {
+            return None;
+        }
+
+        // Deduplicate by canonical kind, preferring visible docked entries over hidden/duplicate ones.
+        let mut deduped: Vec<ParsedDockEntry> = Vec::with_capacity(self.entries.len());
+        for entry in self.entries {
+            if let Some(existing) = deduped.iter_mut().find(|e| e.kind == entry.kind) {
+                let existing_score = (
+                    existing.visible,
+                    existing.area != DockAreaPosition::Floating,
+                );
+                let candidate_score = (entry.visible, entry.area != DockAreaPosition::Floating);
+                if candidate_score > existing_score {
+                    *existing = entry;
+                }
+            } else {
+                deduped.push(entry);
+            }
+        }
+
+        // Sort by area group, then by Qt `pos` along the area's primary axis, then discovery order.
+        deduped.sort_by_key(|e| (dock_area_sort_rank(e.area), e.item_pos, e.seq));
+
+        // Assign 0-based `order` indices independently within each dock area.
+        let mut area_counters = [0usize; 5];
+        let placements = deduped
+            .into_iter()
+            .map(|entry| {
+                let rank = dock_area_sort_rank(entry.area);
+                let order = area_counters[rank];
+                area_counters[rank] += 1;
+                DockPlacement {
+                    kind: entry.kind.to_owned(),
+                    area: entry.area,
+                    visible: entry.visible,
+                    order,
+                    size_px: entry.size_px,
+                }
+            })
+            .collect();
+
+        let defaults = DockLayoutConfig::default();
+        Some(DockLayoutConfig {
+            left_width: self.left_width.unwrap_or(defaults.left_width),
+            right_width: self.right_width.unwrap_or(defaults.right_width),
+            top_height: self.top_height.unwrap_or(defaults.top_height),
+            bottom_height: self.bottom_height.unwrap_or(defaults.bottom_height),
+            placements,
+        })
+    }
+}
+
+/// Deterministic sort rank for [`DockAreaPosition`].
+fn dock_area_sort_rank(area: DockAreaPosition) -> usize {
+    match area {
+        DockAreaPosition::Left => 0,
+        DockAreaPosition::Right => 1,
+        DockAreaPosition::Top => 2,
+        DockAreaPosition::Bottom => 3,
+        DockAreaPosition::Floating => 4,
+    }
+}
+
+/// Maps a Qt dock area integer (`0..=3`) to [`DockAreaPosition`].
+fn map_qt_dock_area(pos: u32) -> Option<DockAreaPosition> {
+    match pos {
+        0 => Some(DockAreaPosition::Left),
+        1 => Some(DockAreaPosition::Right),
+        2 => Some(DockAreaPosition::Top),
+        3 => Some(DockAreaPosition::Bottom),
+        _ => None,
+    }
+}
+
+/// Maps an OBS Studio Qt dock object name to a canonical ROBS dock key.
+fn map_obs_dock_name(name: &str) -> Option<&'static str> {
+    match name {
+        "scenesDock" => Some("scenes"),
+        "sourcesDock" => Some("sources"),
+        "mixerDock" => Some("mixer"),
+        "transitionsDock" => Some("transitions"),
+        "controlsDock" => Some("controls"),
+        "statsDock" => Some("stats"),
+        _ => None,
+    }
+}
+
+/// Big-endian cursor over a Qt `QDataStream` byte slice.
+struct BeCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BeCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn peek_u8(&self) -> Option<u8> {
+        self.data.get(self.pos).copied()
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        let b = *self.data.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let slice = self.data.get(self.pos..self.pos + 4)?;
+        self.pos += 4;
+        Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    fn read_i32(&mut self) -> Option<i32> {
+        self.read_u32().map(|v| v as i32)
+    }
+
+    fn read_qstring(&mut self) -> Option<String> {
+        let byte_len = self.read_u32()?;
+        if byte_len == 0 || byte_len == 0xFFFF_FFFF {
+            return Some(String::new());
+        }
+        if byte_len % 2 != 0 || byte_len > 65_536 {
+            return None;
+        }
+        let len = byte_len as usize;
+        let slice = self.data.get(self.pos..self.pos + len)?;
+        self.pos += len;
+        let units: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+}
+
+/// Parses raw Qt `QMainWindow::saveState()` bytes into a [`DockLayoutConfig`].
+fn parse_obs_dock_state_bytes(data: &[u8]) -> Option<DockLayoutConfig> {
+    if data.len() < 13 {
+        return None;
+    }
+
+    let mut cur = BeCursor::new(data);
+    let magic = cur.read_u32()?;
+    if magic != QT_MAINWINDOW_STATE_MAGIC {
+        return None;
+    }
+    let _version = cur.read_u32()?;
+
+    // Primary structured parse of Qt 5/6 `0xFD` dock widget state tree.
+    if let Some(cfg) = parse_qt_dock_state_structured(&mut cur) {
+        return Some(cfg);
+    }
+
+    // Resilient fallback scanner for unfamiliar Qt minor-version layout extensions.
+    parse_qt_dock_state_fallback_scan(&data[8..])
+}
+
+/// Structured recursive parser for Qt 5/6 `DockWidgetStateMarker` (`0xFD`) sections.
+fn parse_qt_dock_state_structured(cur: &mut BeCursor<'_>) -> Option<DockLayoutConfig> {
+    if cur.read_u8()? != QT_DOCK_STATE_MARKER {
+        return None;
+    }
+
+    let area_count = cur.read_u32()?;
+    if area_count == 0 || area_count > 16 {
+        return None;
+    }
+
+    let mut acc = DockStateAccumulator::default();
+
+    for _ in 0..area_count {
+        let area_pos = map_qt_dock_area(cur.read_u32()?)?;
+        let area_width = cur.read_u32()?;
+        let area_height = cur.read_u32()?;
+
+        let before = acc.entries.len();
+        parse_qt_layout_info(cur, area_pos, &mut acc, 0)?;
+
+        // Update the area thickness if this area holds at least one visible docked OBS dock.
+        let has_visible_docked = acc.entries[before..]
+            .iter()
+            .any(|entry| entry.visible && entry.area == area_pos);
+        if has_visible_docked {
+            acc.record_area_size(area_pos, area_width, area_height);
+        }
+    }
+
+    acc.finish()
+}
+
+/// Recursively parses a Qt `QDockAreaLayoutInfo` block (`0xFC` sequence or `0xFA` tabbed group).
+fn parse_qt_layout_info(
+    cur: &mut BeCursor<'_>,
+    area_pos: DockAreaPosition,
+    acc: &mut DockStateAccumulator,
+    depth: usize,
+) -> Option<()> {
+    if depth > 32 {
+        return None;
+    }
+
+    let marker = cur.read_u8()?;
+    let item_count = match marker {
+        QT_SEQUENCE_MARKER => {
+            let _orientation = cur.read_u8()?;
+            cur.read_u32()?
+        }
+        QT_TAB_MARKER => parse_qt_tab_header_item_count(cur)?,
+        _ => return None,
+    };
+
+    if item_count > 256 {
+        return None;
+    }
+
+    for _ in 0..item_count {
+        let next = cur.peek_u8()?;
+        match next {
+            QT_WIDGET_MARKER => {
+                parse_qt_widget_item(cur, area_pos, acc)?;
+            }
+            QT_SEQUENCE_MARKER | QT_TAB_MARKER => {
+                parse_qt_layout_info(cur, area_pos, acc, depth + 1)?;
+            }
+            QT_FLOATING_TAB_MARKER => {
+                let _ = cur.read_u8()?;
+                // Skip floating QRect (x, y, w, h)
+                let _ = (cur.read_i32()?, cur.read_i32()?, cur.read_i32()?, cur.read_i32()?);
+                parse_qt_layout_info(cur, DockAreaPosition::Floating, acc, depth + 1)?;
+            }
+            _ => return None,
+        }
+    }
+
+    Some(())
+}
+
+/// Resolves Qt 5/6 `TabMarker` (`0xFA`) header variations (optional orientation byte and/or
+/// active tab index) by verifying the immediately following child item marker byte.
+fn parse_qt_tab_header_item_count(cur: &mut BeCursor<'_>) -> Option<u32> {
+    let start = cur.pos;
+
+    // Candidate layouts after `0xFA`:
+    // 1. (orientation: u8, count: u32, current_tab: u32)
+    // 2. (orientation: u8, count: u32)
+    // 3. (count: u32, current_tab: u32)
+    // 4. (count: u32)
+    let candidates: [(bool, bool); 4] = [
+        (true, true),
+        (true, false),
+        (false, true),
+        (false, false),
+    ];
+
+    for (has_orient, has_tab_idx) in candidates {
+        cur.pos = start;
+        if has_orient {
+            let Some(o) = cur.read_u8() else {
+                continue;
+            };
+            if o != 1 && o != 2 {
+                continue;
+            }
+        }
+        let Some(cnt) = cur.read_u32() else {
+            continue;
+        };
+        if cnt > 256 {
+            continue;
+        }
+        if has_tab_idx && cur.read_u32().is_none() {
+            continue;
+        }
+
+        if cnt == 0
+            || matches!(
+                cur.peek_u8(),
+                Some(
+                    QT_WIDGET_MARKER
+                        | QT_SEQUENCE_MARKER
+                        | QT_TAB_MARKER
+                        | QT_FLOATING_TAB_MARKER
+                )
+            )
+        {
+            return Some(cnt);
+        }
+    }
+
+    cur.pos = start;
+    None
+}
+
+/// Parses a single Qt `WidgetMarker` (`0xFB`) dock item.
+fn parse_qt_widget_item(
+    cur: &mut BeCursor<'_>,
+    area_pos: DockAreaPosition,
+    acc: &mut DockStateAccumulator,
+) -> Option<()> {
+    if cur.read_u8()? != QT_WIDGET_MARKER {
+        return None;
+    }
+
+    let name = cur.read_qstring()?;
+    let flags = cur.read_u8()?;
+    let f0 = cur.read_i32()?;
+    let f1 = cur.read_i32()?;
+    let f2 = cur.read_i32()?;
+    let _f3 = cur.read_i32()?;
+
+    if let Some(kind) = map_obs_dock_name(&name) {
+        let visible = (flags & QT_DOCK_FLAG_VISIBLE) != 0;
+        let floating = (flags & QT_DOCK_FLAG_FLOATING) != 0
+            || area_pos == DockAreaPosition::Floating;
+        let area = if floating {
+            DockAreaPosition::Floating
+        } else {
+            area_pos
+        };
+        let raw_size = if floating { f2 } else { f1 };
+        let size_px = if raw_size > 0 {
+            (raw_size as f32).clamp(MIN_DOCK_ITEM_SIZE, MAX_DOCK_ITEM_SIZE)
+        } else {
+            200.0
+        };
+        let seq = acc.seq;
+        acc.seq += 1;
+        acc.entries.push(ParsedDockEntry {
+            kind,
+            area,
+            visible,
+            item_pos: f0,
+            size_px,
+            seq,
+        });
+    }
+
+    Some(())
+}
+
+/// Fallback scanner for Qt `DockState` payloads when an unfamiliar Qt extension prevents strict
+/// tree deserialization: tracks area header tuples `(area_id, w, h, 0xFC|0xFA)` and extracts
+/// every valid `0xFB` OBS dock entry inside the active area span.
+fn parse_qt_dock_state_fallback_scan(slice: &[u8]) -> Option<DockLayoutConfig> {
+    let mut acc = DockStateAccumulator::default();
+    let mut active_area = DockAreaPosition::Bottom;
+    let mut active_dims: (u32, u32) = (0, 0);
+    let mut i = 0usize;
+
+    while i < slice.len() {
+        // Detect a dock area header: `(area_id: u32 in 0..=3, w: u32, h: u32, 0xFC|0xFA)`.
+        if i + 13 <= slice.len() {
+            let area_id = u32::from_be_bytes([slice[i], slice[i + 1], slice[i + 2], slice[i + 3]]);
+            let w = u32::from_be_bytes([slice[i + 4], slice[i + 5], slice[i + 6], slice[i + 7]]);
+            let h = u32::from_be_bytes([slice[i + 8], slice[i + 9], slice[i + 10], slice[i + 11]]);
+            let next_tag = slice[i + 12];
+            if let Some(area) = map_qt_dock_area(area_id) {
+                if (1..=16_384).contains(&w)
+                    && (1..=16_384).contains(&h)
+                    && (next_tag == QT_SEQUENCE_MARKER || next_tag == QT_TAB_MARKER)
+                {
+                    active_area = area;
+                    active_dims = (w, h);
+                    i += 12;
+                    continue;
+                }
+            }
+        }
+
+        if slice[i] == QT_WIDGET_MARKER {
+            let mut probe = BeCursor {
+                data: slice,
+                pos: i,
+            };
+            let before = acc.entries.len();
+            if parse_qt_widget_item(&mut probe, active_area, &mut acc).is_some() {
+                if acc.entries.len() > before {
+                    let last = &acc.entries[acc.entries.len() - 1];
+                    if last.visible && last.area == active_area {
+                        acc.record_area_size(active_area, active_dims.0, active_dims.1);
+                    }
+                }
+                i = probe.pos;
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+
+    acc.finish()
+}
+
+/// Decodes a standard (or URL-safe) Base64 string, ignoring ASCII whitespace.
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = [0u8; 4];
+    let mut count = 0usize;
+    let mut seen_padding = false;
+
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            seen_padding = true;
+            buf[count] = 0xFF;
+            count += 1;
+        } else {
+            if seen_padding {
+                return None;
+            }
+            let val = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                _ => return None,
+            };
+            buf[count] = val;
+            count += 1;
+        }
+
+        if count == 4 {
+            if buf[0] == 0xFF || buf[1] == 0xFF {
+                return None;
+            }
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            if buf[2] != 0xFF {
+                out.push((buf[1] << 4) | (buf[2] >> 2));
+                if buf[3] != 0xFF {
+                    out.push((buf[2] << 6) | buf[3]);
+                }
+            } else if buf[3] != 0xFF {
+                return None;
+            }
+            count = 0;
+        }
+    }
+
+    match count {
+        0 => Some(out),
+        1 => None,
+        2 => {
+            if buf[0] == 0xFF || buf[1] == 0xFF {
+                return None;
+            }
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            Some(out)
+        }
+        3 => {
+            if buf[0] == 0xFF || buf[1] == 0xFF || buf[2] == 0xFF {
+                return None;
+            }
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            out.push((buf[1] << 4) | (buf[2] >> 2));
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 /// Imports a legacy OBS Studio profile directory into a ROBS [`ProfileConfig`].
@@ -1468,6 +2075,224 @@ mod tests {
         let dir = unique_temp_dir("missing_ini");
         let res = import_profile_dir(&dir);
         assert!(matches!(res, Err(MigrateError::NotFound(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Real Qt 6 `QMainWindow::saveState()` Base64 payload exported by OBS Studio
+    /// (Left: `sourcesDock` + hidden third-party docks; Right: hidden third-party docks;
+    /// Bottom: floating hidden `statsDock`, `scenesDock`, hidden third-party dock, `mixerDock`,
+    /// `transitionsDock`, `controlsDock`).
+    const SAMPLE_OBS_DOCK_STATE_B64: &str = "AAAA/wAAAAD9AAAAAwAAAAAAAAFYAAAClfwCAAAAA/sAAAAWAHMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAbAAAClQAAAIwA////+wAAAAwAeQB0AEMAaABhAHQAAAAAHQAAATsAAAAAAAAAAPsAAABIAHMAdAByAGUAYQBtAGUAbABlAG0AZQBuAHQAcwBfAG8AYgBzAGwAaQB2AGUAXwBhAGMAdABpAHYAaQB0AHkAXwBmAGUAZQBkAAAAAB0AAAIPAAAAAAAAAAAAAAABAAABkAAAAg/8AgAAAAP7AAAARABzAHQAcgBlAGEAbQBlAGwAZQBtAGUAbgB0AHMAXwBvAGIAcwBsAGkAdgBlAF8AYwBoAGEAdABfAHQAdwBpAHQAYwBoAAAAAB0AAAIPAAAAAAAAAAD7AAAALgB5AG8AdQB0AHUAYgBlAEwAaQB2AGUAQwBvAG4AdAByAG8AbABQAGEAbgBlAGwAAAAAGAAAAdoAAAEsAP////sAAABIAHMAdAByAGUAYQBtAGUAbABlAG0AZQBuAHQAcwBfAG8AYgBzAGwAaQB2AGUAXwBtAGUAZABpAGEAXwByAGUAcQB1AGUAcwB0AAAAAjYAAAA6AAAAAAAAAAAAAAADAAAHgAAAARv8AQAAAAb7AAAAEgBzAHQAYQB0AHMARABvAGMAawIAAAHjAAADMQAAAzMAAADt+wAAABQAcwBjAGUAbgBlAHMARABvAGMAawEAAAAAAAAA5QAAAJgA////+wAAAFoAcwB0AHIAZQBhAG0AZQBsAGUAbQBlAG4AdABzAF8AbwBiAHMAbABpAHYAZQBfAHcAaQBkAGcAZQB0AHMAXwBjAG8AbgB0AHIAbwBsAF8AYwBlAG4AdABlAHIAAAABMQAAAV4AAAAAAAAAAPsAAAASAG0AaQB4AGUAcgBEAG8AYwBrAQAAAOkAAAFBAAAAtgD////7AAAAHgB0AHIAYQBuAHMAaQB0AGkAbwBuAHMARABvAGMAawEAAAIuAAADZAAAAIIA////+wAAABgAYwBvAG4AdAByAG8AbABzAEQAbwBjAGsBAAAFlgAAAeoAAAE4AP///wAABiQAAAKVAAAABAAAAAQAAAAIAAAACPwAAAAA";
+
+    /// Helper to encode bytes into standard RFC 4648 Base64 for synthetic Qt DockState tests.
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    /// Helper to append a Qt `QString` (u32 byte length + UTF-16BE) to a synthetic binary stream.
+    fn push_qstring(buf: &mut Vec<u8>, s: &str) {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        buf.extend_from_slice(&((units.len() * 2) as u32).to_be_bytes());
+        for u in units {
+            buf.extend_from_slice(&u.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn parse_real_obs_qt6_dock_state_layout() {
+        let layout = parse_obs_dock_state_base64(SAMPLE_OBS_DOCK_STATE_B64)
+            .expect("parse real OBS DockState");
+
+        assert!((layout.left_width - 344.0).abs() < 1e-3);
+        assert!((layout.right_width - 280.0).abs() < 1e-3);
+        assert!((layout.top_height - 200.0).abs() < 1e-3);
+        assert!((layout.bottom_height - 283.0).abs() < 1e-3);
+
+        // Sources docked on Left
+        let left: Vec<&DockPlacement> = layout
+            .placements
+            .iter()
+            .filter(|p| p.area == DockAreaPosition::Left)
+            .collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].kind, "sources");
+        assert!(left[0].visible);
+        assert_eq!(left[0].order, 0);
+        assert!((left[0].size_px - 661.0).abs() < 1e-3);
+
+        // Bottom row: scenes, mixer, transitions, controls in exact left-to-right order
+        let bottom: Vec<&DockPlacement> = layout
+            .placements
+            .iter()
+            .filter(|p| p.area == DockAreaPosition::Bottom)
+            .collect();
+        assert_eq!(bottom.len(), 4);
+        assert_eq!(
+            bottom.iter().map(|p| p.kind.as_str()).collect::<Vec<_>>(),
+            vec!["scenes", "mixer", "transitions", "controls"]
+        );
+        assert_eq!(
+            bottom.iter().map(|p| p.order).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert!(bottom.iter().all(|p| p.visible));
+        assert!((bottom[0].size_px - 229.0).abs() < 1e-3);
+        assert!((bottom[1].size_px - 321.0).abs() < 1e-3);
+        assert!((bottom[2].size_px - 868.0).abs() < 1e-3);
+        assert!((bottom[3].size_px - 490.0).abs() < 1e-3);
+
+        // Stats floating and hidden
+        let floating: Vec<&DockPlacement> = layout
+            .placements
+            .iter()
+            .filter(|p| p.area == DockAreaPosition::Floating)
+            .collect();
+        assert_eq!(floating.len(), 1);
+        assert_eq!(floating[0].kind, "stats");
+        assert!(!floating[0].visible);
+        assert_eq!(floating[0].order, 0);
+    }
+
+    #[test]
+    fn parse_synthetic_nested_and_tabbed_dock_state_sorts_by_position_and_clamps_sizes() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&QT_MAINWINDOW_STATE_MAGIC.to_be_bytes());
+        raw.extend_from_slice(&0u32.to_be_bytes()); // version
+        raw.push(QT_DOCK_STATE_MARKER);
+        raw.extend_from_slice(&2u32.to_be_bytes()); // 2 areas: Top + Right
+
+        // Area 1: Top (pos=2), huge height=900 (should clamp to 520.0)
+        raw.extend_from_slice(&2u32.to_be_bytes());
+        raw.extend_from_slice(&1920u32.to_be_bytes());
+        raw.extend_from_slice(&900u32.to_be_bytes());
+        raw.push(QT_SEQUENCE_MARKER);
+        raw.push(1u8); // Horizontal
+        raw.extend_from_slice(&2u32.to_be_bytes());
+        // Place controlsDock at pos=500 BEFORE scenesDock at pos=10 to verify sorting by `pos`
+        raw.push(QT_WIDGET_MARKER);
+        push_qstring(&mut raw, "controlsDock");
+        raw.push(QT_DOCK_FLAG_VISIBLE);
+        raw.extend_from_slice(&500i32.to_be_bytes());
+        raw.extend_from_slice(&300i32.to_be_bytes());
+        raw.extend_from_slice(&100i32.to_be_bytes());
+        raw.extend_from_slice(&0x00FF_FFFFi32.to_be_bytes());
+
+        raw.push(QT_WIDGET_MARKER);
+        push_qstring(&mut raw, "scenesDock");
+        raw.push(QT_DOCK_FLAG_VISIBLE);
+        raw.extend_from_slice(&10i32.to_be_bytes());
+        raw.extend_from_slice(&240i32.to_be_bytes());
+        raw.extend_from_slice(&100i32.to_be_bytes());
+        raw.extend_from_slice(&0x00FF_FFFFi32.to_be_bytes());
+
+        // Area 2: Right (pos=1), tiny width=50 (should clamp to 180.0), tabbed group
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        raw.extend_from_slice(&50u32.to_be_bytes());
+        raw.extend_from_slice(&700u32.to_be_bytes());
+        raw.push(QT_TAB_MARKER);
+        raw.push(2u8); // Vertical
+        raw.extend_from_slice(&2u32.to_be_bytes()); // 2 items
+        raw.extend_from_slice(&0u32.to_be_bytes()); // active tab index
+        raw.push(QT_WIDGET_MARKER);
+        push_qstring(&mut raw, "mixerDock");
+        raw.push(QT_DOCK_FLAG_VISIBLE);
+        raw.extend_from_slice(&0i32.to_be_bytes());
+        raw.extend_from_slice(&400i32.to_be_bytes());
+        raw.extend_from_slice(&100i32.to_be_bytes());
+        raw.extend_from_slice(&0x00FF_FFFFi32.to_be_bytes());
+
+        raw.push(QT_WIDGET_MARKER);
+        push_qstring(&mut raw, "customBrowserDock");
+        raw.push(QT_DOCK_FLAG_VISIBLE);
+        raw.extend_from_slice(&0i32.to_be_bytes());
+        raw.extend_from_slice(&400i32.to_be_bytes());
+        raw.extend_from_slice(&100i32.to_be_bytes());
+        raw.extend_from_slice(&0x00FF_FFFFi32.to_be_bytes());
+
+        let b64 = encode_base64(&raw);
+        let layout = parse_obs_dock_state_base64(&b64).expect("parse synthetic layout");
+
+        assert!((layout.top_height - 520.0).abs() < 1e-3);
+        assert!((layout.right_width - 180.0).abs() < 1e-3);
+
+        let top: Vec<&DockPlacement> = layout
+            .placements
+            .iter()
+            .filter(|p| p.area == DockAreaPosition::Top)
+            .collect();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].kind, "scenes");
+        assert_eq!(top[0].order, 0);
+        assert_eq!(top[1].kind, "controls");
+        assert_eq!(top[1].order, 1);
+
+        let right: Vec<&DockPlacement> = layout
+            .placements
+            .iter()
+            .filter(|p| p.area == DockAreaPosition::Right)
+            .collect();
+        assert_eq!(right.len(), 1);
+        assert_eq!(right[0].kind, "mixer");
+        assert_eq!(right[0].order, 0);
+    }
+
+    #[test]
+    fn parse_obs_dock_state_rejects_invalid_inputs() {
+        assert!(parse_obs_dock_state_base64("").is_none());
+        assert!(parse_obs_dock_state_base64("!!!not-base64!!!").is_none());
+        // Valid base64 but wrong magic header
+        assert!(parse_obs_dock_state_base64("AAAAAAAAAAAAAAAAAAAAAA==").is_none());
+    }
+
+    #[test]
+    fn import_global_config_parses_dock_state_and_vertical_mixer() {
+        let user_ini_text = format!(
+            "[BasicWindow]\n\
+             VerticalVolControl=true\n\
+             DocksLocked=true\n\
+             DockState={SAMPLE_OBS_DOCK_STATE_B64}\n"
+        );
+        let user = ObsIni::parse_str(&user_ini_text);
+        let cfg = import_global_config(None, Some(&user));
+
+        assert!(cfg.ui.mixer_vertical);
+        assert!(cfg.ui.docks_locked);
+        assert_eq!(cfg.ui.dock_layout.placements.len(), 6);
+        assert!((cfg.ui.dock_layout.left_width - 344.0).abs() < 1e-3);
+
+        // Absent VerticalVolControl defaults to horizontal (false).
+        let minimal = ObsIni::parse_str("[BasicWindow]\nShowStatusBar=true\n");
+        let min_cfg = import_global_config(Some(&minimal), None);
+        assert!(!min_cfg.ui.mixer_vertical);
+        assert!(min_cfg.ui.dock_layout.placements.is_empty());
+
+        // Helper `load_obs_ui_layout_from_dir` reads both DockState and VerticalVolControl.
+        let dir = unique_temp_dir("ui_layout_dir");
+        fs::write(dir.join("user.ini"), &user_ini_text).unwrap();
+        let (loaded_layout, loaded_vertical) =
+            load_obs_ui_layout_from_dir(&dir).expect("load ui layout from dir");
+        assert!(loaded_vertical);
+        assert_eq!(loaded_layout, cfg.ui.dock_layout);
         let _ = fs::remove_dir_all(&dir);
     }
 }

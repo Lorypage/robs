@@ -1,9 +1,9 @@
 //! Clean-room 1:1 importer for legacy OBS Studio scene collection JSON files
 //! (`basic/scenes/*.json`).
 //!
-//! Supports both OBS Studio v1 (pixel coordinates) and v2 (canvas-height-normalized
-//! relative coordinates via `pos_rel`, `scale_rel`, and `bounds_rel`), preserving
-//! source/scene UUIDs, nested groups, `group_item_backup` deduplication, global audio
+//! Supports both OBS Studio v1 (pixel coordinates) and v2 (half-canvas-height-normalized
+//! relative coordinates centered on the canvas via `pos_rel`, `scale_rel`, and `bounds_rel`),
+//! preserving source/scene UUIDs, nested groups, `group_item_backup` deduplication, global audio
 //! channels, audio/video filter chains, scene transitions, item show/hide transitions,
 //! and third-party plugin source IDs verbatim.
 
@@ -412,6 +412,7 @@ pub fn import_scene_collection_json(json: &Value) -> MigrateResult<CollectionImp
     let mut scene_entries: Vec<(SceneId, &Map<String, Value>)> =
         Vec::with_capacity(raw_scenes.len());
     let mut scene_id_by_name: HashMap<String, SceneId> = HashMap::new();
+    let mut scene_source_ids: HashSet<SourceId> = HashSet::with_capacity(raw_scenes.len());
     for scene_obj in &raw_scenes {
         let scene_name = scene_obj
             .get("name")
@@ -423,6 +424,7 @@ pub fn import_scene_collection_json(json: &Value) -> MigrateResult<CollectionImp
         let nested_source_id = SourceId::from_uuid(uuid);
 
         scene_id_by_name.insert(scene_name.clone(), scene_id);
+        scene_source_ids.insert(nested_source_id);
         source_by_uuid.entry(uuid).or_insert(nested_source_id);
         source_by_name.entry(scene_name).or_insert(nested_source_id);
         scene_entries.push((scene_id, *scene_obj));
@@ -446,9 +448,11 @@ pub fn import_scene_collection_json(json: &Value) -> MigrateResult<CollectionImp
                 .and_then(Value::as_array),
             obs_version,
             canvas_size,
+            true,
             &mut next_item_id,
             &source_by_uuid,
             &source_by_name,
+            &scene_source_ids,
             &empty_group_map,
             &mut stats,
         );
@@ -531,9 +535,11 @@ pub fn import_scene_collection_json(json: &Value) -> MigrateResult<CollectionImp
             settings_obj.and_then(|s| s.get("items")).and_then(Value::as_array),
             obs_version,
             scene_canvas_size,
+            false,
             &mut next_item_id,
             &source_by_uuid,
             &source_by_name,
+            &scene_source_ids,
             &group_items_by_source_id,
             &mut stats,
         );
@@ -612,9 +618,13 @@ pub fn import_scene_collection_json(json: &Value) -> MigrateResult<CollectionImp
 }
 
 /// Extracts the base canvas resolution `(width, height)` from a scene collection root object,
-/// defaulting to `(1920, 1080)` if omitted or invalid.
+/// falling back to `migration_resolution` and finally `(1920, 1080)` if omitted or invalid.
 fn parse_resolution(root: &Map<String, Value>) -> (u32, u32) {
-    let Some(res) = root.get("resolution").and_then(Value::as_object) else {
+    let res = root
+        .get("resolution")
+        .and_then(Value::as_object)
+        .or_else(|| root.get("migration_resolution").and_then(Value::as_object));
+    let Some(res) = res else {
         return (1920, 1080);
     };
     let w = read_f32_field(res, "x").map(|v| v.round() as u32).unwrap_or(1920);
@@ -1013,9 +1023,11 @@ fn parse_items_array(
     items_arr: Option<&Vec<Value>>,
     obs_version: u32,
     canvas_size: Vec2,
+    in_group: bool,
     next_item_id: &mut u64,
     source_by_uuid: &HashMap<Uuid, SourceId>,
     source_by_name: &HashMap<String, SourceId>,
+    scene_source_ids: &HashSet<SourceId>,
     group_items_by_source_id: &HashMap<SourceId, Vec<SceneItem>>,
     stats: &mut CollectionImportStats,
 ) -> Vec<SceneItem> {
@@ -1075,7 +1087,15 @@ fn parse_items_array(
             stats,
         );
 
-        let transform = parse_item_transform(item_obj, obs_version, canvas_size);
+        let is_group = group_items_by_source_id.contains_key(&source_id)
+            || item_obj
+                .get("group_children")
+                .and_then(Value::as_array)
+                .is_some();
+        let is_scene = scene_source_ids.contains(&source_id);
+
+        let transform =
+            parse_item_transform(item_obj, obs_version, canvas_size, is_group, is_scene, in_group);
         let scale_filter = parse_scale_filter(item_obj.get("scale_filter"));
         let blend_mode = parse_blend_mode(item_obj.get("blend_type"));
         let blend_method = parse_blend_method(item_obj.get("blend_method"));
@@ -1108,9 +1128,11 @@ fn parse_items_array(
                             Some(children),
                             obs_version,
                             canvas_size,
+                            true,
                             next_item_id,
                             source_by_uuid,
                             source_by_name,
+                            scene_source_ids,
                             group_items_by_source_id,
                             stats,
                         )
@@ -1176,75 +1198,148 @@ fn resolve_item_source_id(
     SourceId::new()
 }
 
+/// Rounds absolute pixel coordinates to the nearest half-pixel (`0.5`), matching
+/// OBS Studio's `nudge_abs_values` helper for non-group items.
+fn obs_nudge_abs_values(v: Vec2) -> Vec2 {
+    Vec2::new(
+        (v.x * 2.0 + 0.5).floor() / 2.0,
+        (v.y * 2.0 + 0.5).floor() / 2.0,
+    )
+}
+
+/// Converts an OBS Studio v2 relative position (`pos_rel`) to absolute canvas pixel
+/// coordinates.
+///
+/// OBS Studio stores `pos_rel` in half-canvas-height units (`canvas_h * 0.5`) centered
+/// at `(canvas_w * 0.5, canvas_h * 0.5)`, so the canvas vertical span is `[-1.0, 1.0]`
+/// and the horizontal span is `[-aspect, aspect]`:
+/// - `pos.x = (pos_rel.x * canvas_h + canvas_w) * 0.5`
+/// - `pos.y = (pos_rel.y * canvas_h + canvas_h) * 0.5`
+///
+/// When `nudge` is `true` (all regular scene items outside groups), the result is
+/// rounded to the nearest `0.5` pixel exactly like OBS Studio.
+fn obs_pos_from_rel(pos_rel: Vec2, canvas_size: Vec2, nudge: bool) -> Vec2 {
+    let raw = Vec2::new(
+        (pos_rel.x * canvas_size.y + canvas_size.x) * 0.5,
+        (pos_rel.y * canvas_size.y + canvas_size.y) * 0.5,
+    );
+    if nudge {
+        obs_nudge_abs_values(raw)
+    } else {
+        raw
+    }
+}
+
+/// Converts an OBS Studio v2 relative size/bounds (`bounds_rel`) to absolute canvas
+/// pixel dimensions.
+///
+/// OBS Studio stores `bounds_rel` in half-canvas-height units (`canvas_h * 0.5`):
+/// - `bounds.x = (bounds_rel.x * canvas_h) * 0.5`
+/// - `bounds.y = (bounds_rel.y * canvas_h) * 0.5`
+///
+/// When `nudge` is `true` (all regular scene items outside groups), the result is
+/// rounded to the nearest `0.5` pixel exactly like OBS Studio.
+fn obs_size_from_rel(bounds_rel: Vec2, canvas_h: f32, nudge: bool) -> Vec2 {
+    let raw = Vec2::new((bounds_rel.x * canvas_h) * 0.5, (bounds_rel.y * canvas_h) * 0.5);
+    if nudge {
+        obs_nudge_abs_values(raw)
+    } else {
+        raw
+    }
+}
+
+/// Converts an OBS Studio v2 relative scale (`scale_rel`) into canvas scale using
+/// `scale_ref`.
+///
+/// Groups and nested scenes resize automatically with the canvas and keep `scale_rel`
+/// unscaled; regular items scale by `canvas_h / scale_ref.y`.
+fn obs_scale_from_rel(
+    scale_rel: Vec2,
+    scale_ref: Vec2,
+    canvas_h: f32,
+    is_group_or_scene: bool,
+) -> Vec2 {
+    if is_group_or_scene {
+        scale_rel
+    } else if scale_ref.y > 0.0 && scale_ref.y.is_finite() {
+        scale_rel * (canvas_h / scale_ref.y)
+    } else {
+        scale_rel
+    }
+}
+
 /// Parses an OBS Studio scene item transform, supporting both v1 pixel coordinates
-/// (`pos`, `scale`, `bounds`) and v2 canvas-height-normalized relative coordinates
+/// (`pos`, `scale`, `bounds`) and v2 half-canvas-height-normalized relative coordinates
 /// (`pos_rel`, `scale_rel`, `bounds_rel`, `scale_ref`).
 fn parse_item_transform(
     item_obj: &Map<String, Value>,
     obs_version: u32,
     canvas_size: Vec2,
+    is_group: bool,
+    is_scene: bool,
+    in_group: bool,
 ) -> Transform2D {
+    let canvas_w = if canvas_size.x > 0.0 && canvas_size.x.is_finite() {
+        canvas_size.x
+    } else {
+        1920.0
+    };
     let canvas_h = if canvas_size.y > 0.0 && canvas_size.y.is_finite() {
         canvas_size.y
     } else {
         1080.0
     };
+    let safe_canvas = Vec2::new(canvas_w, canvas_h);
 
-    let scale_ref = item_obj
+    let scale_ref_opt = item_obj
         .get("scale_ref")
         .and_then(parse_vec2_value)
-        .filter(|v| v.x > 0.0 && v.y > 0.0 && v.is_finite())
-        .unwrap_or(canvas_size);
+        .filter(|v| v.x > 0.0 && v.y > 0.0 && v.is_finite());
+    let scale_ref = scale_ref_opt.unwrap_or(safe_canvas);
 
+    let pos_abs = item_obj.get("pos").and_then(parse_vec2_value);
+    let pos_rel = item_obj.get("pos_rel").and_then(parse_vec2_value);
+    let scale_abs = item_obj.get("scale").and_then(parse_vec2_value);
+    let scale_rel = item_obj.get("scale_rel").and_then(parse_vec2_value);
+    let bounds_abs = item_obj.get("bounds").and_then(parse_vec2_value);
+    let bounds_rel = item_obj.get("bounds_rel").and_then(parse_vec2_value);
+
+    // Match OBS Studio's coordinate mode semantics:
+    // - v2 (relative mode) uses `(pos_rel, scale_rel, scale_ref)` when all three are present
+    //   (and `bounds_rel` when present), falling back to pixel fields otherwise.
+    // - v1 (absolute mode) uses pixel `pos`/`scale`/`bounds`, falling back to `*_rel` only
+    //   when the pixel field is absent.
     let prefer_rel = obs_version >= 2;
+    let has_full_rel_tuple =
+        pos_rel.is_some() && scale_rel.is_some() && scale_ref_opt.is_some();
+    let nudge = !is_group && !in_group;
+    let is_group_or_scene = is_group || is_scene;
 
-    let pos = if (prefer_rel || item_obj.get("pos").is_none())
-        && item_obj.get("pos_rel").is_some()
-    {
-        item_obj
-            .get("pos_rel")
-            .and_then(parse_vec2_value)
-            .unwrap_or(Vec2::ZERO)
-            * canvas_h
+    let pos = if (prefer_rel && has_full_rel_tuple) || (pos_abs.is_none() && pos_rel.is_some()) {
+        obs_pos_from_rel(pos_rel.unwrap_or(Vec2::ZERO), safe_canvas, nudge)
     } else {
-        item_obj
-            .get("pos")
-            .and_then(parse_vec2_value)
-            .unwrap_or(Vec2::ZERO)
+        pos_abs.unwrap_or(Vec2::ZERO)
     };
 
-    let bounds = if (prefer_rel || item_obj.get("bounds").is_none())
-        && item_obj.get("bounds_rel").is_some()
+    let bounds = if (prefer_rel && bounds_rel.is_some())
+        || (bounds_abs.is_none() && bounds_rel.is_some())
     {
-        item_obj
-            .get("bounds_rel")
-            .and_then(parse_vec2_value)
-            .unwrap_or(Vec2::ZERO)
-            * canvas_h
+        obs_size_from_rel(bounds_rel.unwrap_or(Vec2::ZERO), canvas_h, nudge)
     } else {
-        item_obj
-            .get("bounds")
-            .and_then(parse_vec2_value)
-            .unwrap_or(Vec2::ZERO)
+        bounds_abs.unwrap_or(Vec2::ZERO)
     };
 
-    let scale = if (prefer_rel || item_obj.get("scale").is_none())
-        && item_obj.get("scale_rel").is_some()
+    let scale = if (prefer_rel && has_full_rel_tuple)
+        || (scale_abs.is_none() && scale_rel.is_some())
     {
-        let raw_scale = item_obj
-            .get("scale_rel")
-            .and_then(parse_vec2_value)
-            .unwrap_or(Vec2::ONE);
-        if scale_ref.y > 0.0 && scale_ref.y.is_finite() {
-            raw_scale * (canvas_h / scale_ref.y)
-        } else {
-            raw_scale
-        }
+        obs_scale_from_rel(
+            scale_rel.unwrap_or(Vec2::ONE),
+            scale_ref,
+            canvas_h,
+            is_group_or_scene,
+        )
     } else {
-        item_obj
-            .get("scale")
-            .and_then(parse_vec2_value)
-            .unwrap_or(Vec2::ONE)
+        scale_abs.unwrap_or(Vec2::ONE)
     };
 
     let rot_deg = read_f32_field(item_obj, "rot").unwrap_or(0.0);
@@ -2007,12 +2102,12 @@ mod tests {
         );
 
         let item = &result.collection.scenes[0].items[0];
-        // pos_rel * canvas_h = (0.5 * 1440, 0.25 * 1440) = (720, 360)
-        assert!((item.transform.pos.x - 720.0).abs() < 1e-4);
-        assert!((item.transform.pos.y - 360.0).abs() < 1e-4);
-        // bounds_rel * canvas_h = (1440, 720)
-        assert!((item.transform.bounds.x - 1440.0).abs() < 1e-4);
-        assert!((item.transform.bounds.y - 720.0).abs() < 1e-4);
+        // OBS v2 half-height centered coordinates on 2560x1440:
+        // pos.x = (0.5 * 1440 + 2560) * 0.5 = 1640.0
+        // pos.y = (0.25 * 1440 + 1440) * 0.5 = 900.0
+        assert_eq!(item.transform.pos, Vec2::new(1640.0, 900.0));
+        // bounds = bounds_rel * (1440 * 0.5) = (720.0, 360.0)
+        assert_eq!(item.transform.bounds, Vec2::new(720.0, 360.0));
         // scale_rel * (canvas_h / scale_ref.y) = (0.5, 0.5) * (1440 / 720) = (1.0, 1.0)
         assert!((item.transform.scale.x - 1.0).abs() < 1e-4);
         assert!((item.transform.scale.y - 1.0).abs() < 1e-4);
@@ -2025,6 +2120,217 @@ mod tests {
         assert!((roundtrip.pos - item.transform.pos).length() < 1e-3);
         assert!((roundtrip.bounds - item.transform.bounds).length() < 1e-3);
         assert!((roundtrip.scale - item.transform.scale).length() < 1e-3);
+    }
+
+    #[test]
+    fn import_obs_32_v2_real_world_pos_rel_and_bounds_rel_vector() {
+        // Exact transform vector exported by OBS Studio 32.0.2 (`Senza titolo.json`) for a
+        // full-screen 1920x1080 source at top-left (0, 0).
+        let src_uuid = "11111111-aaaa-4bbb-8ccc-000000000001";
+        let rel_only_uuid = "11111111-aaaa-4bbb-8ccc-000000000002";
+
+        let fixture = json!({
+            "name": "Senza titolo",
+            "version": 2,
+            "resolution": { "x": 1920, "y": 1080 },
+            "current_scene": "Scena",
+            "sources": [
+                {
+                    "id": "monitor_capture",
+                    "name": "Cattura lo schermo",
+                    "uuid": src_uuid,
+                    "settings": {}
+                },
+                {
+                    "id": "color_source_v3",
+                    "name": "Rel Only",
+                    "uuid": rel_only_uuid,
+                    "settings": { "width": 1920, "height": 1080 }
+                },
+                {
+                    "id": "scene",
+                    "name": "Scena",
+                    "settings": {
+                        "items": [
+                            {
+                                "id": 1,
+                                "name": "Cattura lo schermo",
+                                "source_uuid": src_uuid,
+                                "pos": { "x": 0.0, "y": 0.0 },
+                                "pos_rel": { "x": -1.7777778, "y": -1.0 },
+                                "bounds": { "x": 1920.0, "y": 1080.0 },
+                                "bounds_rel": { "x": 3.5555556, "y": 2.0 },
+                                "scale": { "x": 1.0, "y": 1.0 },
+                                "scale_rel": { "x": 1.0, "y": 1.0 },
+                                "scale_ref": { "x": 1920.0, "y": 1080.0 },
+                                "bounds_type": 2,
+                                "align": 5
+                            },
+                            {
+                                "id": 2,
+                                "name": "Rel Only",
+                                "source_uuid": rel_only_uuid,
+                                "pos_rel": { "x": -1.7777778, "y": -1.0 },
+                                "bounds_rel": { "x": 3.5555556, "y": 2.0 },
+                                "scale_rel": { "x": 1.0, "y": 1.0 },
+                                "scale_ref": { "x": 1920.0, "y": 1080.0 },
+                                "bounds_type": 2,
+                                "align": 5
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let result = import_scene_collection_json(&fixture).expect("import OBS 32.0.2 collection");
+        assert_eq!(result.collection.resolution, (1920, 1080));
+        let items = &result.collection.scenes[0].items;
+        assert_eq!(items.len(), 2);
+
+        for item in items {
+            assert_eq!(
+                item.transform.pos,
+                Vec2::new(0.0, 0.0),
+                "item '{}' pos should map (-1.7777778, -1.0) -> (0.0, 0.0)",
+                item.name
+            );
+            assert_eq!(
+                item.transform.bounds,
+                Vec2::new(1920.0, 1080.0),
+                "item '{}' bounds should map (3.5555556, 2.0) -> (1920.0, 1080.0)",
+                item.name
+            );
+            assert_eq!(item.transform.scale, Vec2::new(1.0, 1.0));
+        }
+    }
+
+    #[test]
+    fn import_v2_relative_coords_handle_rescaling_aspect_ratio_groups_and_fallbacks() {
+        let src_uuid = "22222222-aaaa-4bbb-8ccc-000000000001";
+        let grp_uuid = "22222222-aaaa-4bbb-8ccc-000000000002";
+        let nested_scene_uuid = "22222222-aaaa-4bbb-8ccc-000000000003";
+
+        // Ultrawide 2560x1080 canvas importing 16:9 relative items + a group + a nested scene
+        // + an item missing `scale_rel`/`scale_ref` (which OBS falls back to pixel `pos`/`scale`).
+        let fixture = json!({
+            "name": "Ultrawide v2",
+            "version": 2,
+            "resolution": { "x": 2560, "y": 1080 },
+            "current_scene": "Main",
+            "groups": [
+                {
+                    "id": "group",
+                    "name": "My Group",
+                    "uuid": grp_uuid,
+                    "settings": {
+                        "items": [
+                            {
+                                "id": 1,
+                                "name": "Child",
+                                "source_uuid": src_uuid,
+                                // Group children are NOT nudged to 0.5px increments in OBS.
+                                // (0.0005 * 1080 + 2560) * 0.5 = 1280.27
+                                "pos_rel": { "x": 0.0005, "y": 0.0 },
+                                "scale_rel": { "x": 0.5, "y": 0.5 },
+                                "scale_ref": { "x": 1920.0, "y": 540.0 },
+                                "bounds_rel": { "x": 0.0005, "y": 0.0 }
+                            }
+                        ]
+                    }
+                }
+            ],
+            "sources": [
+                {
+                    "id": "color_source_v3",
+                    "name": "Child",
+                    "uuid": src_uuid,
+                    "settings": {}
+                },
+                {
+                    "id": "scene",
+                    "name": "Nested",
+                    "uuid": nested_scene_uuid,
+                    "settings": { "items": [] }
+                },
+                {
+                    "id": "scene",
+                    "name": "Main",
+                    "settings": {
+                        "items": [
+                            {
+                                "id": 1,
+                                "name": "Centered 16:9",
+                                "source_uuid": src_uuid,
+                                // 16:9 full-frame inside 2560x1080 -> pillarboxed at x = 320, y = 0
+                                "pos_rel": { "x": -1.7777778, "y": -1.0 },
+                                "bounds_rel": { "x": 3.5555556, "y": 2.0 },
+                                "scale_rel": { "x": 1.0, "y": 1.0 },
+                                "scale_ref": { "x": 1920.0, "y": 1080.0 }
+                            },
+                            {
+                                "id": 2,
+                                "name": "My Group",
+                                "source_uuid": grp_uuid,
+                                // Groups keep `scale_rel` unscaled even when scale_ref.y != canvas_h.
+                                "pos_rel": { "x": 0.0, "y": 0.0 },
+                                "scale_rel": { "x": 0.75, "y": 0.75 },
+                                "scale_ref": { "x": 1280.0, "y": 720.0 }
+                            },
+                            {
+                                "id": 3,
+                                "name": "Nested",
+                                "source_uuid": nested_scene_uuid,
+                                // Nested scenes keep `scale_rel` unscaled even when scale_ref.y != canvas_h.
+                                "pos_rel": { "x": 0.0, "y": 0.0 },
+                                "scale_rel": { "x": 0.5, "y": 0.5 },
+                                "scale_ref": { "x": 1280.0, "y": 720.0 }
+                            },
+                            {
+                                "id": 4,
+                                "name": "Partial Rel Fallback",
+                                "source_uuid": src_uuid,
+                                // Missing `scale_rel` and `scale_ref`: matches obs-scene.c else branch
+                                // and uses pixel `pos` and `scale`.
+                                "pos": { "x": 42.0, "y": 84.0 },
+                                "pos_rel": { "x": -1.0, "y": -1.0 },
+                                "scale": { "x": 1.25, "y": 1.5 }
+                            }
+                        ]
+                    }
+                }
+            ]
+        });
+
+        let result = import_scene_collection_json(&fixture).expect("import ultrawide v2");
+        let main = result
+            .collection
+            .scenes
+            .iter()
+            .find(|s| s.name == "Main")
+            .expect("Main scene");
+
+        // Item 1: 16:9 frame pillarboxed in 2560x1080 -> x = (2560 - 1920) / 2 = 320.0
+        assert_eq!(main.items[0].transform.pos, Vec2::new(320.0, 0.0));
+        assert_eq!(main.items[0].transform.bounds, Vec2::new(1920.0, 1080.0));
+
+        // Item 2: Group centered at (1280, 540), scale NOT multiplied by 1080/720
+        assert_eq!(main.items[1].transform.pos, Vec2::new(1280.0, 540.0));
+        assert_eq!(main.items[1].transform.scale, Vec2::new(0.75, 0.75));
+
+        // Group child: NOT nudged to 0.5px increments (1280.27 stays 1280.27), scale scaled by 1080/540 = 2.0
+        let child = &main.items[1].group_children.as_ref().unwrap()[0];
+        assert!((child.transform.pos.x - 1280.27).abs() < 1e-4);
+        assert!((child.transform.bounds.x - 0.27).abs() < 1e-4);
+        assert_eq!(child.transform.scale, Vec2::new(1.0, 1.0));
+
+        // Item 3: Nested scene centered at (1280, 540), scale NOT multiplied by 1080/720
+        assert_eq!(main.items[2].transform.pos, Vec2::new(1280.0, 540.0));
+        assert_eq!(main.items[2].transform.scale, Vec2::new(0.5, 0.5));
+
+        // Item 4: Partial rel tuple falls back to pixel `pos` and `scale`
+        assert_eq!(main.items[3].transform.pos, Vec2::new(42.0, 84.0));
+        assert_eq!(main.items[3].transform.scale, Vec2::new(1.25, 1.5));
     }
 
     #[test]

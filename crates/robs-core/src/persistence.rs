@@ -237,6 +237,65 @@ impl Default for NetworkConfig {
     }
 }
 
+/// Dock region around the central Preview viewport, mirroring Qt/OBS `QMainWindow` dock areas.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DockAreaPosition {
+    /// Left vertical dock column beside the preview canvas.
+    Left,
+    /// Right vertical dock column beside the preview canvas.
+    Right,
+    /// Top horizontal dock strip above the preview canvas.
+    Top,
+    /// Bottom horizontal dock strip below the preview canvas (OBS default).
+    #[default]
+    Bottom,
+    /// Detached / hidden floating dock.
+    Floating,
+}
+
+/// Persisted placement for a single OBS/ROBS Studio dock.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DockPlacement {
+    /// Canonical dock key (`"scenes"`, `"sources"`, `"mixer"`, `"transitions"`, `"controls"`, `"stats"`).
+    pub kind: String,
+    /// Dock area where this dock is anchored.
+    pub area: DockAreaPosition,
+    /// Whether the dock is currently visible.
+    pub visible: bool,
+    /// Relative order along the dock area's primary axis (lower comes first: left-to-right or top-to-bottom).
+    pub order: usize,
+    /// Relative pixel size hint along the dock area's primary axis (used as flex weight).
+    pub size_px: f32,
+}
+
+/// Complete multi-area Studio dock layout persisted in `global.toml` and migrated from OBS `DockState`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockLayoutConfig {
+    /// Width (px) of the left dock area when it holds visible docks.
+    pub left_width: f32,
+    /// Width (px) of the right dock area when it holds visible docks.
+    pub right_width: f32,
+    /// Height (px) of the top dock area when it holds visible docks.
+    pub top_height: f32,
+    /// Height (px) of the bottom dock area when it holds visible docks.
+    pub bottom_height: f32,
+    /// Ordered dock placements across all areas. Empty means use default OBS bottom row layout.
+    pub placements: Vec<DockPlacement>,
+}
+
+impl Default for DockLayoutConfig {
+    fn default() -> Self {
+        Self {
+            left_width: 280.0,
+            right_width: 280.0,
+            top_height: 200.0,
+            bottom_height: 260.0,
+            placements: Vec::new(),
+        }
+    }
+}
+
 /// Studio frontend layout, preview overlays, and usability preferences.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -268,6 +327,9 @@ pub struct UiConfig {
     pub show_status_bar: bool,
     /// UI font scaling multiplier (`1.0` = 100%).
     pub font_scale: f32,
+    /// Persisted multi-area Studio dock layout (dock positions, visibility, ordering, and sizes).
+    #[serde(default)]
+    pub dock_layout: DockLayoutConfig,
 }
 
 impl Default for UiConfig {
@@ -286,6 +348,7 @@ impl Default for UiConfig {
             show_context_bar: true,
             show_status_bar: true,
             font_scale: 1.0,
+            dock_layout: DockLayoutConfig::default(),
         }
     }
 }
@@ -615,6 +678,86 @@ mod tests {
         save_toml_atomic(&profile_path, &profile).expect("save profile toml");
         let loaded_profile: ProfileConfig = load_toml(&profile_path).expect("load profile toml");
         assert_eq!(loaded_profile, profile);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dock_layout_defaults_and_toml_json_roundtrip() {
+        let dir = unique_temp_dir("dock_layout");
+
+        let ui_default = UiConfig::default();
+        assert!(!ui_default.mixer_vertical);
+        assert_eq!(ui_default.dock_layout.left_width, 280.0);
+        assert_eq!(ui_default.dock_layout.right_width, 280.0);
+        assert_eq!(ui_default.dock_layout.top_height, 200.0);
+        assert_eq!(ui_default.dock_layout.bottom_height, 260.0);
+        assert!(ui_default.dock_layout.placements.is_empty());
+        assert_eq!(DockAreaPosition::default(), DockAreaPosition::Bottom);
+
+        let mut global = GlobalConfig::default();
+        global.ui.mixer_vertical = true;
+        global.ui.dock_layout = DockLayoutConfig {
+            left_width: 344.0,
+            right_width: 300.0,
+            top_height: 180.0,
+            bottom_height: 283.0,
+            placements: vec![
+                DockPlacement {
+                    kind: "sources".to_owned(),
+                    area: DockAreaPosition::Left,
+                    visible: true,
+                    order: 0,
+                    size_px: 661.0,
+                },
+                DockPlacement {
+                    kind: "scenes".to_owned(),
+                    area: DockAreaPosition::Bottom,
+                    visible: true,
+                    order: 0,
+                    size_px: 229.0,
+                },
+                DockPlacement {
+                    kind: "mixer".to_owned(),
+                    area: DockAreaPosition::Bottom,
+                    visible: true,
+                    order: 1,
+                    size_px: 321.0,
+                },
+                DockPlacement {
+                    kind: "stats".to_owned(),
+                    area: DockAreaPosition::Floating,
+                    visible: false,
+                    order: 0,
+                    size_px: 819.0,
+                },
+            ],
+        };
+
+        let toml_path = dir.join("global_docks.toml");
+        save_toml_atomic(&toml_path, &global).expect("save global with dock layout");
+        let loaded_toml: GlobalConfig =
+            load_toml(&toml_path).expect("load global with dock layout");
+        assert_eq!(loaded_toml, global);
+
+        let json_path = dir.join("global_docks.json");
+        save_json_atomic(&json_path, &global).expect("save global json");
+        let loaded_json: GlobalConfig = load_json(&json_path).expect("load global json");
+        assert_eq!(loaded_json, global);
+
+        // Backward compatibility: older global.toml files lacking `[ui.dock_layout]` deserialize cleanly.
+        let legacy_toml = r#"
+active_profile = "Default"
+active_collection = "Scenes"
+
+[ui]
+studio_mode = true
+"#;
+        let parsed_legacy: GlobalConfig =
+            toml::from_str(legacy_toml).expect("parse legacy global.toml");
+        assert!(parsed_legacy.ui.studio_mode);
+        assert!(!parsed_legacy.ui.mixer_vertical);
+        assert_eq!(parsed_legacy.ui.dock_layout, DockLayoutConfig::default());
 
         let _ = fs::remove_dir_all(&dir);
     }

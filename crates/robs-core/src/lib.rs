@@ -28,9 +28,10 @@ pub use crate::ids::{
     CanvasId, EncoderId, FilterId, OutputId, SceneId, SceneItemId, SourceId, TransitionId,
 };
 pub use crate::persistence::{
-    AdvancedOutputConfig, GlobalConfig, NetworkConfig, OutputMode, ProfileConfig,
-    SCENE_COLLECTION_VERSION, SceneCollection, SimpleOutputConfig, StreamConfig, UiConfig,
-    WebSocketConfig, load_json, load_toml, save_json_atomic, save_toml_atomic,
+    AdvancedOutputConfig, DockAreaPosition, DockLayoutConfig, DockPlacement, GlobalConfig,
+    NetworkConfig, OutputMode, ProfileConfig, SCENE_COLLECTION_VERSION, SceneCollection,
+    SimpleOutputConfig, StreamConfig, UiConfig, WebSocketConfig, load_json, load_toml,
+    save_json_atomic, save_toml_atomic,
 };
 pub use crate::properties::{
     EditableListStyle, GroupStyle, ListOption, ListStyle, NumberStyle, PathStyle, Property,

@@ -34,6 +34,45 @@ pub const DEFAULT_BOTTOM_DOCK_WEIGHTS: [(DockKind, f32); 5] = [
     (DockKind::Controls, 0.14),
 ];
 
+/// Maps a canonical dock identifier string to its corresponding [`DockKind`].
+///
+/// Recognized keys:
+/// - `"scenes"` -> [`DockKind::Scenes`]
+/// - `"sources"` -> [`DockKind::Sources`]
+/// - `"mixer"` -> [`DockKind::AudioMixer`]
+/// - `"transitions"` -> [`DockKind::Transitions`]
+/// - `"controls"` -> [`DockKind::Controls`]
+/// - `"stats"` -> [`DockKind::Stats`]
+#[must_use]
+pub fn dock_kind_from_key(key: &str) -> Option<DockKind> {
+    match key {
+        "scenes" => Some(DockKind::Scenes),
+        "sources" => Some(DockKind::Sources),
+        "mixer" => Some(DockKind::AudioMixer),
+        "transitions" => Some(DockKind::Transitions),
+        "controls" => Some(DockKind::Controls),
+        "stats" => Some(DockKind::Stats),
+        _ => None,
+    }
+}
+
+/// Renders the contents of a single ROBS Studio dock panel identified by `kind`.
+pub fn render_dock_by_kind(
+    ui: &mut egui::Ui,
+    kind: DockKind,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+) {
+    match kind {
+        DockKind::Scenes => scenes::render(ui, runtime, ui_state),
+        DockKind::Sources => sources::render(ui, runtime, ui_state),
+        DockKind::AudioMixer => mixer::render(ui, runtime, ui_state),
+        DockKind::Transitions => transitions::render(ui, runtime, ui_state),
+        DockKind::Controls => controls::render(ui, runtime, ui_state),
+        DockKind::Stats => stats::render(ui, runtime, ui_state),
+    }
+}
+
 /// Builds OBS Studio's classic bottom dock row layout:
 /// `Scenes | Sources | AudioMixer | Transitions | Controls`.
 ///
@@ -102,14 +141,7 @@ impl TabViewer for RobsDockViewer<'_> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
-        match tab {
-            DockKind::Scenes => scenes::render(ui, self.runtime, self.ui_state),
-            DockKind::Sources => sources::render(ui, self.runtime, self.ui_state),
-            DockKind::AudioMixer => mixer::render_audio_mixer_dock(ui, self.runtime, self.ui_state),
-            DockKind::Transitions => transitions::render(ui, self.runtime, self.ui_state),
-            DockKind::Controls => controls::render(ui, self.runtime, self.ui_state),
-            DockKind::Stats => stats::render(ui, self.runtime, self.ui_state),
-        }
+        render_dock_by_kind(ui, *tab, self.runtime, self.ui_state);
     }
 
     fn is_closeable(&self, _tab: &Self::Tab) -> bool {
@@ -162,5 +194,20 @@ mod tests {
             leaf_count, 5,
             "classic OBS bottom row must place each of the 5 docks in its own leaf column"
         );
+    }
+
+    #[test]
+    fn dock_kind_from_key_maps_all_six_docks_and_rejects_unknown() {
+        assert_eq!(dock_kind_from_key("scenes"), Some(DockKind::Scenes));
+        assert_eq!(dock_kind_from_key("sources"), Some(DockKind::Sources));
+        assert_eq!(dock_kind_from_key("mixer"), Some(DockKind::AudioMixer));
+        assert_eq!(
+            dock_kind_from_key("transitions"),
+            Some(DockKind::Transitions)
+        );
+        assert_eq!(dock_kind_from_key("controls"), Some(DockKind::Controls));
+        assert_eq!(dock_kind_from_key("stats"), Some(DockKind::Stats));
+        assert_eq!(dock_kind_from_key("unknown"), None);
+        assert_eq!(dock_kind_from_key(""), None);
     }
 }

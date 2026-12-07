@@ -1,17 +1,21 @@
-//! OBS-compatible Sources dock displaying the active edit scene's items in top-to-bottom
-//! layer order, with collapsible groups, source glyphs, color tags, visibility/lock toggles,
-//! hover preview highlighting, context menus, and an Add Source popup.
+//! OBS Studio 28+ Yami Sources dock displaying the active edit scene's items in
+//! top-to-bottom layer order, with collapsible groups, crisp 14x14 vector icons,
+//! color tags, visibility/lock toggles, hover preview highlighting, context menus,
+//! and a fixed 28px flat bottom toolbar (`Plus`, `Trash`, `Gear`, `ArrowUp`, `ArrowDown`).
 
 use std::collections::{HashMap, HashSet};
 
 use egui::{
-    Align, Button, Color32, CornerRadius, Frame, Key, Layout, Margin, Popup, PopupCloseBehavior,
-    RichText, ScrollArea, Sense, TextEdit, Vec2,
+    Align, Button, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Popup,
+    PopupCloseBehavior, RichText, ScrollArea, Sense, TextEdit, Vec2,
+    text::{LayoutJob, TextFormat, TextWrapping},
 };
 use robs_core::{OrderMove, SceneId, SceneItemId, SourceCaps, SourceId, SourceKind};
 use robs_sources::SourceRegistry;
 
-use crate::icons::{Icon, icon_button, icon_for_source_type, inline_icon_button, paint_icon};
+use crate::icons::{
+    Icon, flat_icon_button, icon_for_source_type, inline_icon_button, paint_icon,
+};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 use crate::theme;
@@ -19,8 +23,14 @@ use crate::theme;
 /// Fixed height reserved for the pinned bottom toolbar panel in the Sources dock.
 const TOOLBAR_HEIGHT: f32 = 28.0;
 
+/// Uniform height in logical pixels for each source list row (OBS Yami standard).
+const SOURCE_ROW_HEIGHT: f32 = 26.0;
+
 /// Horizontal indentation in pixels applied to items nested inside a group.
 const GROUP_INDENT_PX: f32 = 16.0;
+
+/// Crisp light-grey text color for unselected source rows (`#E6E8EE`).
+const TEXT_UNSELECTED: Color32 = Color32::from_rgb(0xE6, 0xE8, 0xEE);
 
 /// Additional platform capture sources exposed in the `+` Add Source menu alongside
 /// the built-in sources registered in [`SourceRegistry`].
@@ -154,12 +164,13 @@ enum SourceAction {
     },
 }
 
-/// Renders the OBS-style Sources dock for the currently active edit scene.
+/// Renders the OBS Studio Yami Sources dock for the currently active edit scene.
 ///
 /// Items are displayed top-to-bottom (the reverse of back-to-front draw order), with
-/// collapsible groups, optional source type glyphs, color tag tints, muted hidden labels,
-/// eye visibility and lock buttons, preview hover sync (`ui_state.preview.hovered_item`),
-/// double-click Properties opening, context menus, and a pinned bottom toolbar.
+/// `26px` row height, `14x14` crisp vector source icons, clean ellipsis truncation,
+/// right-aligned visibility eye and lock buttons, preview hover sync, double-click
+/// Properties opening, context menus, and a pinned `28px` flat bottom toolbar
+/// (`Plus`, `Trash`, `Gear`, `ArrowUp`, `ArrowDown`).
 pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiState) {
     let (active_scene_id, show_icons, rows, selected_top_level, can_group_selected) = {
         let engine = runtime.engine.read();
@@ -167,8 +178,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
         let Some(scene_id) = engine.active_edit_scene_id() else {
             ui.centered_and_justified(|ui| {
                 ui.label(
-                    RichText::new("No active scene")
-                        .color(ui.visuals().weak_text_color()),
+                    RichText::new("No active scene").color(ui.visuals().weak_text_color()),
                 );
             });
             return;
@@ -256,19 +266,15 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
     let mut action: Option<SourceAction> = None;
     let mut hovered_this_frame: Option<SceneItemId> = None;
 
-    // Pinned bottom toolbar: +, -, Properties, Filters, Up, Down.
+    // Pinned 28px flat bottom toolbar: Plus, Trash, Gear, ArrowUp, ArrowDown (exact 5 OBS icons).
     egui::Panel::bottom("robs_sources_toolbar")
         .exact_size(TOOLBAR_HEIGHT)
         .resizable(false)
+        .show_separator_line(true)
         .frame(
             Frame::new()
                 .fill(theme::BG_BASE)
-                .inner_margin(Margin {
-                    left: 0,
-                    right: 0,
-                    top: 4,
-                    bottom: 2,
-                }),
+                .inner_margin(Margin::symmetric(4, 2)),
         )
         .show(ui, |ui| {
             render_bottom_toolbar(ui, &selected_top_level, &mut action);
@@ -282,13 +288,17 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                 .id_salt("robs_sources_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+
                     if rows.is_empty() {
                         ui.add_space(12.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new("No sources in this scene.\nClick '+' below to add one.")
-                                    .size(12.0)
-                                    .color(theme::TEXT_MUTED),
+                                RichText::new(
+                                    "No sources in this scene.\nClick '+' below to add one.",
+                                )
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
                             );
                         });
                         return;
@@ -366,7 +376,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
     }
 }
 
-/// Renders a single top-level or group-child source item row.
+/// Renders a single top-level or group-child source item row (`26px` height).
 #[allow(clippy::too_many_arguments)]
 fn render_source_row(
     ui: &mut egui::Ui,
@@ -380,7 +390,7 @@ fn render_source_row(
     hovered_this_frame: &mut Option<SceneItemId>,
     action: &mut Option<SourceAction>,
 ) {
-    let row_height = 24.0;
+    let row_height = SOURCE_ROW_HEIGHT;
     let indent = if row.is_child { GROUP_INDENT_PX } else { 0.0 };
     let is_renaming = ui_state
         .rename_item_target
@@ -391,15 +401,18 @@ fn render_source_row(
         ui.spacing_mut().item_spacing.x = 3.0;
         let full_rect = egui::Rect::from_min_size(
             ui.cursor().min,
-            Vec2::new(ui.available_width(), row_height),
+            Vec2::new((ui.available_width() - 2.0).max(40.0), row_height),
         );
+        let row_hovered = ui
+            .input(|i| i.pointer.hover_pos())
+            .is_some_and(|p| full_rect.contains(p));
 
         // Optional color tag tint + crisp left accent stripe.
         if let Some([r, g, b, a]) = row.color_tag {
             let tint_alpha = ((f32::from(a) / 255.0) * 48.0).round() as u8;
             ui.painter().rect_filled(
                 full_rect,
-                CornerRadius::same(3),
+                CornerRadius::same(4),
                 Color32::from_rgba_unmultiplied(r, g, b, tint_alpha),
             );
             let stripe = egui::Rect::from_min_size(
@@ -413,16 +426,13 @@ fn render_source_row(
             );
         }
 
-        // Selected item highlight using OBS primary blue.
+        // Selected item highlight using OBS primary blue (#284CB8) or subtle hover highlight.
         if row.selected {
-            let fill = Color32::from_rgba_unmultiplied(
-                theme::PRIMARY.r(),
-                theme::PRIMARY.g(),
-                theme::PRIMARY.b(),
-                215,
-            );
             ui.painter()
-                .rect_filled(full_rect, CornerRadius::same(3), fill);
+                .rect_filled(full_rect, CornerRadius::same(4), theme::PRIMARY);
+        } else if row_hovered {
+            ui.painter()
+                .rect_filled(full_rect, CornerRadius::same(4), theme::BUTTON_HOVER);
         }
 
         if indent > 0.0 {
@@ -441,7 +451,7 @@ fn render_source_row(
             } else {
                 theme::TEXT_MUTED
             };
-            if inline_icon_button(ui, Vec2::new(16.0, 20.0), chevron_icon, chevron_tint, tip)
+            if inline_icon_button(ui, Vec2::new(16.0, 22.0), chevron_icon, chevron_tint, tip)
                 .clicked()
             {
                 *toggle_collapse = true;
@@ -457,8 +467,9 @@ fn render_source_row(
                 let needs_focus =
                     ui.data_mut(|d| d.get_temp::<bool>(rename_focus_id).unwrap_or(false));
                 let resp = ui.add_sized(
-                    Vec2::new((label_width - 4.0).max(16.0), 20.0),
-                    TextEdit::singleline(draft).id(ui.scope_id().with(("source_rename_edit", row.item_id))),
+                    Vec2::new((label_width - 4.0).max(16.0), 22.0),
+                    TextEdit::singleline(draft)
+                        .id(ui.scope_id().with(("source_rename_edit", row.item_id))),
                 );
                 if needs_focus {
                     resp.request_focus();
@@ -481,37 +492,44 @@ fn render_source_row(
             let (label_rect, label_resp) =
                 ui.allocate_exact_size(Vec2::new(label_width, row_height), Sense::click());
 
-            let text_color = if !row.visible {
-                theme::TEXT_MUTED
-            } else if row.selected {
-                theme::TEXT
-            } else {
-                ui.visuals().text_color()
-            };
-
-            let clip_painter = ui.painter_at(label_rect);
-            let mut text_x = label_rect.min.x + 4.0;
-            if show_icons {
-                let icon = if row.is_group {
-                    Icon::GroupFolder
+            if ui.is_rect_visible(label_rect) {
+                let text_color = if !row.visible {
+                    theme::TEXT_MUTED
+                } else if row.selected {
+                    theme::TEXT
                 } else {
-                    icon_for_source_type(&row.type_id)
+                    TEXT_UNSELECTED
                 };
-                let icon_rect = egui::Rect::from_center_size(
-                    egui::pos2(label_rect.min.x + 11.0, label_rect.center().y),
-                    Vec2::splat(14.0),
-                );
-                paint_icon(&clip_painter, icon_rect, icon, text_color);
-                text_x = icon_rect.max.x + 6.0;
-            }
 
-            clip_painter.text(
-                egui::pos2(text_x, label_rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                &row.name,
-                egui::FontId::proportional(12.5),
-                text_color,
-            );
+                let clip_painter = ui.painter_at(label_rect);
+                let mut text_x = label_rect.min.x + 6.0;
+                if show_icons {
+                    let icon = if row.is_group {
+                        Icon::GroupFolder
+                    } else {
+                        icon_for_source_type(&row.type_id)
+                    };
+                    let icon_rect = egui::Rect::from_center_size(
+                        egui::pos2(label_rect.min.x + 12.0, label_rect.center().y),
+                        Vec2::splat(14.0),
+                    );
+                    paint_icon(&clip_painter, icon_rect, icon, text_color);
+                    text_x = icon_rect.max.x + 6.0;
+                }
+
+                let max_text_w = (label_rect.max.x - text_x - 4.0).max(8.0);
+                let mut job = LayoutJob::single_section(
+                    row.name.clone(),
+                    TextFormat::simple(FontId::proportional(12.5), text_color),
+                );
+                job.wrap = TextWrapping::truncate_at_width(max_text_w);
+                let galley = clip_painter.layout_job(job);
+                let pos = egui::pos2(text_x, label_rect.center().y - galley.size().y * 0.5);
+                if row.selected && row.visible {
+                    clip_painter.galley(egui::pos2(pos.x + 0.4, pos.y), galley.clone(), text_color);
+                }
+                clip_painter.galley(pos, galley, text_color);
+            }
 
             if label_resp.hovered() {
                 *hovered_this_frame = Some(row.item_id);
@@ -554,7 +572,7 @@ fn render_source_row(
                     if row.selected {
                         theme::TEXT
                     } else {
-                        ui.visuals().text_color()
+                        TEXT_UNSELECTED
                     },
                     "Hide Source",
                 )
@@ -689,13 +707,13 @@ fn add_source_menu_item(
             egui::pos2(rect.min.x + 12.0, rect.center().y),
             Vec2::splat(14.0),
         );
-        paint_icon(painter, icon_rect, icon, theme::TEXT);
+        paint_icon(painter, icon_rect, icon, TEXT_UNSELECTED);
         painter.text(
             egui::pos2(icon_rect.max.x + 7.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
-            egui::FontId::proportional(12.5),
-            theme::TEXT,
+            FontId::proportional(12.5),
+            TEXT_UNSELECTED,
         );
     }
     if let Some(tip) = tooltip {
@@ -705,8 +723,8 @@ fn add_source_menu_item(
     }
 }
 
-/// Renders the pinned bottom toolbar (`+`, `-`, Properties, Filters, Up, Down)
-/// including the `+` Add Source popup menu.
+/// Renders the pinned `28px` flat bottom toolbar (`Plus`, `Trash`, `Gear`, `ArrowUp`, `ArrowDown`)
+/// matching OBS Studio's exact 5 Sources dock toolbar buttons.
 fn render_bottom_toolbar(
     ui: &mut egui::Ui,
     selected_top_level: &[(SceneItemId, SourceId)],
@@ -715,12 +733,12 @@ fn render_bottom_toolbar(
     let primary_selected = selected_top_level.first().copied();
     let has_selection = !selected_top_level.is_empty();
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
         let icon_btn = Vec2::new(24.0, 22.0);
 
-        // '+' Add Source popup button listing all built-in + platform capture sources.
-        let add_btn = icon_button(ui, icon_btn, Icon::Plus, theme::TEXT, "Add Source");
+        // 1. Plus — Add Source popup listing all built-in + platform capture sources.
+        let add_btn = flat_icon_button(ui, icon_btn, Icon::Plus, TEXT_UNSELECTED, "Add Source");
 
         let add_popup_id = ui.scope_id().with("robs_add_source_popup");
         Popup::from_toggle_button_response(&add_btn)
@@ -753,17 +771,18 @@ fn render_bottom_toolbar(
                 }
             });
 
+        // 2. Trash — Remove Selected Source(s).
         let remove_tint = if has_selection {
-            theme::TEXT
+            TEXT_UNSELECTED
         } else {
             theme::TEXT_MUTED
         };
         if ui
             .add_enabled_ui(has_selection, |ui| {
-                icon_button(
+                flat_icon_button(
                     ui,
                     icon_btn,
-                    Icon::Minus,
+                    Icon::Trash,
                     remove_tint,
                     "Remove Selected Source(s)",
                 )
@@ -776,14 +795,15 @@ fn render_bottom_toolbar(
 
         let has_primary = primary_selected.is_some();
         let primary_tint = if has_primary {
-            theme::TEXT
+            TEXT_UNSELECTED
         } else {
             theme::TEXT_MUTED
         };
 
+        // 3. Gear — Open Source Properties.
         if ui
             .add_enabled_ui(has_primary, |ui| {
-                icon_button(
+                flat_icon_button(
                     ui,
                     icon_btn,
                     Icon::Gear,
@@ -799,27 +819,10 @@ fn render_bottom_toolbar(
             }
         }
 
+        // 4. ArrowUp — Move Source Up.
         if ui
             .add_enabled_ui(has_primary, |ui| {
-                icon_button(
-                    ui,
-                    icon_btn,
-                    Icon::Filters,
-                    primary_tint,
-                    "Open Source Filters",
-                )
-            })
-            .inner
-            .clicked()
-        {
-            if let Some((_, source_id)) = primary_selected {
-                *action = Some(SourceAction::OpenFilters(source_id));
-            }
-        }
-
-        if ui
-            .add_enabled_ui(has_primary, |ui| {
-                icon_button(ui, icon_btn, Icon::ArrowUp, primary_tint, "Move Source Up")
+                flat_icon_button(ui, icon_btn, Icon::ArrowUp, primary_tint, "Move Source Up")
             })
             .inner
             .clicked()
@@ -832,9 +835,10 @@ fn render_bottom_toolbar(
             }
         }
 
+        // 5. ArrowDown — Move Source Down.
         if ui
             .add_enabled_ui(has_primary, |ui| {
-                icon_button(
+                flat_icon_button(
                     ui,
                     icon_btn,
                     Icon::ArrowDown,
@@ -1066,9 +1070,6 @@ mod tests {
             next_unique_source_name(&existing, "Color Source"),
             "Color Source 3"
         );
-        assert_eq!(
-            next_unique_source_name(&existing, "Image"),
-            "Image"
-        );
+        assert_eq!(next_unique_source_name(&existing, "Image"), "Image");
     }
 }

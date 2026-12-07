@@ -346,7 +346,10 @@ mod tests {
 
         fs::write(
             obs_root.join("user.ini"),
-            "[BasicWindow]\nDrawSafeAreas=true\n",
+            "[BasicWindow]\n\
+             DrawSafeAreas=true\n\
+             VerticalVolControl=true\n\
+             DockState=AAAA/wAAAAD9AAAAAwAAAAAAAAFYAAAClfwCAAAAA/sAAAAWAHMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAbAAAClQAAAIwA////+wAAAAwAeQB0AEMAaABhAHQAAAAAHQAAATsAAAAAAAAAAPsAAABIAHMAdAByAGUAYQBtAGUAbABlAG0AZQBuAHQAcwBfAG8AYgBzAGwAaQB2AGUAXwBhAGMAdABpAHYAaQB0AHkAXwBmAGUAZQBkAAAAAB0AAAIPAAAAAAAAAAAAAAABAAABkAAAAg/8AgAAAAP7AAAARABzAHQAcgBlAGEAbQBlAGwAZQBtAGUAbgB0AHMAXwBvAGIAcwBsAGkAdgBlAF8AYwBoAGEAdABfAHQAdwBpAHQAYwBoAAAAAB0AAAIPAAAAAAAAAAD7AAAALgB5AG8AdQB0AHUAYgBlAEwAaQB2AGUAQwBvAG4AdAByAG8AbABQAGEAbgBlAGwAAAAAGAAAAdoAAAEsAP////sAAABIAHMAdAByAGUAYQBtAGUAbABlAG0AZQBuAHQAcwBfAG8AYgBzAGwAaQB2AGUAXwBtAGUAZABpAGEAXwByAGUAcQB1AGUAcwB0AAAAAjYAAAA6AAAAAAAAAAAAAAADAAAHgAAAARv8AQAAAAb7AAAAEgBzAHQAYQB0AHMARABvAGMAawIAAAHjAAADMQAAAzMAAADt+wAAABQAcwBjAGUAbgBlAHMARABvAGMAawEAAAAAAAAA5QAAAJgA////+wAAAFoAcwB0AHIAZQBhAG0AZQBsAGUAbQBlAG4AdABzAF8AbwBiAHMAbABpAHYAZQBfAHcAaQBkAGcAZQB0AHMAXwBjAG8AbgB0AHIAbwBsAF8AYwBlAG4AdABlAHIAAAABMQAAAV4AAAAAAAAAAPsAAAASAG0AaQB4AGUAcgBEAG8AYwBrAQAAAOkAAAFBAAAAtgD////7AAAAHgB0AHIAYQBuAHMAaQB0AGkAbwBuAHMARABvAGMAawEAAAIuAAADZAAAAIIA////+wAAABgAYwBvAG4AdAByAG8AbABzAEQAbwBjAGsBAAAFlgAAAeoAAAE4AP///wAABiQAAAKVAAAABAAAAAQAAAAIAAAACPwAAAAA\n",
         )
         .unwrap();
 
@@ -454,6 +457,9 @@ mod tests {
         assert_eq!(global.active_collection, "Main Rig");
         assert!(global.ui.studio_mode);
         assert!(global.ui.show_safe_areas);
+        assert!(global.ui.mixer_vertical);
+        assert!((global.ui.dock_layout.left_width - 344.0).abs() < 1e-3);
+        assert_eq!(global.ui.dock_layout.placements.len(), 6);
         assert!(global.confirm_stream_start);
 
         let profile: ProfileConfig =

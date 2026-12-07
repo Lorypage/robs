@@ -1,38 +1,35 @@
-//! OBS 32-style Audio Mixer dock with multi-channel 3-zone dB volume meters,
-//! logarithmic fader sliders, horizontal/vertical layouts, and per-source controls.
+//! OBS Studio 28+ Yami Audio Mixer dock with sleek horizontal stacked audio strips
+//! (and optional vertical console columns), 3-zone dB volume meters, custom thin
+//! OBS logarithmic fader sliders, and flat bottom toolbar controls.
 //!
 //! Each audio-capable source in [`robs_core::engine::StudioEngine`] is rendered
-//! with:
-//! - Source name header, category pills (`Pinned`, `Hidden`, `Unassigned`, `Locked`),
-//!   and a live monospace dB readout (`-XX.X dB` or `-inf dB`).
-//! - A custom [`egui::Painter`] multi-channel volume meter ([`paint_volume_meter`])
-//!   mapping `-60.0..=0.0 dB` across OBS's three color zones (green `[-60..-20]`,
-//!   yellow `[-20..-9]`, red `[-9..0]`) with a `3px` peak-hold tick, `3px` dark
-//!   RMS magnitude tick, clip flash indicator (`>= 0 dB`), and dB scale labels.
-//! - A logarithmic fader slider driven by [`FaderCurve::Logarithmic`] that
-//!   respects `volume_locked` and propagates changes immediately to both
-//!   `StudioEngine` and [`StudioRuntime::sync_source_audio`].
-//! - Mute, audio monitoring, and gear popup menu controls, plus a persistent
-//!   bottom toolbar for revealing hidden sources, switching between Horizontal
-//!   and Vertical layouts, and opening Advanced Audio Properties.
+//! directly on the dock surface (no heavy card frames) with:
+//! - Header row: Source name (left, truncated cleanly) and live dB readout (right, muted `#9DA3B4`).
+//! - Multi-channel 3-zone dB volume meter ([`paint_volume_meter`]) mapping `-60.0..=0.0 dB`
+//!   across OBS's green (`[-60..-20]`), yellow (`[-20..-9]`), and red (`[-9..0]`) zones with
+//!   a `3px` peak-hold tick, `3px` dark RMS magnitude tick, clip flash indicator, and adaptive
+//!   `-60 -55 ... -5 0` dB scale labels.
+//! - Controls row: sleek thin OBS logarithmic volume slider (`#3C404D` rail, `#476BD7` blue fill,
+//!   crisp white handle) plus flat Mute toggle and vertical three-dot (`MoreVert`) context menu.
+//! - Fixed `28px` flat bottom toolbar with `Gear` (Advanced Audio Properties) and `MoreVert`
+//!   (Vertical/Horizontal Layout toggle, Unhide All, Show Hidden Sources).
 
 use egui::{
-    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Popup,
-    PopupCloseBehavior, Rect, Response, RichText, ScrollArea, Sense, Slider, Stroke, StrokeKind,
-    Ui, Vec2, pos2, vec2,
+    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Popup,
+    PopupCloseBehavior, Rect, Response, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui,
+    pos2, vec2,
 };
 use robs_audio::fader::{FaderCurve, db_to_mul, mul_to_db};
 use robs_audio::volmeter::{ChannelMeter, VolmeterSnapshot};
 use robs_core::ids::SourceId;
 use robs_core::source::SourceRecord;
-use robs_core::types::MonitoringType;
 
-use crate::icons::{Icon, icon_button, paint_icon};
+use crate::icons::{Icon, flat_icon_button};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 use crate::theme::{
-    BG_BASE, GREEN, GREEN_BG, GREY5, INPUT_BG, PRIMARY, PRIMARY_LIGHT, RED, RED_BG, TEAL, TEXT,
-    TEXT_MUTED, YELLOW, YELLOW_BG,
+    BG_BASE, GREEN, GREEN_BG, GREY5, INPUT_BG, PRIMARY_LIGHT, RED, RED_BG, TEXT, TEXT_MUTED,
+    YELLOW, YELLOW_BG,
 };
 
 /// Minimum display floor of the audio volume meter in decibels (`-60.0 dBFS`).
@@ -47,7 +44,10 @@ pub const METER_ERROR_DB: f32 = -9.0;
 /// Maximum full-scale ceiling of the audio volume meter in decibels (`0.0 dBFS`).
 pub const METER_MAX_DB: f32 = 0.0;
 
-/// Thickness of each individual audio channel bar in logical pixels.
+/// Fixed height reserved for the pinned bottom toolbar panel in the Audio Mixer dock.
+const TOOLBAR_HEIGHT: f32 = 28.0;
+
+/// Thickness of each individual audio channel bar in logical pixels (`4px * 2 + 1px = 9px` stereo).
 const CHANNEL_BAR_THICKNESS: f32 = 4.0;
 
 /// Spacing between adjacent channel bars in logical pixels.
@@ -65,8 +65,25 @@ const CLIP_INDICATOR_GAP: f32 = 1.0;
 /// Maximum number of discrete channels displayed in a single volume meter (7.1 = 8ch).
 const MAX_DISPLAY_CHANNELS: usize = 8;
 
-/// Major scale tick positions in decibels displayed alongside the volume meter.
-const METER_SCALE_TICKS_DB: [f32; 7] = [-60.0, -48.0, -36.0, -24.0, -12.0, -6.0, 0.0];
+/// Primary text color for audio source names (`#E6E8EE`).
+const SOURCE_TEXT_COLOR: Color32 = Color32::from_rgb(0xE6, 0xE8, 0xEE);
+
+/// Muted slate color for right-aligned dB readouts and subtle mixer icons (`#9DA3B4`).
+const DB_READOUT_COLOR: Color32 = Color32::from_rgb(0x9D, 0xA3, 0xB4);
+
+/// All 13 OBS horizontal scale tick positions in `5 dB` increments (`-60` through `0`).
+const HORIZONTAL_TICK_MARKS_DB: [i32; 13] = [
+    -60, -55, -50, -45, -40, -35, -30, -25, -20, -15, -10, -5, 0,
+];
+
+/// Medium-density horizontal dB labels (`10 dB` step) when bar width is moderately narrow.
+const HORIZONTAL_LABELS_MEDIUM_DB: [i32; 7] = [-60, -50, -40, -30, -20, -10, 0];
+
+/// Compact horizontal dB labels (`20 dB` step) when bar width is narrow.
+const HORIZONTAL_LABELS_COMPACT_DB: [i32; 4] = [-60, -40, -20, 0];
+
+/// Ultra-compact horizontal dB labels when bar width is very small.
+const HORIZONTAL_LABELS_MINIMAL_DB: [i32; 3] = [-60, -20, 0];
 
 /// Minimum vertical meter height in logical pixels required to render all 7 OBS dB scale labels
 /// without adjacent label collisions (`0`/`-6` and `-48`/`-60`).
@@ -137,6 +154,21 @@ pub fn format_db_readout(volume_mul: f32) -> String {
     }
 }
 
+/// Selects the horizontal dB scale labels that fit cleanly within `bar_len` logical pixels
+/// without overlapping adjacent labels.
+#[must_use]
+fn horizontal_meter_scale_labels(bar_len: f32) -> &'static [i32] {
+    if !bar_len.is_finite() || bar_len < 95.0 {
+        &HORIZONTAL_LABELS_MINIMAL_DB
+    } else if bar_len < 155.0 {
+        &HORIZONTAL_LABELS_COMPACT_DB
+    } else if bar_len < 280.0 {
+        &HORIZONTAL_LABELS_MEDIUM_DB
+    } else {
+        &HORIZONTAL_TICK_MARKS_DB
+    }
+}
+
 /// Selects the vertical volume meter dB scale labels that fit cleanly within `meter_height`
 /// logical pixels without adjacent label overlap.
 ///
@@ -183,7 +215,6 @@ struct MixerEntry {
     name: String,
     volume: f32,
     muted: bool,
-    monitoring: MonitoringType,
     mixers_mask: u8,
     hidden_in_mixer: bool,
     pinned_in_mixer: bool,
@@ -198,7 +229,6 @@ impl MixerEntry {
             name: source.name.clone(),
             volume: source.audio.volume,
             muted: source.audio.muted,
-            monitoring: source.audio.monitoring,
             mixers_mask: source.audio.mixers_mask,
             hidden_in_mixer: source.audio.hidden_in_mixer,
             pinned_in_mixer: source.audio.pinned_in_mixer,
@@ -209,13 +239,6 @@ impl MixerEntry {
 
     fn is_unassigned(&self) -> bool {
         self.mixers_mask == 0
-    }
-
-    fn is_monitored(&self) -> bool {
-        matches!(
-            self.monitoring,
-            MonitoringType::MonitorOnly | MonitoringType::MonitorAndOutput
-        )
     }
 }
 
@@ -244,23 +267,42 @@ fn collect_mixer_entries(sources: &[SourceRecord], show_hidden: bool) -> (Vec<Mi
     (entries, hidden_count)
 }
 
+/// Transient inline rename draft stored in egui per-context temp memory for the Audio Mixer.
+#[derive(Clone, Debug)]
+struct MixerRenameState {
+    source_id: SourceId,
+    draft: String,
+    needs_focus: bool,
+}
+
 /// Deferred mixer user interaction applied cleanly after releasing read locks.
 enum MixerAction {
     SetVolume(SourceId, f32),
     SetMuted(SourceId, bool),
-    SetMonitoring(SourceId, MonitoringType),
     ToggleVolumeLock(SourceId),
     TogglePinned(SourceId),
     ToggleHidden(SourceId),
+    UnhideAll,
+    StartRename(SourceId, String),
+    CommitRename(SourceId, String),
+    CancelRename,
     OpenProperties(SourceId),
     OpenFilters(SourceId),
     OpenAdvAudio,
     SetVerticalLayout(bool),
 }
 
-/// Renders the OBS 32-style Audio Mixer dock inside `ui`.
+/// Renders the OBS Studio Yami Audio Mixer dock inside `ui`.
 ///
-/// Supports both horizontal stacked source rows and vertical console-style
+/// Alias for [`render_audio_mixer_dock`] matching the uniform `render(ui, runtime, ui_state)`
+/// signature across all docks.
+pub fn render(ui: &mut Ui, runtime: &mut StudioRuntime, ui_state: &mut UiState) {
+    render_audio_mixer_dock(ui, runtime, ui_state);
+}
+
+/// Renders the OBS Studio Yami Audio Mixer dock inside `ui`.
+///
+/// Supports both horizontal stacked source rows (OBS default) and vertical console-style
 /// columns controlled by `engine.global.ui.mixer_vertical`. All audio mutations
 /// immediately update [`robs_core::engine::StudioEngine`] and synchronize the
 /// live audio pipeline via [`StudioRuntime::sync_source_audio`].
@@ -278,21 +320,21 @@ pub fn render_audio_mixer_dock(
         (entries, hidden_count, engine.global.ui.mixer_vertical)
     };
 
+    let rename_state_id = ui.scope_id().with("robs_mixer_inline_rename");
+    let mut rename_state: Option<MixerRenameState> =
+        ui.data_mut(|d| d.get_temp(rename_state_id));
+
     let mut actions: Vec<MixerAction> = Vec::new();
 
-    // Pinned fixed-height bottom toolbar panel so it never shifts or pushes the dock taller.
+    // Pinned 28px flat bottom toolbar: Gear (Advanced Audio Properties) + MoreVert (Layout / Unhide).
     egui::Panel::bottom("robs_mixer_toolbar")
-        .exact_size(28.0)
+        .exact_size(TOOLBAR_HEIGHT)
         .resizable(false)
+        .show_separator_line(true)
         .frame(
             Frame::new()
                 .fill(BG_BASE)
-                .inner_margin(Margin {
-                    left: 0,
-                    right: 0,
-                    top: 4,
-                    bottom: 2,
-                }),
+                .inner_margin(Margin::symmetric(4, 2)),
         )
         .show(ui, |ui| {
             render_bottom_toolbar(ui, ui_state, hidden_count, mixer_vertical, &mut actions);
@@ -305,13 +347,18 @@ pub fn render_audio_mixer_dock(
             if entries.is_empty() {
                 render_empty_state(ui, hidden_count);
             } else if mixer_vertical {
-                render_vertical_mixer(ui, runtime, &entries, &mut actions);
+                render_vertical_mixer(ui, runtime, &entries, &mut rename_state, &mut actions);
             } else {
-                render_horizontal_mixer(ui, runtime, &entries, &mut actions);
+                render_horizontal_mixer(ui, runtime, &entries, &mut rename_state, &mut actions);
             }
         });
 
-    apply_mixer_actions(runtime, ui_state, actions);
+    apply_mixer_actions(runtime, ui_state, &mut rename_state, actions);
+    if let Some(state) = rename_state {
+        ui.data_mut(|d| d.insert_temp(rename_state_id, state));
+    } else {
+        ui.data_mut(|d| d.remove::<MixerRenameState>(rename_state_id));
+    }
 }
 
 /// Renders a clean placeholder when no visible audio sources are present.
@@ -319,7 +366,7 @@ fn render_empty_state(ui: &mut Ui, hidden_count: usize) {
     ui.centered_and_justified(|ui| {
         let msg = if hidden_count > 0 {
             format!(
-                "All {hidden_count} audio source(s) are hidden.\nClick \"Hidden ({hidden_count})\" below to reveal them."
+                "All {hidden_count} audio source(s) are hidden.\nOpen the menu below to unhide them."
             )
         } else {
             "No audio sources in the current scene collection.".to_owned()
@@ -328,155 +375,145 @@ fn render_empty_state(ui: &mut Ui, hidden_count: usize) {
     });
 }
 
-/// Renders audio sources as stacked horizontal rows (OBS default layout).
+/// Renders audio sources as clean stacked horizontal strips directly on the dock body
+/// with subtle `6px` vertical separation (OBS Studio default layout).
 fn render_horizontal_mixer(
     ui: &mut Ui,
     runtime: &StudioRuntime,
     entries: &[MixerEntry],
+    rename_state: &mut Option<MixerRenameState>,
     actions: &mut Vec<MixerAction>,
 ) {
     ScrollArea::vertical()
         .id_salt("audio_mixer_horizontal_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 5.0;
-            for entry in entries {
-                let snapshot = runtime.volmeter_for(entry.id);
-                render_horizontal_source_card(ui, entry, &snapshot, actions);
-            }
-        });
-}
-
-/// Renders audio sources as side-by-side vertical console strips.
-fn render_vertical_mixer(
-    ui: &mut Ui,
-    runtime: &StudioRuntime,
-    entries: &[MixerEntry],
-    actions: &mut Vec<MixerAction>,
-) {
-    // Keep meter and fader height uniform and strictly bounded so vertical columns never
-    // feed back into dock height.
-    let meter_height = (ui.available_height() - 134.0).clamp(64.0, 160.0);
-
-    ScrollArea::both()
-        .id_salt("audio_mixer_vertical_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for entry in entries {
-                    let snapshot = runtime.volmeter_for(entry.id);
-                    render_vertical_source_column(ui, entry, &snapshot, meter_height, actions);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (idx, entry) in entries.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(6.0);
                 }
-            });
+                let snapshot = runtime.volmeter_for(entry.id);
+                render_horizontal_source_strip(ui, entry, &snapshot, rename_state, actions);
+            }
+            ui.add_space(4.0);
         });
 }
 
-/// Renders a single audio source strip in horizontal row layout.
-fn render_horizontal_source_card(
+/// Renders a single OBS-style horizontal audio strip directly on the dock surface (no card box).
+fn render_horizontal_source_strip(
     ui: &mut Ui,
     entry: &MixerEntry,
     snapshot: &VolmeterSnapshot,
+    rename_state: &mut Option<MixerRenameState>,
     actions: &mut Vec<MixerAction>,
 ) {
-    let border_color = if entry.is_unassigned() {
-        YELLOW.gamma_multiply(0.65)
-    } else if entry.pinned_in_mixer {
-        PRIMARY.gamma_multiply(0.75)
-    } else {
-        GREY5
-    };
+    let strip_w = (ui.available_width() - 6.0).max(110.0);
 
-    // Pre-subtract frame horizontal margins (2*8px) + border (2px) so setting inner width
-    // never expands the card wider than the ScrollArea viewport.
-    let card_inner_w = (ui.available_width() - 18.0).max(120.0);
-
-    let card_resp = Frame::new()
-        .fill(BG_BASE)
-        .stroke(Stroke::new(1.0, border_color))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(8, 6))
+    let strip_resp = Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(Margin::symmetric(4, 2))
         .show(ui, |ui| {
-            ui.set_width(card_inner_w);
-            ui.set_max_width(card_inner_w);
+            ui.set_width(strip_w);
+            ui.set_max_width(strip_w);
 
-            // Row 1: Source name + category pills (left) and live dB readout (right).
+            // Row 1: Source Name (left, cleanly truncated) + dB readout (right, muted #9DA3B4).
             ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let db_text = format_db_readout(entry.volume);
-                    let db_color = if entry.muted || entry.volume <= 0.0 {
-                        TEXT_MUTED
-                    } else {
-                        TEXT
-                    };
-                    let db_resp = ui
-                        .add(
-                            egui::Label::new(
-                                RichText::new(db_text)
-                                    .font(FontId::monospace(11.0))
-                                    .color(db_color),
-                            )
-                            .sense(Sense::click()),
-                        )
-                        .on_hover_text(if entry.volume_locked {
-                            "Volume is locked"
-                        } else {
-                            "Double-click to reset to 0.0 dB"
-                        });
-                    if !entry.volume_locked && db_resp.double_clicked() {
-                        actions.push(MixerAction::SetVolume(entry.id, db_to_mul(0.0)));
-                    }
+                ui.spacing_mut().item_spacing.x = 6.0;
 
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let pill_count = usize::from(entry.is_unassigned())
-                            + usize::from(entry.pinned_in_mixer)
-                            + usize::from(entry.hidden_in_mixer)
-                            + usize::from(entry.volume_locked);
-                        let pills_reserve = (pill_count as f32) * 58.0;
-                        let max_name_w = (ui.available_width() - pills_reserve).max(48.0);
-                        let name_color = if entry.hidden_in_mixer {
+                let is_renaming = rename_state
+                    .as_ref()
+                    .is_some_and(|st| st.source_id == entry.id);
+
+                if is_renaming {
+                    if let Some(st) = rename_state.as_mut() {
+                        let resp = ui.add(
+                            TextEdit::singleline(&mut st.draft)
+                                .desired_width((ui.available_width() - 60.0).max(48.0))
+                                .id(ui.scope_id().with(("mixer_rename_edit", entry.id))),
+                        );
+                        if st.needs_focus {
+                            resp.request_focus();
+                            st.needs_focus = false;
+                        }
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            actions.push(MixerAction::CancelRename);
+                        } else if ui.input(|i| i.key_pressed(Key::Enter))
+                            || (resp.lost_focus() && !st.needs_focus)
+                        {
+                            actions.push(MixerAction::CommitRename(entry.id, st.draft.clone()));
+                        }
+                    }
+                } else {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let db_text = format_db_readout(entry.volume);
+                        let db_color = if entry.muted || entry.volume <= 0.0 {
                             TEXT_MUTED
                         } else {
-                            TEXT
+                            DB_READOUT_COLOR
                         };
-                        ui.scope(|ui| {
-                            ui.set_max_width(max_name_w);
-                            ui.add(
+                        let db_resp = ui
+                            .add(
                                 egui::Label::new(
-                                    RichText::new(&entry.name)
-                                        .strong()
-                                        .size(12.5)
-                                        .color(name_color),
+                                    RichText::new(db_text)
+                                        .size(11.5)
+                                        .color(db_color),
                                 )
-                                .truncate(),
+                                .sense(Sense::click()),
                             )
-                            .on_hover_text(&entry.name);
-                        });
+                            .on_hover_text(if entry.volume_locked {
+                                "Volume is locked"
+                            } else {
+                                "Double-click to reset to 0.0 dB"
+                            });
+                        if !entry.volume_locked && db_resp.double_clicked() {
+                            actions.push(MixerAction::SetVolume(entry.id, db_to_mul(0.0)));
+                        }
 
-                        render_category_pills(ui, entry);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let name_color = if entry.hidden_in_mixer {
+                                TEXT_MUTED
+                            } else {
+                                SOURCE_TEXT_COLOR
+                            };
+                            let max_name_w = ui.available_width().max(32.0);
+                            ui.scope(|ui| {
+                                ui.set_max_width(max_name_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&entry.name)
+                                            .size(12.5)
+                                            .color(name_color),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&entry.name);
+                            });
+                        });
                     });
-                });
+                }
             });
 
-            ui.add_space(3.0);
+            ui.add_space(2.0);
 
-            // Row 2: Custom multi-channel 3-zone dB volume meter.
+            // Row 2: Sleek thin dual-channel horizontal dB meter + compact dB tick marks below.
             paint_volume_meter(ui, snapshot, entry.muted, entry.enabled, false);
 
             ui.add_space(3.0);
 
-            // Row 3: Logarithmic fader slider + Mute / Monitor / Gear buttons.
+            // Row 3: Sleek thin OBS volume slider + flat Mute toggle + MoreVert context menu.
             ui.horizontal(|ui| {
-                let controls_reserve = 104.0;
-                let slider_w = (ui.available_width() - controls_reserve).max(40.0);
-                ui.spacing_mut().slider_width = slider_w;
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let right_buttons_w = 22.0 + 2.0 + 22.0 + 4.0;
+                let slider_w = (ui.available_width() - right_buttons_w).max(40.0);
 
                 let mut def = FaderCurve::Logarithmic.mul_to_deflection(entry.volume);
-                let slider_resp = ui.add_enabled(
+                let slider_resp = paint_obs_volume_slider(
+                    ui,
+                    slider_w,
+                    &mut def,
                     !entry.volume_locked,
-                    Slider::new(&mut def, 0.0..=1.0)
-                        .show_value(false)
-                        .trailing_fill(true),
+                    entry.muted,
                 );
                 if slider_resp.changed() {
                     let new_mul = FaderCurve::Logarithmic.deflection_to_mul(def);
@@ -486,7 +523,7 @@ fn render_horizontal_source_card(
                     actions.push(MixerAction::SetVolume(entry.id, db_to_mul(0.0)));
                 }
                 if entry.volume_locked {
-                    slider_resp.on_disabled_hover_text("Volume locked - unlock from the gear menu");
+                    slider_resp.on_disabled_hover_text("Volume locked - unlock from menu");
                 } else {
                     slider_resp.on_hover_text(format!(
                         "{} (double-click to reset to 0.0 dB)",
@@ -495,87 +532,126 @@ fn render_horizontal_source_card(
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    render_gear_menu_button(ui, entry, actions);
-                    render_monitor_button(ui, entry, actions);
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    render_more_menu_button(ui, entry, actions);
                     render_mute_button(ui, entry, actions);
                 });
             });
         })
         .response;
 
-    card_resp.context_menu(|ui| {
+    strip_resp.context_menu(|ui| {
         render_source_menu_items(ui, entry, actions);
     });
 }
 
-/// Renders a single audio source strip in vertical column layout.
+/// Renders audio sources as side-by-side compact vertical console strips (`~76px` wide,
+/// matching OBS Studio 32.0.2 Vertical Layout) directly on the dock body with no heavy card boxes.
+fn render_vertical_mixer(
+    ui: &mut Ui,
+    runtime: &StudioRuntime,
+    entries: &[MixerEntry],
+    rename_state: &mut Option<MixerRenameState>,
+    actions: &mut Vec<MixerAction>,
+) {
+    let meter_height = (ui.available_height() - 96.0).clamp(64.0, 160.0);
+
+    ScrollArea::both()
+        .id_salt("audio_mixer_vertical_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (idx, entry) in entries.iter().enumerate() {
+                    if idx > 0 {
+                        let sep_rect = ui.allocate_space(vec2(1.0, meter_height + 80.0)).1;
+                        ui.painter().rect_filled(sep_rect, CornerRadius::ZERO, GREY5);
+                    }
+                    let snapshot = runtime.volmeter_for(entry.id);
+                    render_vertical_source_column(
+                        ui,
+                        entry,
+                        &snapshot,
+                        meter_height,
+                        rename_state,
+                        actions,
+                    );
+                }
+            });
+        });
+}
+
+/// Renders a single compact `~76px` audio source strip in OBS 32.0.2 vertical column layout.
 fn render_vertical_source_column(
     ui: &mut Ui,
     entry: &MixerEntry,
     snapshot: &VolmeterSnapshot,
     meter_height: f32,
+    rename_state: &mut Option<MixerRenameState>,
     actions: &mut Vec<MixerAction>,
 ) {
-    let column_width = 116.0;
-    let border_color = if entry.is_unassigned() {
-        YELLOW.gamma_multiply(0.65)
-    } else if entry.pinned_in_mixer {
-        PRIMARY.gamma_multiply(0.75)
-    } else {
-        GREY5
-    };
+    let column_width = 76.0;
 
-    let card_resp = Frame::new()
-        .fill(BG_BASE)
-        .stroke(Stroke::new(1.0, border_color))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 6))
+    let strip_resp = Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(Margin::symmetric(2, 2))
         .show(ui, |ui| {
             ui.set_width(column_width);
+            ui.set_max_width(column_width);
 
             ui.vertical_centered(|ui| {
-                // Header name (single truncated line with full-name tooltip).
-                let name_color = if entry.hidden_in_mixer {
-                    TEXT_MUTED
+                // Header name (inline rename editor or clipped single line).
+                let is_renaming = rename_state
+                    .as_ref()
+                    .is_some_and(|st| st.source_id == entry.id);
+
+                if is_renaming {
+                    if let Some(st) = rename_state.as_mut() {
+                        let resp = ui.add(
+                            TextEdit::singleline(&mut st.draft)
+                                .desired_width(column_width - 4.0)
+                                .id(ui.scope_id().with(("mixer_v_rename_edit", entry.id))),
+                        );
+                        if st.needs_focus {
+                            resp.request_focus();
+                            st.needs_focus = false;
+                        }
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            actions.push(MixerAction::CancelRename);
+                        } else if ui.input(|i| i.key_pressed(Key::Enter))
+                            || (resp.lost_focus() && !st.needs_focus)
+                        {
+                            actions.push(MixerAction::CommitRename(entry.id, st.draft.clone()));
+                        }
+                    }
                 } else {
-                    TEXT
-                };
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&entry.name)
-                            .strong()
-                            .size(12.0)
-                            .color(name_color),
+                    let name_color = if entry.hidden_in_mixer {
+                        TEXT_MUTED
+                    } else {
+                        SOURCE_TEXT_COLOR
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&entry.name)
+                                .size(11.5)
+                                .color(name_color),
+                        )
+                        .truncate(),
                     )
-                    .truncate(),
-                )
-                .on_hover_text(&entry.name);
+                    .on_hover_text(&entry.name);
+                }
 
-                // Fixed-height pill slot so every vertical column aligns cleanly.
-                ui.allocate_ui_with_layout(
-                    vec2(column_width, 18.0),
-                    Layout::centered_and_justified(egui::Direction::LeftToRight),
-                    |ui| {
-                        render_vertical_primary_pill(ui, entry);
-                    },
-                );
-
-                // Live dB readout.
+                // Live dB readout directly below source name.
                 let db_text = format_db_readout(entry.volume);
                 let db_color = if entry.muted || entry.volume <= 0.0 {
                     TEXT_MUTED
                 } else {
-                    TEXT
+                    DB_READOUT_COLOR
                 };
                 let db_resp = ui
                     .add(
-                        egui::Label::new(
-                            RichText::new(db_text)
-                                .font(FontId::monospace(10.5))
-                                .color(db_color),
-                        )
-                        .sense(Sense::click()),
+                        egui::Label::new(RichText::new(db_text).size(10.5).color(db_color))
+                            .sense(Sense::click()),
                     )
                     .on_hover_text(if entry.volume_locked {
                         "Volume is locked"
@@ -586,23 +662,22 @@ fn render_vertical_source_column(
                     actions.push(MixerAction::SetVolume(entry.id, db_to_mul(0.0)));
                 }
 
-                ui.add_space(4.0);
+                ui.add_space(3.0);
 
-                // Center body: Vertical logarithmic fader beside vertical volume meter.
+                // Center body: Vertical blue OBS volume slider on left + sleek vertical stereo meter with dB ticks on right.
                 ui.allocate_ui_with_layout(
                     vec2(column_width, meter_height),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.add_space(6.0);
-                        ui.spacing_mut().slider_width = (meter_height - 14.0).max(36.0);
-
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.add_space(4.0);
                         let mut def = FaderCurve::Logarithmic.mul_to_deflection(entry.volume);
-                        let slider_resp = ui.add_enabled(
+                        let slider_resp = paint_obs_volume_slider_vertical(
+                            ui,
+                            meter_height,
+                            &mut def,
                             !entry.volume_locked,
-                            Slider::new(&mut def, 0.0..=1.0)
-                                .vertical()
-                                .show_value(false)
-                                .trailing_fill(true),
+                            entry.muted,
                         );
                         if slider_resp.changed() {
                             let new_mul = FaderCurve::Logarithmic.deflection_to_mul(def);
@@ -612,8 +687,7 @@ fn render_vertical_source_column(
                             actions.push(MixerAction::SetVolume(entry.id, db_to_mul(0.0)));
                         }
                         if entry.volume_locked {
-                            slider_resp
-                                .on_disabled_hover_text("Volume locked - unlock from the gear menu");
+                            slider_resp.on_disabled_hover_text("Volume locked - unlock from menu");
                         } else {
                             slider_resp.on_hover_text(format!(
                                 "{} (double-click to reset to 0.0 dB)",
@@ -621,7 +695,6 @@ fn render_vertical_source_column(
                             ));
                         }
 
-                        ui.add_space(4.0);
                         paint_volume_meter_sized(
                             ui,
                             snapshot,
@@ -633,122 +706,185 @@ fn render_vertical_source_column(
                     },
                 );
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
 
-                // Bottom control buttons row: Mute | Monitor | Gear.
+                // Bottom flat control buttons row: Mute | MoreVert.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let total_btn_w = 24.0 * 3.0 + 4.0 * 2.0;
+                    let total_btn_w = 22.0 * 2.0 + 4.0;
                     let pad = ((column_width - total_btn_w) * 0.5).max(0.0);
                     ui.add_space(pad);
                     render_mute_button(ui, entry, actions);
-                    render_monitor_button(ui, entry, actions);
-                    render_gear_menu_button(ui, entry, actions);
+                    render_more_menu_button(ui, entry, actions);
                 });
             });
         })
         .response;
 
-    card_resp.context_menu(|ui| {
+    strip_resp.context_menu(|ui| {
         render_source_menu_items(ui, entry, actions);
     });
 }
 
-/// Renders all applicable status/category pills inline (used in horizontal rows).
-fn render_category_pills(ui: &mut Ui, entry: &MixerEntry) {
-    if entry.is_unassigned() {
-        draw_pill(
-            ui,
-            "Unassigned",
-            YELLOW_BG,
-            YELLOW,
-            Some("Warning: this source is not assigned to any output audio track (Tracks 1-6)."),
+/// Paints a sleek thin horizontal OBS Studio volume fader slider (`#3C404D` dark rail,
+/// `#476BD7` blue active fill, crisp white circular handle).
+fn paint_obs_volume_slider(
+    ui: &mut Ui,
+    width: f32,
+    value: &mut f32,
+    enabled: bool,
+    muted: bool,
+) -> Response {
+    let height = 20.0;
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(vec2(width.max(32.0), height), sense);
+
+    let handle_radius = 6.0;
+    let track_left = rect.left() + handle_radius;
+    let track_right = (rect.right() - handle_radius).max(track_left + 1.0);
+    let track_span = (track_right - track_left).max(1.0);
+
+    if enabled && (response.dragged() || response.clicked()) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let new_val = ((pos.x - track_left) / track_span).clamp(0.0, 1.0);
+            if (new_val - *value).abs() > f32::EPSILON {
+                *value = new_val;
+                response.mark_changed();
+            }
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let cy = rect.center().y;
+        let rail_half_h = 2.0;
+        let rail_rect = Rect::from_min_max(
+            pos2(track_left, cy - rail_half_h),
+            pos2(track_right, cy + rail_half_h),
+        );
+
+        // Dark rail background (#3C404D).
+        painter.rect_filled(rail_rect, CornerRadius::same(2), INPUT_BG);
+
+        let frac = value.clamp(0.0, 1.0);
+        let handle_x = track_left + frac * track_span;
+
+        // Blue active fill (#476BD7), desaturated when muted or locked.
+        let fill_color = if !enabled || muted {
+            MUTED_FG_NOMINAL
+        } else {
+            PRIMARY_LIGHT
+        };
+        if handle_x > track_left {
+            let active_rect = Rect::from_min_max(
+                pos2(track_left, cy - rail_half_h),
+                pos2(handle_x, cy + rail_half_h),
+            );
+            painter.rect_filled(active_rect, CornerRadius::same(2), fill_color);
+        }
+
+        // Crisp white circular handle.
+        let radius = if enabled && (response.hovered() || response.dragged()) {
+            handle_radius + 0.75
+        } else {
+            handle_radius
+        };
+        let handle_fill = if enabled { TEXT } else { TEXT_MUTED };
+        let handle_center = pos2(handle_x, cy);
+        painter.circle_filled(handle_center, radius, handle_fill);
+        painter.circle_stroke(
+            handle_center,
+            radius,
+            Stroke::new(1.0, Color32::from_rgb(0x1D, 0x1F, 0x26)),
         );
     }
-    if entry.pinned_in_mixer {
-        draw_pill(
-            ui,
-            "Pinned",
-            PRIMARY.gamma_multiply(0.32),
-            PRIMARY_LIGHT,
-            Some("Pinned to the top of the Audio Mixer"),
-        );
-    }
-    if entry.hidden_in_mixer {
-        draw_pill(
-            ui,
-            "Hidden",
-            INPUT_BG,
-            TEXT_MUTED,
-            Some("Hidden in Audio Mixer (revealed via Hidden toggle)"),
-        );
-    }
-    if entry.volume_locked {
-        draw_pill(
-            ui,
-            "Locked",
-            TEAL.gamma_multiply(0.22),
-            TEAL,
-            Some("Volume fader is locked"),
-        );
-    }
+
+    response
 }
 
-/// Renders the highest-priority status pill inside a compact vertical mixer column.
-fn render_vertical_primary_pill(ui: &mut Ui, entry: &MixerEntry) {
-    if entry.is_unassigned() {
-        draw_pill(
-            ui,
-            "Unassigned",
-            YELLOW_BG,
-            YELLOW,
-            Some("Warning: not assigned to any output audio track (Tracks 1-6)."),
+/// Paints a sleek thin vertical OBS Studio volume fader slider for Vertical Mixer Layout.
+fn paint_obs_volume_slider_vertical(
+    ui: &mut Ui,
+    height: f32,
+    value: &mut f32,
+    enabled: bool,
+    muted: bool,
+) -> Response {
+    let width = 18.0;
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(vec2(width, height.max(48.0)), sense);
+
+    let handle_radius = 6.0;
+    let track_top = rect.top() + handle_radius;
+    let track_bottom = (rect.bottom() - handle_radius).max(track_top + 1.0);
+    let track_span = (track_bottom - track_top).max(1.0);
+
+    if enabled && (response.dragged() || response.clicked()) {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let new_val = ((track_bottom - pos.y) / track_span).clamp(0.0, 1.0);
+            if (new_val - *value).abs() > f32::EPSILON {
+                *value = new_val;
+                response.mark_changed();
+            }
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let cx = rect.center().x;
+        let rail_half_w = 2.0;
+        let rail_rect = Rect::from_min_max(
+            pos2(cx - rail_half_w, track_top),
+            pos2(cx + rail_half_w, track_bottom),
         );
-    } else if entry.hidden_in_mixer {
-        draw_pill(ui, "Hidden", INPUT_BG, TEXT_MUTED, Some("Hidden in mixer"));
-    } else if entry.pinned_in_mixer {
-        draw_pill(
-            ui,
-            "Pinned",
-            PRIMARY.gamma_multiply(0.32),
-            PRIMARY_LIGHT,
-            Some("Pinned source"),
-        );
-    } else if entry.volume_locked {
-        draw_pill(
-            ui,
-            "Locked",
-            TEAL.gamma_multiply(0.22),
-            TEAL,
-            Some("Volume fader is locked"),
+        painter.rect_filled(rail_rect, CornerRadius::same(2), INPUT_BG);
+
+        let frac = value.clamp(0.0, 1.0);
+        let handle_y = track_bottom - frac * track_span;
+        let fill_color = if !enabled || muted {
+            MUTED_FG_NOMINAL
+        } else {
+            PRIMARY_LIGHT
+        };
+        if handle_y < track_bottom {
+            let active_rect = Rect::from_min_max(
+                pos2(cx - rail_half_w, handle_y),
+                pos2(cx + rail_half_w, track_bottom),
+            );
+            painter.rect_filled(active_rect, CornerRadius::same(2), fill_color);
+        }
+
+        let radius = if enabled && (response.hovered() || response.dragged()) {
+            handle_radius + 0.75
+        } else {
+            handle_radius
+        };
+        let handle_fill = if enabled { TEXT } else { TEXT_MUTED };
+        let handle_center = pos2(cx, handle_y);
+        painter.circle_filled(handle_center, radius, handle_fill);
+        painter.circle_stroke(
+            handle_center,
+            radius,
+            Stroke::new(1.0, Color32::from_rgb(0x1D, 0x1F, 0x26)),
         );
     }
+
+    response
 }
 
-/// Paints a compact rounded category pill badge with optional hover tooltip.
-fn draw_pill(ui: &mut Ui, label: &str, fill: Color32, text_color: Color32, tooltip: Option<&str>) {
-    let resp = Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, text_color.gamma_multiply(0.65)))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(9.5).strong().color(text_color));
-        })
-        .response;
-
-    if let Some(tip) = tooltip {
-        resp.on_hover_text(tip);
-    }
-}
-
-/// Renders the Mute toggle button (red when muted, yellow warning when `mixers_mask == 0`).
+/// Renders the flat borderless Mute toggle button (`SpeakerOn` / `SpeakerMuted` / `SpeakerWarn`).
 fn render_mute_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<MixerAction>) {
-    let (icon, fill, stroke, icon_color, tooltip) = if entry.muted {
+    let (icon, icon_color, tooltip) = if entry.muted {
         (
             Icon::SpeakerMuted,
-            RED_BG,
-            Stroke::new(1.0, RED),
             RED,
             if entry.is_unassigned() {
                 "Muted (Warning: not assigned to any output track) - click to unmute"
@@ -759,100 +895,44 @@ fn render_mute_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<MixerAc
     } else if entry.is_unassigned() {
         (
             Icon::SpeakerWarn,
-            YELLOW_BG,
-            Stroke::new(1.0, YELLOW),
             YELLOW,
             "Warning: not assigned to any audio track - click to mute",
         )
     } else {
-        (
-            Icon::SpeakerOn,
-            INPUT_BG,
-            Stroke::new(1.0, GREY5),
-            TEXT,
-            "Click to mute source",
-        )
+        (Icon::SpeakerOn, SOURCE_TEXT_COLOR, "Click to mute source")
     };
 
-    let resp = styled_icon_button(
-        ui,
-        vec2(24.0, 22.0),
-        icon,
-        fill,
-        stroke,
-        icon_color,
-        tooltip,
-    );
-    if resp.clicked() {
+    if flat_icon_button(ui, vec2(22.0, 22.0), icon, icon_color, tooltip).clicked() {
         actions.push(MixerAction::SetMuted(entry.id, !entry.muted));
     }
 }
 
-/// Renders the Audio Monitoring headphones toggle button (green when active).
-fn render_monitor_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<MixerAction>) {
-    let monitored = entry.is_monitored();
-    let (fill, stroke, icon_color, tooltip) = match entry.monitoring {
-        MonitoringType::MonitorAndOutput => (
-            GREEN_BG,
-            Stroke::new(1.0, GREEN),
-            GREEN,
-            "Monitoring: Monitor and Output - click to turn off",
-        ),
-        MonitoringType::MonitorOnly => (
-            GREEN_BG,
-            Stroke::new(1.0, GREEN),
-            GREEN,
-            "Monitoring: Monitor Only (mute output) - click to turn off",
-        ),
-        MonitoringType::None => (
-            INPUT_BG,
-            Stroke::new(1.0, GREY5),
-            TEXT_MUTED,
-            "Monitoring: Off - click to enable Monitor and Output",
-        ),
-    };
-
-    let resp = styled_icon_button(
+/// Renders the flat borderless vertical three-dot (`MoreVert`) context menu button for a strip.
+fn render_more_menu_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<MixerAction>) {
+    let more_resp = flat_icon_button(
         ui,
-        vec2(24.0, 22.0),
-        Icon::Headphones,
-        fill,
-        stroke,
-        icon_color,
-        tooltip,
-    );
-    if resp.clicked() {
-        let next = if monitored {
-            MonitoringType::None
-        } else {
-            MonitoringType::MonitorAndOutput
-        };
-        actions.push(MixerAction::SetMonitoring(entry.id, next));
-    }
-}
-
-/// Renders the Gear button and its popup menu for a mixer source.
-fn render_gear_menu_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<MixerAction>) {
-    let gear_resp = icon_button(
-        ui,
-        vec2(24.0, 22.0),
-        Icon::Gear,
-        TEXT_MUTED,
+        vec2(22.0, 22.0),
+        Icon::MoreVert,
+        DB_READOUT_COLOR,
         "Source mixer options",
     );
 
-    let popup_id = ui.scope_id().with(("audio_mixer_gear_popup", entry.id));
-    Popup::from_toggle_button_response(&gear_resp)
+    let popup_id = ui.scope_id().with(("audio_mixer_more_popup", entry.id));
+    Popup::from_toggle_button_response(&more_resp)
         .id(popup_id)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_min_width(175.0);
+            ui.set_min_width(180.0);
             render_source_menu_items(ui, entry, actions);
         });
 }
 
-/// Populates the per-source gear/context menu items.
+/// Populates the per-source `MoreVert` / right-click context menu items.
 fn render_source_menu_items(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<MixerAction>) {
+    if ui.button("Rename").clicked() {
+        actions.push(MixerAction::StartRename(entry.id, entry.name.clone()));
+        ui.close();
+    }
     if ui.button("Filters").clicked() {
         actions.push(MixerAction::OpenFilters(entry.id));
         ui.close();
@@ -874,11 +954,7 @@ fn render_source_menu_items(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<M
         ui.close();
     }
 
-    let pin_label = if entry.pinned_in_mixer {
-        "Unpin"
-    } else {
-        "Pin"
-    };
+    let pin_label = if entry.pinned_in_mixer { "Unpin" } else { "Pin" };
     if ui.button(pin_label).clicked() {
         actions.push(MixerAction::TogglePinned(entry.id));
         ui.close();
@@ -902,7 +978,8 @@ fn render_source_menu_items(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<M
     }
 }
 
-/// Renders the persistent Audio Mixer bottom toolbar.
+/// Renders the persistent `28px` flat OBS Audio Mixer bottom toolbar on the bottom-left:
+/// `Gear` (Advanced Audio Properties) + `MoreVert` (Layout toggle, Unhide All).
 fn render_bottom_toolbar(
     ui: &mut Ui,
     ui_state: &mut UiState,
@@ -910,67 +987,74 @@ fn render_bottom_toolbar(
     mixer_vertical: bool,
     actions: &mut Vec<MixerAction>,
 ) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let btn_size = vec2(24.0, 22.0);
 
-        // Left: Hidden (N) toggle pill.
-        let show_hidden = ui_state.show_hidden_mixer_sources;
-        let (pill_fill, pill_stroke, pill_text_color) = if show_hidden {
-            (
-                PRIMARY.gamma_multiply(0.35),
-                Stroke::new(1.0, PRIMARY_LIGHT),
-                TEXT,
-            )
-        } else {
-            (INPUT_BG, Stroke::new(1.0, GREY5), TEXT_MUTED)
-        };
-        let hidden_btn = Button::new(
-            RichText::new(format!("Hidden ({hidden_count})"))
-                .size(11.0)
-                .color(pill_text_color),
+        if flat_icon_button(
+            ui,
+            btn_size,
+            Icon::Gear,
+            SOURCE_TEXT_COLOR,
+            "Advanced Audio Properties",
         )
-        .fill(pill_fill)
-        .stroke(pill_stroke)
-        .corner_radius(CornerRadius::same(10));
-
-        if ui
-            .add_sized(vec2(76.0, 22.0), hidden_btn)
-            .on_hover_text("Toggle visibility of hidden audio mixer sources")
-            .clicked()
+        .clicked()
         {
-            ui_state.show_hidden_mixer_sources = !ui_state.show_hidden_mixer_sources;
+            actions.push(MixerAction::OpenAdvAudio);
         }
 
-        // Right: Compact crisp vector icon buttons for Advanced Audio Properties & Layout toggle.
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let btn_size = vec2(24.0, 22.0);
+        let more_btn = flat_icon_button(
+            ui,
+            btn_size,
+            Icon::MoreVert,
+            SOURCE_TEXT_COLOR,
+            "Audio Mixer Options",
+        );
 
-            if icon_button(
-                ui,
-                btn_size,
-                Icon::Gear,
-                TEXT,
-                "Advanced Audio Properties (volume, balance, sync offset, monitoring, tracks)",
-            )
-            .clicked()
-            {
-                actions.push(MixerAction::OpenAdvAudio);
-            }
+        let popup_id = ui.scope_id().with("robs_mixer_toolbar_more_popup");
+        Popup::from_toggle_button_response(&more_btn)
+            .id(popup_id)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_min_width(180.0);
 
-            let (layout_icon, layout_tip, layout_tint) = if mixer_vertical {
-                (
-                    Icon::List,
-                    "Switch to Horizontal Mixer Layout",
-                    PRIMARY_LIGHT,
-                )
-            } else {
-                (Icon::Grid, "Switch to Vertical Mixer Layout", TEXT)
-            };
-            if icon_button(ui, btn_size, layout_icon, layout_tint, layout_tip).clicked() {
-                actions.push(MixerAction::SetVerticalLayout(!mixer_vertical));
-            }
-        });
+                let layout_label = if mixer_vertical {
+                    "Horizontal Layout"
+                } else {
+                    "Vertical Layout"
+                };
+                if ui.button(layout_label).clicked() {
+                    actions.push(MixerAction::SetVerticalLayout(!mixer_vertical));
+                    ui.close();
+                }
+
+                ui.separator();
+
+                if ui
+                    .add_enabled(hidden_count > 0, Button::new("Unhide All"))
+                    .clicked()
+                {
+                    actions.push(MixerAction::UnhideAll);
+                    ui.close();
+                }
+
+                let show_hidden_label = if ui_state.show_hidden_mixer_sources {
+                    format!("Hide Hidden Sources ({hidden_count})")
+                } else {
+                    format!("Show Hidden Sources ({hidden_count})")
+                };
+                if ui.button(show_hidden_label).clicked() {
+                    ui_state.show_hidden_mixer_sources = !ui_state.show_hidden_mixer_sources;
+                    ui.close();
+                }
+
+                ui.separator();
+
+                if ui.button("Advanced Audio Properties").clicked() {
+                    actions.push(MixerAction::OpenAdvAudio);
+                    ui.close();
+                }
+            });
     });
 }
 
@@ -979,6 +1063,7 @@ fn render_bottom_toolbar(
 fn apply_mixer_actions(
     runtime: &mut StudioRuntime,
     ui_state: &mut UiState,
+    rename_state: &mut Option<MixerRenameState>,
     actions: Vec<MixerAction>,
 ) {
     if actions.is_empty() {
@@ -1001,11 +1086,6 @@ fn apply_mixer_actions(
                         push_unique(&mut dirty_audio_sources, id);
                     }
                 }
-                MixerAction::SetMonitoring(id, monitoring) => {
-                    if engine.set_source_monitoring(id, monitoring).is_ok() {
-                        push_unique(&mut dirty_audio_sources, id);
-                    }
-                }
                 MixerAction::ToggleVolumeLock(id) => {
                     if let Some(src) = engine.get_source_mut(id) {
                         src.audio.volume_locked = !src.audio.volume_locked;
@@ -1020,6 +1100,30 @@ fn apply_mixer_actions(
                     if let Some(src) = engine.get_source_mut(id) {
                         src.audio.hidden_in_mixer = !src.audio.hidden_in_mixer;
                     }
+                }
+                MixerAction::UnhideAll => {
+                    for src in &mut engine.collection.sources {
+                        if src.has_audio() {
+                            src.audio.hidden_in_mixer = false;
+                        }
+                    }
+                }
+                MixerAction::StartRename(id, current_name) => {
+                    *rename_state = Some(MixerRenameState {
+                        source_id: id,
+                        draft: current_name,
+                        needs_focus: true,
+                    });
+                }
+                MixerAction::CommitRename(id, new_name) => {
+                    let trimmed = new_name.trim();
+                    if !trimmed.is_empty() {
+                        let _ = engine.rename_source(id, trimmed);
+                    }
+                    *rename_state = None;
+                }
+                MixerAction::CancelRename => {
+                    *rename_state = None;
                 }
                 MixerAction::OpenProperties(id) => {
                     ui_state.properties_source = Some(id);
@@ -1051,7 +1155,8 @@ fn push_unique(list: &mut Vec<SourceId>, id: SourceId) {
 
 /// Paints an OBS-style multi-channel 3-zone dB volume meter using [`egui::Painter`].
 ///
-/// Renders each channel bar (`4px` thickness, `1px` gap) over OBS's three dB zones:
+/// Renders each channel bar (`4px` thickness, `1px` gap -> `9px` total for stereo) over OBS's
+/// three dB zones:
 /// - Nominal (`-60..=-20 dB`): [`GREEN_BG`] background / [`GREEN`] foreground
 /// - Warning (`-20..=-9 dB`): [`YELLOW_BG`] background / [`YELLOW`] foreground
 /// - Error (`-9..=0 dB`): [`RED_BG`] background / [`RED`] foreground
@@ -1059,8 +1164,7 @@ fn push_unique(list: &mut Vec<SourceId>, id: SourceId) {
 /// When `muted` is `true` or `active` is `false`, bars render in desaturated grey
 /// while retaining peak-hold, RMS magnitude, and scale geometry. Each channel also
 /// renders a `3px` peak-hold tick, a `3px` dark RMS magnitude tick, a clip-flash
-/// indicator (`>= 0 dB` or latched clip), and `-60, -48, -36, -24, -12, -6, 0` dB
-/// scale labels.
+/// indicator (`>= 0 dB` or latched clip), and adaptive dB tick marks and scale labels.
 pub fn paint_volume_meter(
     ui: &mut Ui,
     snapshot: &VolmeterSnapshot,
@@ -1112,7 +1216,7 @@ fn paint_volume_meter_sized(
         vec2(bars_cross_span + 6.0 + label_column_w, vertical_height.max(48.0))
     } else {
         let avail_w = (ui.available_width() - 2.0).max(60.0);
-        let scale_h = 15.0;
+        let scale_h = 13.0;
         vec2(avail_w, bars_cross_span + scale_h)
     };
 
@@ -1237,8 +1341,7 @@ fn paint_volume_meter_sized(
             );
         }
 
-        // Right-hand dB scale ticks and labels (sparse 5-label scale when compact, full 7-label
-        // OBS scale when height >= 115px).
+        // Right-hand dB scale ticks and labels.
         let tick_x0 = rect.left() + bars_cross_span + 2.0;
         let tick_x1 = tick_x0 + 3.0;
         let label_x = tick_x1 + 2.0;
@@ -1247,18 +1350,21 @@ fn paint_volume_meter_sized(
         let label_max_y = (rect.bottom() - 4.0).max(label_min_y);
         for &db in vertical_meter_scale_labels(rect.height()) {
             let y = y_for_frac(db_to_meter_fraction(db));
-            painter.line_segment([pos2(tick_x0, y), pos2(tick_x1, y)], Stroke::new(1.0, GREY5));
+            painter.line_segment(
+                [pos2(tick_x0, y), pos2(tick_x1, y)],
+                Stroke::new(1.0, GREY5),
+            );
             let label_y = y.clamp(label_min_y, label_max_y);
             painter.text(
                 pos2(label_x, label_y),
                 Align2::LEFT_CENTER,
                 format!("{}", db as i32),
                 font.clone(),
-                TEXT_MUTED,
+                DB_READOUT_COLOR,
             );
         }
     } else {
-        // Horizontal layout: -60 dB at left, 0 dB at right, clip cap on far right, scale below.
+        // Horizontal layout: -60 dB at left, 0 dB at right, clip cap on far right, compact scale below.
         let bar_left = rect.left();
         let clip_right = rect.right();
         let clip_left = (clip_right - CLIP_INDICATOR_LENGTH).max(bar_left);
@@ -1371,25 +1477,27 @@ fn paint_volume_meter_sized(
             );
         }
 
-        // Bottom dB scale ticks and labels (-60, -48, -36, -24, -12, -6, 0).
+        // Compact horizontal dB tick marks (-60 -55 -50 ... -5 0) and adaptive non-overlapping labels.
         let tick_y0 = rect.top() + bars_cross_span + 1.0;
-        let tick_y1 = tick_y0 + 3.0;
-        let label_y = tick_y1 + 1.0;
-        let font = FontId::proportional(8.5);
-        let compact_labels = bar_len < 135.0;
+        let tick_y1 = tick_y0 + 2.5;
+        let label_y = tick_y1 + 0.5;
+        let font = FontId::proportional(8.0);
+        let visible_labels = horizontal_meter_scale_labels(bar_len);
 
-        for &db in &METER_SCALE_TICKS_DB {
+        for &db_i in &HORIZONTAL_TICK_MARKS_DB {
+            let x = x_for_frac(db_to_meter_fraction(db_i as f32));
+            painter.line_segment(
+                [pos2(x, tick_y0), pos2(x, tick_y1)],
+                Stroke::new(1.0, GREY5),
+            );
+        }
+
+        for &db_i in visible_labels {
+            let db = db_i as f32;
             let x = x_for_frac(db_to_meter_fraction(db));
-            painter.line_segment([pos2(x, tick_y0), pos2(x, tick_y1)], Stroke::new(1.0, GREY5));
-
-            // In very narrow docks, skip intermediate labels that would collide.
-            if compact_labels && matches!(db as i32, -48 | -36 | -6) {
-                continue;
-            }
-
-            let align = if (db - METER_MIN_DB).abs() < f32::EPSILON {
+            let align = if db_i == -60 {
                 Align2::LEFT_TOP
-            } else if (db - METER_MAX_DB).abs() < f32::EPSILON {
+            } else if db_i == 0 {
                 Align2::RIGHT_TOP
             } else {
                 Align2::CENTER_TOP
@@ -1397,9 +1505,9 @@ fn paint_volume_meter_sized(
             painter.text(
                 pos2(x, label_y),
                 align,
-                format!("{}", db as i32),
+                format!("{db_i}"),
                 font.clone(),
-                TEXT_MUTED,
+                DB_READOUT_COLOR,
             );
         }
     }
@@ -1426,45 +1534,13 @@ fn paint_volume_meter_sized(
             } else {
                 ""
             };
-            tip.push_str(&format!("Ch {}: Peak {peak_s} | Hold {hold_s}{clip_tag}", i + 1));
+            tip.push_str(&format!(
+                "Ch {}: Peak {peak_s} | Hold {hold_s}{clip_tag}",
+                i + 1
+            ));
         }
         response.on_hover_text(tip);
     }
-}
-
-/// Allocates and paints a stateful vector-icon button using [`crate::icons::paint_icon`]
-/// with custom background/border styling for active mute, warning, and monitoring states.
-fn styled_icon_button(
-    ui: &mut Ui,
-    size: Vec2,
-    icon: Icon,
-    fill: Color32,
-    stroke: Stroke,
-    icon_color: Color32,
-    tooltip: &str,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        let bg = if response.is_pointer_button_down_on() {
-            fill.gamma_multiply(1.25)
-        } else if response.hovered() {
-            fill.gamma_multiply(1.15)
-        } else {
-            fill
-        };
-        let border = if response.hovered() {
-            Stroke::new(stroke.width, stroke.color.gamma_multiply(1.25))
-        } else {
-            stroke
-        };
-        painter.rect_filled(rect, CornerRadius::same(4), bg);
-        painter.rect_stroke(rect, CornerRadius::same(4), border, StrokeKind::Inside);
-
-        let icon_rect = rect.shrink2(vec2(5.0, 4.0));
-        paint_icon(painter, icon_rect, icon, icon_color);
-    }
-    response.on_hover_text(tooltip)
 }
 
 #[cfg(test)]
@@ -1548,9 +1624,11 @@ mod tests {
 
     #[test]
     fn collect_mixer_entries_filters_audio_hidden_and_orders_pinned_first() {
-        let video_only = SourceRecord::new("color_source", "BG", SourceKind::Input, SourceCaps::VIDEO);
+        let video_only =
+            SourceRecord::new("color_source", "BG", SourceKind::Input, SourceCaps::VIDEO);
 
-        let mut mic = SourceRecord::new("wasapi_input", "Mic", SourceKind::Input, SourceCaps::AUDIO);
+        let mut mic =
+            SourceRecord::new("wasapi_input", "Mic", SourceKind::Input, SourceCaps::AUDIO);
         mic.audio.mixers_mask = 0; // Unassigned
 
         let mut desktop = SourceRecord::new(
@@ -1607,5 +1685,20 @@ mod tests {
 
         assert_eq!(vertical_meter_scale_labels(115.0), &full);
         assert_eq!(vertical_meter_scale_labels(160.0), &full);
+    }
+
+    #[test]
+    fn horizontal_meter_scale_labels_adapts_density_to_width() {
+        assert_eq!(horizontal_meter_scale_labels(f32::NAN), &[-60, -20, 0]);
+        assert_eq!(horizontal_meter_scale_labels(70.0), &[-60, -20, 0]);
+        assert_eq!(horizontal_meter_scale_labels(120.0), &[-60, -40, -20, 0]);
+        assert_eq!(
+            horizontal_meter_scale_labels(200.0),
+            &[-60, -50, -40, -30, -20, -10, 0]
+        );
+        assert_eq!(
+            horizontal_meter_scale_labels(320.0),
+            &[-60, -55, -50, -45, -40, -35, -30, -25, -20, -15, -10, -5, 0]
+        );
     }
 }

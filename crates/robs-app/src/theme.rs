@@ -1,6 +1,6 @@
 //! OBS Studio Yami dark color palette and `egui` / `egui_dock` theme integration.
 //!
-//! Defines the exact OBS Studio Yami color tokens along with [`apply_yami_theme`] for
+//! Defines the exact OBS Studio 28+ Yami color tokens along with [`apply_yami_theme`] for
 //! configuring global `egui` visuals, typography, and spacing, and [`yami_dock_style`]
 //! for styling `egui_dock` dock panels, tab bars, and splitters to match OBS Studio.
 
@@ -23,6 +23,9 @@ pub const BG_PREVIEW: Color32 = Color32::from_rgb(0x13, 0x14, 0x1A);
 
 /// Elevated surface / dock title bar / subtle border grey (`#323540`).
 pub const GREY5: Color32 = Color32::from_rgb(0x32, 0x35, 0x40);
+
+/// Subtle resting border stroke for modern OBS Yami buttons and inputs (`#383C4A`).
+pub const SUBTLE_BORDER: Color32 = Color32::from_rgb(0x38, 0x3C, 0x4A);
 
 /// Interactive button and text input resting background (`#3C404D`).
 pub const INPUT_BG: Color32 = Color32::from_rgb(0x3C, 0x40, 0x4D);
@@ -259,7 +262,7 @@ pub fn apply_yami_theme(ctx: &egui::Context, font_scale: f32) {
     });
 }
 
-/// Populates an [`egui::Style`] with OBS Studio Yami dark visuals, spacing, and scaled fonts.
+/// Populates an [`egui::Style`] with OBS Studio 28+ Yami dark visuals, spacing, and scaled fonts.
 fn configure_yami_style(style: &mut Style, scale: f32) {
     style
         .text_styles
@@ -295,7 +298,7 @@ fn configure_yami_style(style: &mut Style, scale: f32) {
     visuals.panel_fill = BG_WINDOW;
     visuals.window_fill = BG_BASE;
     visuals.window_stroke = Stroke::new(1.0, GREY5);
-    visuals.window_corner_radius = radius;
+    visuals.window_corner_radius = CornerRadius::same(6);
     visuals.menu_corner_radius = radius;
     visuals.extreme_bg_color = BG_PREVIEW;
     visuals.faint_bg_color = GREY5;
@@ -313,16 +316,17 @@ fn configure_yami_style(style: &mut Style, scale: f32) {
     visuals.widgets.noninteractive.corner_radius = radius;
     visuals.widgets.noninteractive.expansion = 0.0;
 
+    // OBS 28+ Yami uses clean flat `#3C404D` buttons with a subtle `#383C4A` border and 4px radius.
     visuals.widgets.inactive.bg_fill = INPUT_BG;
     visuals.widgets.inactive.weak_bg_fill = INPUT_BG;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, INPUT_BORDER);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, SUBTLE_BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
     visuals.widgets.inactive.corner_radius = radius;
     visuals.widgets.inactive.expansion = 0.0;
 
     visuals.widgets.hovered.bg_fill = BUTTON_HOVER;
     visuals.widgets.hovered.weak_bg_fill = BUTTON_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, PRIMARY_LIGHT);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, INPUT_BORDER);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
     visuals.widgets.hovered.corner_radius = radius;
     visuals.widgets.hovered.expansion = 0.0;
@@ -350,29 +354,29 @@ pub fn yami_dock_style(style: &Style) -> egui_dock::Style {
     let mut dock = egui_dock::Style::from_egui(style);
 
     let top_rounding = CornerRadius {
-        nw: 4,
-        ne: 4,
+        nw: 6,
+        ne: 6,
         sw: 0,
         se: 0,
     };
     let bottom_rounding = CornerRadius {
         nw: 0,
         ne: 0,
-        sw: 4,
-        se: 4,
+        sw: 6,
+        se: 6,
     };
 
     dock.main_surface_border_stroke = Stroke::new(1.0, GREY5);
-    dock.main_surface_border_rounding = CornerRadius::same(4);
+    dock.main_surface_border_rounding = CornerRadius::same(6);
 
-    dock.separator.width = 2.0;
+    dock.separator.width = 4.0;
     dock.separator.extra_interact_width = 4.0;
     dock.separator.color_idle = BG_WINDOW;
     dock.separator.color_hovered = PRIMARY_LIGHT;
     dock.separator.color_dragged = PRIMARY_LIGHTER;
 
     dock.tab_bar.bg_fill = GREY5;
-    dock.tab_bar.height = 24.0;
+    dock.tab_bar.height = 26.0;
     dock.tab_bar.inner_margin = Margin::ZERO;
     dock.tab_bar.hline_color = BG_WINDOW;
     dock.tab_bar.corner_radius = top_rounding;
@@ -434,6 +438,7 @@ mod tests {
         assert_eq!(BG_BASE, Color32::from_rgb(0x27, 0x2A, 0x33));
         assert_eq!(BG_PREVIEW, Color32::from_rgb(0x13, 0x14, 0x1A));
         assert_eq!(GREY5, Color32::from_rgb(0x32, 0x35, 0x40));
+        assert_eq!(SUBTLE_BORDER, Color32::from_rgb(0x38, 0x3C, 0x4A));
         assert_eq!(INPUT_BG, Color32::from_rgb(0x3C, 0x40, 0x4D));
         assert_eq!(BUTTON_HOVER, Color32::from_rgb(0x46, 0x4B, 0x59));
         assert_eq!(INPUT_BORDER, Color32::from_rgb(0x5B, 0x62, 0x73));
@@ -468,6 +473,14 @@ mod tests {
         assert_eq!(style.visuals.extreme_bg_color, BG_PREVIEW);
         assert_eq!(style.visuals.selection.bg_fill, PRIMARY);
         assert_eq!(style.visuals.widgets.inactive.bg_fill, INPUT_BG);
+        assert_eq!(
+            style.visuals.widgets.inactive.bg_stroke,
+            Stroke::new(1.0, SUBTLE_BORDER)
+        );
+        assert_eq!(
+            style.visuals.widgets.inactive.corner_radius,
+            CornerRadius::same(4)
+        );
         assert_eq!(style.visuals.widgets.hovered.bg_fill, BUTTON_HOVER);
         assert_eq!(style.visuals.widgets.active.bg_fill, PRIMARY);
         assert!((style.text_styles[&TextStyle::Body].size - 19.5).abs() < 1e-4);

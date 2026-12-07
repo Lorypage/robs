@@ -1,32 +1,37 @@
 //! Interactive OBS Preview Canvas, Studio Mode dual viewport + T-Bar, direct scene-item
-//! manipulation, OBS overlay rendering, right-click context menu, and Source Context Bar.
+//! manipulation, OBS overlay rendering, right-click context menu, mini zoom strip, and
+//! Source Context Bar.
 //!
 //! This module implements:
 //! - [`render_preview_workspace`]: switches seamlessly between single-canvas Normal Mode and
 //!   dual-viewport Studio Mode (Preview + Transition Controls / T-Bar + Program, in either
-//!   side-by-side or portrait layout), complete with the bottom zoom/scale bar and
-//!   [`render_context_bar`].
+//!   side-by-side or portrait layout) above the sleek `22px` OBS 32.0.2 mini zoom strip and
+//!   the `34px` [`render_context_bar`].
 //! - [`render_interactive_canvas`]: bidirectional canvas/screen projection ([`CanvasViewport`]),
-//!   safe-area overlays, hover & selection bounds, green dashed crop edges, 8 resize handles +
-//!   rotation stem/handle, cyan snapping guides, pixel spacing helpers, marquee multi-selection,
+//!   pure `#000000` canvas inside `#1D1F26` surround, safe-area overlays, hover & selection
+//!   bounds, green dashed crop edges, 8 solid red `#FF0000` square resize handles + rotation
+//!   stem/handle, cyan snapping guides, pixel spacing helpers, marquee multi-selection,
 //!   aspect-locked/unlocked scaling, `Alt`-edge cropping, center rotation with angle snapping,
-//!   `Space`-drag panning, scroll zooming, keyboard arrow nudging, and the full OBS context menu.
-//! - [`render_context_bar`]: quick source action bar displaying source icon/name, Properties,
-//!   Filters, Edit Transform, and type-specific inline controls (`color_source`, `text_source`,
-//!   and `media_source`).
+//!   `Space`-drag panning, scroll zooming, keyboard arrow nudging, and the full OBS context menu
+//!   (including `Preview Scaling`, `Zoom In` / `Zoom Out` / `Reset Zoom`, and `Lock Preview`).
+//! - [`render_context_bar`]: OBS-exact `34px` Source Context Bar displaying source icon/name
+//!   (or muted `"No source selected"`), `[Icon::Gear] Properties`, `[Icon::Filters] Filters`,
+//!   `Transform`, type-specific inline controls (`color_source`, `text_source`, `media_source`),
+//!   and subtle right-aligned canvas telemetry.
 
 use glam::{Mat4, Vec2, Vec3};
 use robs_core::{
     Aabb, BlendMethod, BlendMode, BoundsType, HandleKind, OrderMove, ScaleType, SceneId,
-    SceneItemId, SnapGuide, SourceId, StudioEngine, TBarReleaseOutcome, Transform2D, compute_snap,
+    SceneItem, SceneItemId, SnapGuide, SourceId, StudioEngine, TBarReleaseOutcome, Transform2D,
+    compute_snap,
 };
 
-use crate::icons::{Icon, icon_button, icon_for_source_type, paint_icon};
+use crate::icons::{Icon, icon_for_source_type, inline_icon_button, paint_icon};
 use crate::runtime::StudioRuntime;
 use crate::state::{PreviewDrag, PreviewScaleMode, PreviewState, UiState};
 use crate::theme::{
-    BG_BASE, BG_PREVIEW, CROP_GREEN, GREY5, HOVER_BLUE, INPUT_BG, PRIMARY, SELECT_RED, SNAP_CYAN,
-    TEXT, TEXT_MUTED,
+    BG_BASE, BG_WINDOW, BUTTON_HOVER, CROP_GREEN, GREY5, HOVER_BLUE, INPUT_BG, INPUT_BORDER,
+    PRIMARY, PRIMARY_LIGHT, PRIMARY_LIGHTER, SELECT_RED, SNAP_CYAN, TEXT, TEXT_MUTED,
 };
 
 /// Minimum discrete preview zoom step (`8^(-32/32) = 0.125×`, i.e. 12.5%).
@@ -38,11 +43,11 @@ pub const MAX_ZOOM_LEVEL: i32 = 32;
 /// Default screen-space length of the rotation handle stem above `TopCenter`, in logical pixels.
 const ROTATE_STEM_SCREEN_PX: f32 = 24.0;
 
-/// Square side length of the 8 resize handles, in logical screen pixels.
-const HANDLE_SIZE_SCREEN_PX: f32 = 8.0;
+/// Square side length of the 8 solid red `#FF0000` resize handles, in logical screen pixels.
+const HANDLE_SIZE_SCREEN_PX: f32 = 7.0;
 
 /// Radius of the circular rotation handle, in logical screen pixels.
-const ROTATE_HANDLE_RADIUS_PX: f32 = 5.0;
+const ROTATE_HANDLE_RADIUS_PX: f32 = 4.5;
 
 /// Hit-test capture radius around manipulation handles, in logical screen pixels.
 const HANDLE_HIT_RADIUS_SCREEN_PX: f32 = 10.0;
@@ -52,6 +57,21 @@ const SAFE_AREA_COLOR: egui::Color32 = egui::Color32::from_rgb(0xD0, 0xD0, 0xD0)
 
 /// Letterbox margin inside the preview viewport when fitting to window.
 const FIT_WINDOW_MARGIN_PX: f32 = 12.0;
+
+/// Fixed logical height of the sleek OBS 32.0.2 mini zoom strip directly below the canvas.
+const MINI_ZOOM_BAR_HEIGHT: f32 = 22.0;
+
+/// Fixed logical height of the OBS Source Context Bar below the mini zoom strip.
+const CONTEXT_BAR_HEIGHT: f32 = 34.0;
+
+/// Discrete zoom exponent step applied by zoom buttons and context-menu `Zoom In / Out`.
+const CONTEXT_MENU_ZOOM_STEP: i32 = 4;
+
+/// Pure black preview canvas background (`#000000`, matching OBS 32.0.2).
+const CANVAS_BLACK: egui::Color32 = egui::Color32::BLACK;
+
+/// Subtle 1px outline around the 16:9 preview canvas (`#2E3240`).
+const CANVAS_BORDER_COLOR: egui::Color32 = egui::Color32::from_rgb(0x2E, 0x32, 0x40);
 
 /// Computes the exponential OBS preview zoom multiplier `8^(level / 32)` clamped to
 /// [`MIN_ZOOM_LEVEL`]..=[`MAX_ZOOM_LEVEL`].
@@ -237,7 +257,7 @@ pub fn pack_color32_to_abgr(color: egui::Color32) -> u32 {
 }
 
 /// Renders the complete preview workspace (Normal Mode or Studio Mode dual viewport + T-Bar),
-/// the bottom zoom/scale toolbar, and the optional Source Context Bar.
+/// the sleek `22px` OBS 32.0.2 mini zoom strip, and the `34px` Source Context Bar beneath it.
 pub fn render_preview_workspace(
     ui: &mut egui::Ui,
     runtime: &mut StudioRuntime,
@@ -254,7 +274,7 @@ pub fn render_preview_workspace(
 
     if show_context_bar {
         egui::Panel::bottom("robs_preview_context_bar")
-            .exact_size(34.0)
+            .exact_size(CONTEXT_BAR_HEIGHT)
             .resizable(false)
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -262,12 +282,12 @@ pub fn render_preview_workspace(
             });
     }
 
-    egui::Panel::bottom("robs_preview_zoom_bar")
-        .exact_size(30.0)
+    egui::Panel::bottom("robs_preview_mini_zoom_bar")
+        .exact_size(MINI_ZOOM_BAR_HEIGHT)
         .resizable(false)
         .frame(egui::Frame::NONE)
         .show(ui, |ui| {
-            render_zoom_scale_bar(ui, runtime, ui_state);
+            render_mini_zoom_bar(ui, runtime, ui_state);
         });
 
     egui::CentralPanel::default()
@@ -671,7 +691,7 @@ fn render_readonly_program_canvas(
     );
 
     let painter = ui.painter().with_clip_rect(viewport_rect);
-    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, BG_PREVIEW);
+    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, BG_WINDOW);
     draw_canvas_surface(&painter, &eng, program_scene_id, &vp, tex_id);
 
     if eng.global.ui.show_safe_areas {
@@ -841,9 +861,9 @@ pub fn render_interactive_canvas(
     );
     ui_state.preview.last_canvas_rect = Some(vp.canvas_rect);
 
-    // Draw backdrop, GPU surface (or checkerboard), and all OBS overlays.
+    // Draw clean dark #1D1F26 surround, pure #000000 canvas surface, and all OBS overlays.
     let painter = ui.painter().with_clip_rect(viewport_rect);
-    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, BG_PREVIEW);
+    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, BG_WINDOW);
     {
         let eng = runtime.engine.read();
         draw_canvas_surface(&painter, &eng, scene_id, &vp, tex_id);
@@ -965,7 +985,7 @@ fn handle_canvas_interaction(
             ) {
                 let item_info = eng.get_scene(scene_id).and_then(|s| {
                     let it = s.get_item(item_id)?;
-                    let src_size = resolve_source_size(&eng, it.source_id, canvas_size);
+                    let src_size = resolve_item_source_size(&eng, it, canvas_size);
                     Some((it.transform.clone(), src_size))
                 });
                 if let Some((initial_transform, source_size)) = item_info {
@@ -1008,7 +1028,7 @@ fn handle_canvas_interaction(
                             .iter()
                             .filter(|it| it.selected && it.visible && !it.locked)
                             .map(|it| {
-                                let sz = resolve_source_size(&eng, it.source_id, canvas_size);
+                                let sz = resolve_item_source_size(&eng, it, canvas_size);
                                 (it.id, it.transform.clone(), sz)
                             })
                             .collect()
@@ -1085,8 +1105,7 @@ fn handle_canvas_interaction(
                                     .iter()
                                     .filter(|it| it.visible && !dragged_ids.contains(&it.id))
                                     .map(|it| {
-                                        let sz =
-                                            resolve_source_size(&eng, it.source_id, canvas_size);
+                                        let sz = resolve_item_source_size(&eng, it, canvas_size);
                                         it.transform.compute(sz).aabb
                                     })
                                     .collect()
@@ -1183,7 +1202,7 @@ fn handle_canvas_interaction(
                                 if !it.visible || it.locked {
                                     return (it.id, false);
                                 }
-                                let sz = resolve_source_size(&eng, it.source_id, canvas_size);
+                                let sz = resolve_item_source_size(&eng, it, canvas_size);
                                 let hit = it.transform.compute(sz).aabb.intersects(&marquee_aabb);
                                 (it.id, hit)
                             })
@@ -1262,22 +1281,29 @@ fn render_canvas_context_menu(
 ) {
     let (selected_info, src_size, mut preview_locked, base_w, base_h, out_w, out_h) = {
         let eng = runtime.engine.read();
-        let sel: Option<(SceneItemId, SourceId, ScaleType, BlendMode, BlendMethod)> =
-            eng.get_scene(scene_id).and_then(|s| {
-                let it = s.selected_items().into_iter().last()?;
-                Some((
-                    it.id,
-                    it.source_id,
-                    it.scale_filter,
-                    it.blend_mode,
-                    it.blend_method,
-                ))
-            });
-        let sz = sel
-            .map(|(_, source_id, _, _, _)| resolve_source_size(&eng, source_id, canvas_size))
-            .unwrap_or(canvas_size);
+        let sel: Option<(
+            SceneItemId,
+            SourceId,
+            ScaleType,
+            BlendMode,
+            BlendMethod,
+            Vec2,
+        )> = eng.get_scene(scene_id).and_then(|s| {
+            let it = s.selected_items().into_iter().last()?;
+            let sz = resolve_item_source_size(&eng, it, canvas_size);
+            Some((
+                it.id,
+                it.source_id,
+                it.scale_filter,
+                it.blend_mode,
+                it.blend_method,
+                sz,
+            ))
+        });
+        let sz = sel.map(|(_, _, _, _, _, sz)| sz).unwrap_or(canvas_size);
+        let sel_info = sel.map(|(id, sid, sf, bm, bmeth, _)| (id, sid, sf, bm, bmeth));
         (
-            sel,
+            sel_info,
             sz,
             eng.global.ui.preview_locked,
             eng.profile.video.base_width,
@@ -1492,7 +1518,7 @@ fn render_canvas_context_menu(
         ui.separator();
     }
 
-    // Canvas-wide preview toggles.
+    // Canvas-wide preview toggles, scaling modes, and zoom actions.
     if ui.checkbox(&mut preview_locked, "Lock Preview").changed() {
         runtime.engine.write().global.ui.preview_locked = preview_locked;
     }
@@ -1513,7 +1539,7 @@ fn render_canvas_context_menu(
         if ui
             .selectable_label(
                 ui_state.preview.scale_mode == PreviewScaleMode::Canvas,
-                format!("Canvas ({base_w}x{base_h})"),
+                format!("Canvas (1:1) — {base_w}x{base_h}"),
             )
             .clicked()
         {
@@ -1528,6 +1554,33 @@ fn render_canvas_context_menu(
             .clicked()
         {
             ui_state.preview.scale_mode = PreviewScaleMode::Output;
+            ui.close();
+        }
+
+        ui.separator();
+
+        let can_zoom_in = ui_state.preview.zoom_level < MAX_ZOOM_LEVEL;
+        if ui
+            .add_enabled(can_zoom_in, egui::Button::new("Zoom In"))
+            .clicked()
+        {
+            ui_state.preview.zoom_level =
+                (ui_state.preview.zoom_level + CONTEXT_MENU_ZOOM_STEP).min(MAX_ZOOM_LEVEL);
+            ui.close();
+        }
+        let can_zoom_out = ui_state.preview.zoom_level > MIN_ZOOM_LEVEL;
+        if ui
+            .add_enabled(can_zoom_out, egui::Button::new("Zoom Out"))
+            .clicked()
+        {
+            ui_state.preview.zoom_level =
+                (ui_state.preview.zoom_level - CONTEXT_MENU_ZOOM_STEP).max(MIN_ZOOM_LEVEL);
+            ui.close();
+        }
+        let pct = (zoom_factor(ui_state.preview.zoom_level) * 100.0).round() as i32;
+        if ui.button(format!("Reset Zoom ({pct}%)")).clicked() {
+            ui_state.preview.zoom_level = 0;
+            ui_state.preview.pan_offset = egui::Vec2::ZERO;
             ui.close();
         }
     });
@@ -1553,275 +1606,458 @@ fn render_canvas_context_menu(
     }
 }
 
-/// Renders the OBS 31+ bottom zoom and scaling toolbar (`-`, `100%`, `+`, scale mode
-/// dropdown, `Reset Zoom`, plus canvas telemetry badge).
-fn render_zoom_scale_bar(
+/// Computes the displayed preview scale percentage (e.g. `55` for 55%) matching OBS 32.0.2.
+///
+/// Uses the actual rendered canvas width ratio `last_canvas_rect.width() / base_width` when
+/// available, falling back to `zoom_factor(zoom_level) * 100%`.
+#[must_use]
+fn effective_preview_zoom_percent(
+    last_canvas_rect: Option<egui::Rect>,
+    base_width: u32,
+    zoom_level: i32,
+) -> i32 {
+    if let (Some(rect), true) = (last_canvas_rect, base_width > 0) {
+        let ratio = rect.width() / base_width as f32;
+        if ratio.is_finite() && ratio > 0.0 {
+            return (ratio * 100.0).round().max(1.0) as i32;
+        }
+    }
+    (zoom_factor(zoom_level) * 100.0).round().max(1.0) as i32
+}
+
+/// Renders the sleek `22px` OBS 32.0.2 mini zoom strip directly beneath the preview canvas
+/// (`-  55%  +  [Scale to Window v]`) with flat borderless `-`/`+` buttons, tiny muted
+/// scale readout, and compact flat scaling-mode dropdown.
+fn render_mini_zoom_bar(
     ui: &mut egui::Ui,
     runtime: &mut StudioRuntime,
     ui_state: &mut UiState,
 ) {
-    let (base_w, base_h, out_w, out_h, fps, preview_locked) = {
+    let (base_w, base_h, out_w, out_h) = {
         let eng = runtime.engine.read();
         (
             eng.profile.video.base_width,
             eng.profile.video.base_height,
             eng.profile.video.output_width,
             eng.profile.video.output_height,
-            eng.profile.video.fps(),
-            eng.global.ui.preview_locked,
         )
     };
 
     egui::Frame::new()
-        .fill(BG_BASE)
-        .stroke(egui::Stroke::new(1.0, GREY5))
-        .inner_margin(egui::Margin::symmetric(8, 2))
+        .fill(BG_WINDOW)
+        .inner_margin(egui::Margin::symmetric(8, 1))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let zoom_btn_size = egui::vec2(22.0, 20.0);
-                if icon_button(ui, zoom_btn_size, Icon::Minus, TEXT, "Zoom Out").clicked() {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height((MINI_ZOOM_BAR_HEIGHT - 2.0).max(16.0));
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding = egui::vec2(6.0, 1.0);
+            ui.spacing_mut().interact_size.y = 18.0;
+
+            ui.horizontal_centered(|ui| {
+                let btn_size = egui::vec2(18.0, 18.0);
+                if inline_icon_button(ui, btn_size, Icon::Minus, TEXT_MUTED, "Zoom Out").clicked() {
                     ui_state.preview.zoom_level =
-                        (ui_state.preview.zoom_level - 4).max(MIN_ZOOM_LEVEL);
+                        (ui_state.preview.zoom_level - CONTEXT_MENU_ZOOM_STEP).max(MIN_ZOOM_LEVEL);
                 }
 
-                let pct_text = format!("{:.0}%", zoom_factor(ui_state.preview.zoom_level) * 100.0);
-                if ui
-                    .small_button(pct_text)
-                    .on_hover_text("Reset Zoom to 100%")
-                    .clicked()
-                {
-                    ui_state.preview.zoom_level = 0;
-                    ui_state.preview.pan_offset = egui::Vec2::ZERO;
-                }
-
-                if icon_button(ui, zoom_btn_size, Icon::Plus, TEXT, "Zoom In").clicked() {
-                    ui_state.preview.zoom_level =
-                        (ui_state.preview.zoom_level + 4).min(MAX_ZOOM_LEVEL);
-                }
-
-                ui.separator();
-
-                let current_label = match ui_state.preview.scale_mode {
-                    PreviewScaleMode::ScaleToWindow => "Scale to Window".to_owned(),
-                    PreviewScaleMode::Canvas => format!("Canvas ({base_w}x{base_h})"),
-                    PreviewScaleMode::Output => format!("Output ({out_w}x{out_h})"),
-                };
-
-                egui::ComboBox::from_id_salt("preview_scale_mode_combo")
-                    .selected_text(current_label)
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(
-                                &mut ui_state.preview.scale_mode,
-                                PreviewScaleMode::ScaleToWindow,
-                                "Scale to Window",
-                            )
-                            .clicked()
-                        {
-                            ui_state.preview.zoom_level = 0;
-                            ui_state.preview.pan_offset = egui::Vec2::ZERO;
-                        }
-                        ui.selectable_value(
-                            &mut ui_state.preview.scale_mode,
-                            PreviewScaleMode::Canvas,
-                            format!("Canvas ({base_w}x{base_h})"),
-                        );
-                        ui.selectable_value(
-                            &mut ui_state.preview.scale_mode,
-                            PreviewScaleMode::Output,
-                            format!("Output ({out_w}x{out_h})"),
-                        );
-                    });
-
-                if ui.small_button("Reset Zoom").clicked() {
-                    ui_state.preview.zoom_level = 0;
-                    ui_state.preview.pan_offset = egui::Vec2::ZERO;
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{base_w}x{base_h} @ {fps:.2} fps"))
-                            .color(TEXT_MUTED)
-                            .size(11.0),
-                    );
-                    if preview_locked {
-                        ui.label(
-                            egui::RichText::new("LOCKED")
-                                .color(SELECT_RED)
-                                .strong()
+                let pct = effective_preview_zoom_percent(
+                    ui_state.preview.last_canvas_rect,
+                    base_w,
+                    ui_state.preview.zoom_level,
+                );
+                let pct_resp = ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{pct}%"))
+                                .color(TEXT_MUTED)
                                 .size(11.0),
-                        );
-                        let (lock_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
-                        paint_icon(ui.painter(), lock_rect, Icon::LockClosed, SELECT_RED);
-                    }
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text("Click to reset zoom");
+                if pct_resp.clicked() {
+                    ui_state.preview.zoom_level = 0;
+                    ui_state.preview.pan_offset = egui::Vec2::ZERO;
+                }
+
+                if inline_icon_button(ui, btn_size, Icon::Plus, TEXT_MUTED, "Zoom In").clicked() {
+                    ui_state.preview.zoom_level =
+                        (ui_state.preview.zoom_level + CONTEXT_MENU_ZOOM_STEP).min(MAX_ZOOM_LEVEL);
+                }
+
+                ui.add_space(4.0);
+
+                // Compact flat scaling-mode dropdown (no bulky resting border).
+                ui.scope(|ui| {
+                    let visuals = ui.visuals_mut();
+                    visuals.widgets.inactive.bg_fill = BG_WINDOW;
+                    visuals.widgets.inactive.weak_bg_fill = BG_WINDOW;
+                    visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_MUTED);
+                    visuals.widgets.hovered.bg_fill = BUTTON_HOVER;
+                    visuals.widgets.hovered.weak_bg_fill = BUTTON_HOVER;
+                    visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+                    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, TEXT);
+                    visuals.widgets.active.bg_fill = INPUT_BG;
+                    visuals.widgets.active.weak_bg_fill = INPUT_BG;
+                    visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+                    visuals.widgets.open.bg_fill = INPUT_BG;
+                    visuals.widgets.open.weak_bg_fill = INPUT_BG;
+                    visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
+
+                    let current_label = match ui_state.preview.scale_mode {
+                        PreviewScaleMode::ScaleToWindow => "Scale to Window".to_owned(),
+                        PreviewScaleMode::Canvas => format!("Canvas ({base_w}x{base_h})"),
+                        PreviewScaleMode::Output => format!("Output ({out_w}x{out_h})"),
+                    };
+
+                    egui::ComboBox::from_id_salt("robs_mini_preview_scale_combo")
+                        .selected_text(
+                            egui::RichText::new(current_label)
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        )
+                        .width(126.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(
+                                    &mut ui_state.preview.scale_mode,
+                                    PreviewScaleMode::ScaleToWindow,
+                                    "Scale to Window",
+                                )
+                                .clicked()
+                            {
+                                ui_state.preview.zoom_level = 0;
+                                ui_state.preview.pan_offset = egui::Vec2::ZERO;
+                            }
+                            ui.selectable_value(
+                                &mut ui_state.preview.scale_mode,
+                                PreviewScaleMode::Canvas,
+                                format!("Canvas (1:1) — {base_w}x{base_h}"),
+                            );
+                            ui.selectable_value(
+                                &mut ui_state.preview.scale_mode,
+                                PreviewScaleMode::Output,
+                                format!("Output ({out_w}x{out_h})"),
+                            );
+                        });
                 });
             });
         });
 }
 
-/// Renders the OBS Source Context Bar below the preview workspace.
+/// Renders a compact OBS Yami Source Context Bar button with an optional crisp `14×14`
+/// vector [`Icon`] and text label, cleanly supporting disabled states.
+fn context_bar_button(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let effective_enabled = enabled && ui.is_enabled();
+    let fg_color = if effective_enabled {
+        TEXT
+    } else {
+        egui::Color32::from_rgba_unmultiplied(TEXT_MUTED.r(), TEXT_MUTED.g(), TEXT_MUTED.b(), 145)
+    };
+
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_id, fg_color);
+
+    let icon_side = 14.0;
+    let icon_gap = 5.0;
+    let pad_x = 8.0;
+    let content_w = if icon.is_some() {
+        icon_side + icon_gap + galley.size().x
+    } else {
+        galley.size().x
+    };
+    let size = egui::vec2(content_w + pad_x * 2.0, (galley.size().y + 6.0).max(24.0));
+
+    let sense = if effective_enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+
+    if ui.is_rect_visible(rect) {
+        let (fill, border) = if !effective_enabled {
+            (
+                egui::Color32::from_rgba_unmultiplied(
+                    INPUT_BG.r(),
+                    INPUT_BG.g(),
+                    INPUT_BG.b(),
+                    110,
+                ),
+                egui::Color32::from_rgba_unmultiplied(GREY5.r(), GREY5.g(), GREY5.b(), 190),
+            )
+        } else if response.is_pointer_button_down_on() {
+            (PRIMARY, PRIMARY_LIGHTER)
+        } else if response.hovered() || response.has_focus() {
+            (BUTTON_HOVER, PRIMARY_LIGHT)
+        } else {
+            (INPUT_BG, INPUT_BORDER)
+        };
+
+        let rounding = egui::CornerRadius::same(4);
+        ui.painter().rect_filled(rect, rounding, fill);
+        ui.painter().rect_stroke(
+            rect,
+            rounding,
+            egui::Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let mut cursor_x = rect.min.x + pad_x;
+        let center_y = rect.center().y;
+
+        if let Some(ic) = icon {
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(cursor_x + icon_side * 0.5, center_y),
+                egui::vec2(icon_side, icon_side),
+            );
+            paint_icon(ui.painter(), icon_rect, ic, fg_color);
+            cursor_x += icon_side + icon_gap;
+        }
+
+        let text_pos = egui::pos2(cursor_x, center_y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, fg_color);
+    }
+
+    response
+}
+
+/// Renders the OBS Studio Yami Source Context Bar directly below the preview canvas.
 ///
-/// Displays the currently selected source's icon badge and name (or `"No source selected"`),
-/// `Properties`, `Filters`, `Edit Transform`, plus inline quick controls for `color_source`,
-/// `text_source`, and `media_source`.
+/// - When no source is selected: shows muted `"No source selected"` alongside disabled
+///   `[Icon::Gear] Properties` and `[Icon::Filters] Filters` buttons.
+/// - When a source is selected: shows its `14×14` vector icon and bold name, enabled
+///   `[Icon::Gear] Properties`, `[Icon::Filters] Filters`, and `Transform` buttons, plus
+///   inline quick controls for `color_source`, `text_source`, and `media_source`.
+/// - Right-aligns subtle canvas telemetry (`{W}x{H} @ {fps:.2} fps`) when horizontal space
+///   permits.
 pub fn render_context_bar(
     ui: &mut egui::Ui,
     runtime: &mut StudioRuntime,
     ui_state: &mut UiState,
 ) {
-    let selected = {
+    let (selected, base_w, base_h, fps, preview_locked) = {
         let eng = runtime.engine.read();
-        eng.active_edit_scene_id().and_then(|sid| {
+        let sel = eng.active_edit_scene_id().and_then(|sid| {
             let scene = eng.get_scene(sid)?;
             let item = scene.selected_items().into_iter().last()?;
             let source = eng.get_source(item.source_id)?;
             Some((source.id, source.type_id.clone(), source.name.clone()))
-        })
+        });
+        (
+            sel,
+            eng.profile.video.base_width,
+            eng.profile.video.base_height,
+            eng.profile.video.fps(),
+            eng.global.ui.preview_locked,
+        )
     };
 
-    egui::Frame::new()
+    let frame_resp = egui::Frame::new()
         .fill(BG_BASE)
-        .stroke(egui::Stroke::new(1.0, GREY5))
-        .inner_margin(egui::Margin::symmetric(8, 3))
+        .inner_margin(egui::Margin::symmetric(6, 4))
         .show(ui, |ui| {
-            ui.set_min_height(24.0);
-            ui.horizontal(|ui| {
-                let Some((source_id, type_id, source_name)) = selected else {
-                    ui.label(
-                        egui::RichText::new("No source selected")
-                            .color(TEXT_MUTED)
-                            .italics(),
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height((CONTEXT_BAR_HEIGHT - 8.0).max(20.0));
+            ui.horizontal_centered(|ui| {
+                if let Some((source_id, type_id, source_name)) = selected {
+                    // Crisp 14x14 source-type vector icon + bold display name.
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    paint_icon(
+                        ui.painter(),
+                        icon_rect,
+                        icon_for_source_type(&type_id),
+                        TEXT,
                     );
-                    return;
-                };
+                    ui.label(egui::RichText::new(&source_name).color(TEXT).strong());
+                    ui.separator();
 
-                // Source type vector icon + display name.
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
-                paint_icon(
-                    ui.painter(),
-                    icon_rect,
-                    icon_for_source_type(&type_id),
-                    PRIMARY,
-                );
-                ui.label(egui::RichText::new(&source_name).color(TEXT).strong());
-                ui.separator();
+                    if context_bar_button(ui, Some(Icon::Gear), "Properties", true).clicked() {
+                        ui_state.properties_source = Some(source_id);
+                    }
+                    if context_bar_button(ui, Some(Icon::Filters), "Filters", true).clicked() {
+                        ui_state.filters_source = Some(source_id);
+                    }
+                    if context_bar_button(ui, None, "Transform", true)
+                        .on_hover_text("Edit Transform...")
+                        .clicked()
+                    {
+                        ui_state.show_transform_dialog = true;
+                    }
 
-                if ui.button("Properties").clicked() {
-                    ui_state.properties_source = Some(source_id);
-                }
-                if ui.button("Filters").clicked() {
-                    ui_state.filters_source = Some(source_id);
-                }
-                if ui.button("Edit Transform").clicked() {
-                    ui_state.show_transform_dialog = true;
-                }
-
-                // Inline source-type-specific quick controls.
-                match type_id.as_str() {
-                    "color_source" => {
-                        ui.separator();
-                        ui.label(egui::RichText::new("Color:").color(TEXT_MUTED));
-                        let packed = {
-                            let eng = runtime.engine.read();
-                            eng.get_source(source_id)
-                                .map(|s| {
-                                    if s.settings.contains_key("color") {
-                                        s.settings.get_color("color")
-                                    } else {
-                                        0xFFD1_D1D1
+                    // Inline source-type-specific quick controls.
+                    match type_id.as_str() {
+                        "color_source" | "color_source_v3" => {
+                            ui.separator();
+                            ui.label(egui::RichText::new("Color:").color(TEXT_MUTED));
+                            let packed = {
+                                let eng = runtime.engine.read();
+                                eng.get_source(source_id)
+                                    .map(|s| {
+                                        if s.settings.contains_key("color") {
+                                            s.settings.get_color("color")
+                                        } else {
+                                            0xFFD1_D1D1
+                                        }
+                                    })
+                                    .unwrap_or(0xFFD1_D1D1)
+                            };
+                            let mut color32 = unpack_abgr_to_color32(packed);
+                            if ui.color_edit_button_srgba(&mut color32).changed() {
+                                let new_packed = pack_color32_to_abgr(color32);
+                                {
+                                    let mut eng = runtime.engine.write();
+                                    if let Some(src) = eng.get_source_mut(source_id) {
+                                        src.settings.set_color("color", new_packed);
                                     }
-                                })
-                                .unwrap_or(0xFFD1_D1D1)
+                                }
+                                runtime.sync_source_settings(source_id);
+                            }
+                        }
+                        "text_source" | "text_gdiplus" | "text_gdiplus_v2" | "text_gdiplus_v3" => {
+                            ui.separator();
+                            ui.label(egui::RichText::new("Text:").color(TEXT_MUTED));
+                            let mut text = {
+                                let eng = runtime.engine.read();
+                                eng.get_source(source_id)
+                                    .map(|s| s.settings.get_string("text"))
+                                    .unwrap_or_default()
+                            };
+                            let edit = egui::TextEdit::singleline(&mut text)
+                                .desired_width(180.0)
+                                .hint_text("Enter text...");
+                            if ui.add(edit).changed() {
+                                {
+                                    let mut eng = runtime.engine.write();
+                                    if let Some(src) = eng.get_source_mut(source_id) {
+                                        src.settings.set_str("text", text);
+                                    }
+                                }
+                                runtime.sync_source_settings(source_id);
+                            }
+                        }
+                        "media_source" | "ffmpeg_source" => {
+                            ui.separator();
+                            if context_bar_button(ui, None, "Play", true).clicked() {
+                                {
+                                    let mut eng = runtime.engine.write();
+                                    if let Some(src) = eng.get_source_mut(source_id) {
+                                        src.settings.set_str("media_action", "play");
+                                    }
+                                }
+                                if let Some(rt) = runtime.source_runtimes.get_mut(&source_id) {
+                                    rt.set_showing(true);
+                                }
+                                runtime.sync_source_settings(source_id);
+                                ui_state.set_status(format!("Playing '{source_name}'"));
+                            }
+                            if context_bar_button(ui, None, "Pause", true).clicked() {
+                                {
+                                    let mut eng = runtime.engine.write();
+                                    if let Some(src) = eng.get_source_mut(source_id) {
+                                        src.settings.set_str("media_action", "pause");
+                                    }
+                                }
+                                runtime.sync_source_settings(source_id);
+                                ui_state.set_status(format!("Paused '{source_name}'"));
+                            }
+                            if context_bar_button(ui, None, "Restart", true).clicked() {
+                                {
+                                    let mut eng = runtime.engine.write();
+                                    if let Some(src) = eng.get_source_mut(source_id) {
+                                        src.settings.set_str("media_action", "restart");
+                                    }
+                                }
+                                if let Some(rt) = runtime.source_runtimes.get_mut(&source_id) {
+                                    rt.set_showing(false);
+                                    rt.set_showing(true);
+                                }
+                                runtime.sync_source_settings(source_id);
+                                ui_state.set_status(format!("Restarted '{source_name}'"));
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    ui.label(egui::RichText::new("No source selected").color(TEXT_MUTED));
+                    ui.separator();
+                    let _ = context_bar_button(ui, Some(Icon::Gear), "Properties", false);
+                    let _ = context_bar_button(ui, Some(Icon::Filters), "Filters", false);
+                }
+
+                // Subtle right-aligned canvas info (omitted when narrow to avoid clutter).
+                if ui.available_width() >= 150.0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let zoom_suffix = if ui_state.preview.zoom_level != 0 {
+                            format!(
+                                "  ·  {:.0}%",
+                                zoom_factor(ui_state.preview.zoom_level) * 100.0
+                            )
+                        } else {
+                            String::new()
                         };
-                        let mut color32 = unpack_abgr_to_color32(packed);
-                        if ui.color_edit_button_srgba(&mut color32).changed() {
-                            let new_packed = pack_color32_to_abgr(color32);
-                            {
-                                let mut eng = runtime.engine.write();
-                                if let Some(src) = eng.get_source_mut(source_id) {
-                                    src.settings.set_color("color", new_packed);
-                                }
-                            }
-                            runtime.sync_source_settings(source_id);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{base_w}x{base_h} @ {fps:.2} fps{zoom_suffix}"
+                            ))
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                        );
+
+                        if preview_locked && ui.available_width() >= 72.0 {
+                            ui.label(
+                                egui::RichText::new("LOCKED")
+                                    .color(SELECT_RED)
+                                    .strong()
+                                    .size(11.0),
+                            );
+                            let (lock_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(12.0, 12.0),
+                                egui::Sense::hover(),
+                            );
+                            paint_icon(ui.painter(), lock_rect, Icon::LockClosed, SELECT_RED);
                         }
-                    }
-                    "text_source" => {
-                        ui.separator();
-                        ui.label(egui::RichText::new("Text:").color(TEXT_MUTED));
-                        let mut text = {
-                            let eng = runtime.engine.read();
-                            eng.get_source(source_id)
-                                .map(|s| s.settings.get_string("text"))
-                                .unwrap_or_default()
-                        };
-                        let edit = egui::TextEdit::singleline(&mut text)
-                            .desired_width(220.0)
-                            .hint_text("Enter text...");
-                        if ui.add(edit).changed() {
-                            {
-                                let mut eng = runtime.engine.write();
-                                if let Some(src) = eng.get_source_mut(source_id) {
-                                    src.settings.set_str("text", text);
-                                }
-                            }
-                            runtime.sync_source_settings(source_id);
-                        }
-                    }
-                    "media_source" => {
-                        ui.separator();
-                        if ui.button("Play").clicked() {
-                            {
-                                let mut eng = runtime.engine.write();
-                                if let Some(src) = eng.get_source_mut(source_id) {
-                                    src.settings.set_str("media_action", "play");
-                                }
-                            }
-                            if let Some(rt) = runtime.source_runtimes.get_mut(&source_id) {
-                                rt.set_showing(true);
-                            }
-                            runtime.sync_source_settings(source_id);
-                            ui_state.set_status(format!("Playing '{source_name}'"));
-                        }
-                        if ui.button("Pause").clicked() {
-                            {
-                                let mut eng = runtime.engine.write();
-                                if let Some(src) = eng.get_source_mut(source_id) {
-                                    src.settings.set_str("media_action", "pause");
-                                }
-                            }
-                            runtime.sync_source_settings(source_id);
-                            ui_state.set_status(format!("Paused '{source_name}'"));
-                        }
-                        if ui.button("Restart").clicked() {
-                            {
-                                let mut eng = runtime.engine.write();
-                                if let Some(src) = eng.get_source_mut(source_id) {
-                                    src.settings.set_str("media_action", "restart");
-                                }
-                            }
-                            if let Some(rt) = runtime.source_runtimes.get_mut(&source_id) {
-                                rt.set_showing(false);
-                                rt.set_showing(true);
-                            }
-                            runtime.sync_source_settings(source_id);
-                            ui_state.set_status(format!("Restarted '{source_name}'"));
-                        }
-                    }
-                    _ => {}
+                    });
                 }
             });
         });
+
+    // Crisp 1px #323540 top & bottom horizontal dividers framing the Source Context Bar.
+    let rect = frame_resp.response.rect;
+    let divider = egui::Stroke::new(1.0, GREY5);
+    let painter = ui.painter();
+    painter.line_segment(
+        [
+            egui::pos2(rect.min.x, rect.min.y + 0.5),
+            egui::pos2(rect.max.x, rect.min.y + 0.5),
+        ],
+        divider,
+    );
+    painter.line_segment(
+        [
+            egui::pos2(rect.min.x, rect.max.y - 0.5),
+            egui::pos2(rect.max.x, rect.max.y - 0.5),
+        ],
+        divider,
+    );
 }
 
 // -----------------------------------------------------------------------------
 // Canvas Drawing Helpers
 // -----------------------------------------------------------------------------
 
-/// Draws either the live GPU compositor texture or a fallback checkerboard placeholder
-/// inside `vp.canvas_rect`, framed by a 1px border.
+/// Draws the pure `#000000` canvas surface with either the live GPU compositor texture or a
+/// lightweight software item fallback inside `vp.canvas_rect`, framed by a subtle 1px
+/// `#2E3240` border.
 fn draw_canvas_surface(
     painter: &egui::Painter,
     engine: &StudioEngine,
@@ -1829,6 +2065,8 @@ fn draw_canvas_surface(
     vp: &CanvasViewport,
     tex_id: Option<egui::TextureId>,
 ) {
+    painter.rect_filled(vp.canvas_rect, egui::CornerRadius::ZERO, CANVAS_BLACK);
+
     if let Some(id) = tex_id {
         painter.image(
             id,
@@ -1836,34 +2074,36 @@ fn draw_canvas_surface(
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
-    } else {
-        draw_checkerboard(painter, vp.canvas_rect, 16.0);
-
+    } else if let Some(sid) = scene_id {
         // Draw lightweight item preview rectangles when GPU rendering is unavailable.
-        if let Some(sid) = scene_id {
-            if let Some(scene) = engine.get_scene(sid) {
-                for item in &scene.items {
-                    if !item.visible {
-                        continue;
-                    }
-                    let src_sz = resolve_source_size(engine, item.source_id, vp.canvas_size);
-                    let comp = item.transform.compute(src_sz);
-                    let pts: Vec<egui::Pos2> = comp
-                        .corners
-                        .iter()
-                        .map(|&c| vp.canvas_to_screen(c))
-                        .collect();
-                    let fill = engine
-                        .get_source(item.source_id)
-                        .filter(|s| s.type_id == "color_source" && s.settings.contains_key("color"))
-                        .map(|s| unpack_abgr_to_color32(s.settings.get_color("color")))
-                        .unwrap_or(egui::Color32::from_rgba_unmultiplied(64, 72, 92, 180));
-                    painter.add(egui::Shape::convex_polygon(
-                        pts,
-                        fill,
-                        egui::Stroke::new(1.0, GREY5),
-                    ));
+        if let Some(scene) = engine.get_scene(sid) {
+            for item in &scene.items {
+                if !item.visible {
+                    continue;
                 }
+                let src_has_pixels = engine
+                    .get_source(item.source_id)
+                    .is_some_and(|s| s.width > 0 && s.height > 0 || s.type_id == "color_source");
+                if !src_has_pixels {
+                    continue;
+                }
+                let src_sz = resolve_item_source_size(engine, item, vp.canvas_size);
+                let comp = item.transform.compute(src_sz);
+                let pts: Vec<egui::Pos2> = comp
+                    .corners
+                    .iter()
+                    .map(|&c| vp.canvas_to_screen(c))
+                    .collect();
+                let fill = engine
+                    .get_source(item.source_id)
+                    .filter(|s| s.type_id == "color_source" && s.settings.contains_key("color"))
+                    .map(|s| unpack_abgr_to_color32(s.settings.get_color("color")))
+                    .unwrap_or(egui::Color32::from_rgba_unmultiplied(64, 72, 92, 180));
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    fill,
+                    egui::Stroke::new(1.0, CANVAS_BORDER_COLOR),
+                ));
             }
         }
     }
@@ -1871,39 +2111,9 @@ fn draw_canvas_surface(
     painter.rect_stroke(
         vp.canvas_rect,
         egui::CornerRadius::ZERO,
-        egui::Stroke::new(1.0, GREY5),
+        egui::Stroke::new(1.0, CANVAS_BORDER_COLOR),
         egui::StrokeKind::Outside,
     );
-}
-
-/// Draws a dark alpha-transparency checkerboard inside `rect`.
-fn draw_checkerboard(painter: &egui::Painter, rect: egui::Rect, tile_px: f32) {
-    let dark = egui::Color32::from_rgb(0x1B, 0x1D, 0x24);
-    let light = egui::Color32::from_rgb(0x23, 0x26, 0x30);
-    painter.rect_filled(rect, egui::CornerRadius::ZERO, dark);
-
-    let tile = tile_px.max(4.0);
-    let cols = ((rect.width() / tile).ceil() as usize).min(128);
-    let rows = ((rect.height() / tile).ceil() as usize).min(128);
-
-    for row in 0..rows {
-        for col in 0..cols {
-            if (row + col) % 2 == 0 {
-                continue;
-            }
-            let min_x = rect.min.x + col as f32 * tile;
-            let min_y = rect.min.y + row as f32 * tile;
-            let max_x = (min_x + tile).min(rect.max.x);
-            let max_y = (min_y + tile).min(rect.max.y);
-            if max_x > min_x && max_y > min_y {
-                painter.rect_filled(
-                    egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y)),
-                    egui::CornerRadius::ZERO,
-                    light,
-                );
-            }
-        }
-    }
 }
 
 /// Draws broadcast safe-area guides (Action Safe 3.5%, Graphics Safe 5.0%, 4:3 Safe
@@ -1997,7 +2207,7 @@ fn draw_item_overlays(
     if let Some(hovered_id) = preview.hovered_item {
         if let Some(item) = scene.get_item(hovered_id) {
             if item.visible && !item.selected {
-                let src_sz = resolve_source_size(engine, item.source_id, canvas_size);
+                let src_sz = resolve_item_source_size(engine, item, canvas_size);
                 let comp = item.transform.compute(src_sz);
                 let sc: [egui::Pos2; 4] = [
                     vp.canvas_to_screen(comp.corners[0]),
@@ -2013,14 +2223,14 @@ fn draw_item_overlays(
         }
     }
 
-    // 2. Selected items: red bounding box, dashed green crop edges, handles, rotation stem.
+    // 2. Selected items: crisp 2px #FF0000 bounding box, dashed green crop edges,
+    //    8 solid red square resize handles, and rotation stem + circle handle.
     let mut single_selected_aabb: Option<Aabb> = None;
     let mut selected_visible_count = 0usize;
 
     let rotate_stem_canvas = ROTATE_STEM_SCREEN_PX / vp.scale.max(1e-4);
     let sel_stroke = egui::Stroke::new(2.0, SELECT_RED);
     let crop_stroke = egui::Stroke::new(2.0, CROP_GREEN);
-    let handle_border = egui::Stroke::new(1.5, SELECT_RED);
 
     for item in &scene.items {
         if !item.selected || !item.visible {
@@ -2028,7 +2238,7 @@ fn draw_item_overlays(
         }
         selected_visible_count += 1;
 
-        let src_sz = resolve_source_size(engine, item.source_id, canvas_size);
+        let src_sz = resolve_item_source_size(engine, item, canvas_size);
         let comp = item.transform.compute(src_sz);
         single_selected_aabb = Some(comp.aabb);
 
@@ -2064,24 +2274,17 @@ fn draw_item_overlays(
             // Perpendicular stem from TopCenter to Rotation handle.
             painter.line_segment([tc_screen, rot_screen], egui::Stroke::new(1.5, SELECT_RED));
 
-            // 8 square resize handles (8x8px white fill, red border).
-            let half = HANDLE_SIZE_SCREEN_PX * 0.5;
+            // 8 solid red square resize handles (7x7px #FF0000 fill, matching OBS 32.0.2).
+            let handle_size = egui::vec2(HANDLE_SIZE_SCREEN_PX, HANDLE_SIZE_SCREEN_PX);
             for &(kind, canvas_pos) in &handles[..8] {
                 debug_assert_ne!(kind, HandleKind::Rotate);
                 let sp = vp.canvas_to_screen(canvas_pos);
-                let hrect = egui::Rect::from_center_size(sp, egui::vec2(half * 2.0, half * 2.0));
-                painter.rect_filled(hrect, egui::CornerRadius::ZERO, egui::Color32::WHITE);
-                painter.rect_stroke(
-                    hrect,
-                    egui::CornerRadius::ZERO,
-                    handle_border,
-                    egui::StrokeKind::Inside,
-                );
+                let hrect = egui::Rect::from_center_size(sp, handle_size);
+                painter.rect_filled(hrect, egui::CornerRadius::ZERO, SELECT_RED);
             }
 
-            // Circular rotation handle.
-            painter.circle_filled(rot_screen, ROTATE_HANDLE_RADIUS_PX, egui::Color32::WHITE);
-            painter.circle_stroke(rot_screen, ROTATE_HANDLE_RADIUS_PX, handle_border);
+            // Solid red circular rotation handle.
+            painter.circle_filled(rot_screen, ROTATE_HANDLE_RADIUS_PX, SELECT_RED);
         }
     }
 
@@ -2219,18 +2422,41 @@ fn draw_dashed_line(
 // Hit-Testing & Direct Manipulation Transform Math
 // -----------------------------------------------------------------------------
 
-/// Resolves the effective intrinsic dimensions `(width, height)` for `source_id`, falling
-/// back to settings dimensions or `canvas_size` when a source has not yet produced a frame.
-fn resolve_source_size(engine: &StudioEngine, source_id: SourceId, canvas_size: Vec2) -> Vec2 {
-    if let Some(src) = engine.get_source(source_id) {
+/// Resolves the effective intrinsic dimensions `(width, height)` for a [`SceneItem`].
+///
+/// Order of precedence (matching OBS 32.0.2):
+/// 1. Live source frame dimensions (`src.width > 0 && src.height > 0`).
+/// 2. Explicit non-zero bounding box (`item.transform.bounds_type != BoundsType::None` and
+///    `bounds.x > 0 && bounds.y > 0`) when the source is idle (`width == 0 || height == 0`),
+///    so idle capture sources cleanly wrap `item.transform.bounds` aligned at
+///    `item.transform.pos` according to `item.transform.alignment`.
+/// 3. Configured source settings `"width"` / `"height"` when positive.
+/// 4. Base `canvas_size` fallback.
+fn resolve_item_source_size(
+    engine: &StudioEngine,
+    item: &SceneItem,
+    canvas_size: Vec2,
+) -> Vec2 {
+    if let Some(src) = engine.get_source(item.source_id) {
         if src.width > 0 && src.height > 0 {
             return Vec2::new(src.width as f32, src.height as f32);
+        }
+        if item.transform.bounds_type != BoundsType::None
+            && item.transform.bounds.x > 0.0
+            && item.transform.bounds.y > 0.0
+        {
+            return item.transform.bounds;
         }
         let sw = src.settings.get_i64("width");
         let sh = src.settings.get_i64("height");
         if sw > 0 && sh > 0 {
             return Vec2::new(sw as f32, sh as f32);
         }
+    } else if item.transform.bounds_type != BoundsType::None
+        && item.transform.bounds.x > 0.0
+        && item.transform.bounds.y > 0.0
+    {
+        return item.transform.bounds;
     }
     canvas_size
 }
@@ -2249,7 +2475,7 @@ fn hit_test_selected_handles(
         if !item.selected || !item.visible || item.locked {
             continue;
         }
-        let src_sz = resolve_source_size(engine, item.source_id, canvas_size);
+        let src_sz = resolve_item_source_size(engine, item, canvas_size);
         let comp = item.transform.compute(src_sz);
         if let Some(handle) =
             comp.hit_test_handle(canvas_pt, radius_canvas_px, rotate_stem_canvas_px)
@@ -2272,7 +2498,7 @@ fn hit_test_top_item(
         if !item.visible || item.locked {
             continue;
         }
-        let src_sz = resolve_source_size(engine, item.source_id, canvas_size);
+        let src_sz = resolve_item_source_size(engine, item, canvas_size);
         let comp = item.transform.compute(src_sz);
         if comp.contains_point(canvas_pt) {
             return Some(item.id);
@@ -2657,5 +2883,113 @@ mod tests {
         assert_eq!(packed, 0xAB56_3412);
         let unpacked = unpack_abgr_to_color32(packed);
         assert_eq!(unpacked, original);
+    }
+
+    #[test]
+    fn preview_yami_surround_border_and_context_bar_constants_match_spec() {
+        assert_eq!(BG_WINDOW, egui::Color32::from_rgb(0x1D, 0x1F, 0x26));
+        assert_eq!(CANVAS_BLACK, egui::Color32::from_rgb(0x00, 0x00, 0x00));
+        assert_eq!(
+            CANVAS_BORDER_COLOR,
+            egui::Color32::from_rgb(0x2E, 0x32, 0x40)
+        );
+        assert_eq!(BG_BASE, egui::Color32::from_rgb(0x27, 0x2A, 0x33));
+        assert_eq!(GREY5, egui::Color32::from_rgb(0x32, 0x35, 0x40));
+        assert_eq!(SELECT_RED, egui::Color32::from_rgb(0xFF, 0x00, 0x00));
+        assert!((MINI_ZOOM_BAR_HEIGHT - 22.0).abs() < f32::EPSILON);
+        assert!((CONTEXT_BAR_HEIGHT - 34.0).abs() < f32::EPSILON);
+        assert!((HANDLE_SIZE_SCREEN_PX - 7.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn effective_preview_zoom_percent_reflects_rendered_canvas_ratio() {
+        let scaled_rect =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1056.0, 594.0));
+        assert_eq!(
+            effective_preview_zoom_percent(Some(scaled_rect), 1920, 0),
+            55
+        );
+
+        let full_rect =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
+        assert_eq!(
+            effective_preview_zoom_percent(Some(full_rect), 1920, 0),
+            100
+        );
+
+        // Falls back cleanly to zoom_factor when no canvas rect has been computed yet.
+        assert_eq!(effective_preview_zoom_percent(None, 1920, 0), 100);
+        assert_eq!(effective_preview_zoom_percent(None, 1920, 32), 800);
+    }
+
+    #[test]
+    fn idle_bounded_source_wraps_configured_bounds_with_alignment() {
+        let mut engine = StudioEngine::default();
+        let scene_id = engine.create_scene("Main").expect("create scene");
+        let src_id = engine
+            .create_source(
+                "game_capture",
+                "Cattura gioco 2",
+                robs_core::SourceKind::Input,
+                robs_core::SourceCaps::VIDEO,
+            )
+            .expect("create idle game_capture");
+        // Confirm source is idle (0x0 pixels).
+        assert_eq!(engine.get_source(src_id).unwrap().width, 0);
+        assert_eq!(engine.get_source(src_id).unwrap().height, 0);
+
+        let item_id = engine
+            .add_source_to_scene(scene_id, src_id)
+            .expect("add scene item");
+        let canvas_size = Vec2::new(1920.0, 1080.0);
+
+        // Case 1: TOP_LEFT anchored at (0, 0) with 1920x1080 ScaleInner bounds.
+        {
+            let scene = engine.get_scene_mut(scene_id).unwrap();
+            let item = scene.get_item_mut(item_id).unwrap();
+            item.transform.pos = Vec2::ZERO;
+            item.transform.alignment = robs_core::Alignment::TOP_LEFT;
+            item.transform.bounds_type = BoundsType::ScaleInner;
+            item.transform.bounds = Vec2::new(1920.0, 1080.0);
+        }
+        let item = engine.get_scene(scene_id).unwrap().get_item(item_id).unwrap();
+        let resolved = resolve_item_source_size(&engine, item, canvas_size);
+        assert_eq!(resolved, Vec2::new(1920.0, 1080.0));
+        let comp = item.transform.compute(resolved);
+        assert!((comp.aabb.min - Vec2::ZERO).length() < EPS);
+        assert!((comp.aabb.max - Vec2::new(1920.0, 1080.0)).length() < EPS);
+
+        // Case 2: CENTER aligned at (960, 540) with 1280x720 bounds.
+        {
+            let scene = engine.get_scene_mut(scene_id).unwrap();
+            let item = scene.get_item_mut(item_id).unwrap();
+            item.transform.pos = Vec2::new(960.0, 540.0);
+            item.transform.alignment = robs_core::Alignment::CENTER;
+            item.transform.bounds_type = BoundsType::Stretch;
+            item.transform.bounds = Vec2::new(1280.0, 720.0);
+        }
+        let item = engine.get_scene(scene_id).unwrap().get_item(item_id).unwrap();
+        let resolved = resolve_item_source_size(&engine, item, canvas_size);
+        assert_eq!(resolved, Vec2::new(1280.0, 720.0));
+        let comp = item.transform.compute(resolved);
+        assert!((comp.aabb.min - Vec2::new(320.0, 180.0)).length() < EPS);
+        assert!((comp.aabb.max - Vec2::new(1600.0, 900.0)).length() < EPS);
+    }
+
+    #[test]
+    fn context_bar_button_renders_enabled_and_disabled_without_panicking() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let props_disabled = context_bar_button(ui, Some(Icon::Gear), "Properties", false);
+            assert!(!props_disabled.clicked());
+            assert!(props_disabled.rect.height() >= 24.0);
+
+            let filters_enabled = context_bar_button(ui, Some(Icon::Filters), "Filters", true);
+            assert!(filters_enabled.rect.height() >= 24.0);
+
+            let transform_btn = context_bar_button(ui, None, "Transform", true);
+            assert!(transform_btn.rect.height() >= 24.0);
+        });
+        out.textures_delta.clear();
     }
 }

@@ -4,10 +4,12 @@
 //! primitives so the UI never depends on missing system symbol/emoji font glyphs (`□`).
 //!
 //! Provides:
-//! - [`Icon`]: complete catalog of toolbar, source-row, mixer, transport, and source-type icons.
+//! - [`Icon`]: complete catalog of toolbar, source-row, mixer, transport, dock header,
+//!   and source-type icons.
 //! - [`icon_for_source_type`]: maps built-in ROBS and legacy OBS source `type_id`s to [`Icon`].
 //! - [`paint_icon`]: paints an anti-aliased vector [`Icon`] centered inside any [`egui::Rect`].
 //! - [`icon_button`]: renders a compact Yami-styled toolbar button containing a vector [`Icon`].
+//! - [`flat_icon_button`]: renders a borderless OBS Yami flat toolbar button with subtle hover fill.
 //! - [`inline_icon_button`]: renders a borderless inline toggle icon button for list rows and mixer strips.
 
 use std::f32::consts::{PI, TAU};
@@ -87,6 +89,12 @@ pub enum Icon {
     StudioMode,
     /// Tray with downward arrow (import settings / scene collection).
     Import,
+    /// Classic OBS trash can delete icon with lid and vertical ribs.
+    Trash,
+    /// Three stacked vertical menu dots (`⋮`) for mixer and transition context menus.
+    MoreVert,
+    /// Classic OBS overlapping double-square undock/float icon for dock headers.
+    Undock,
 }
 
 /// Maps a ROBS or legacy OBS Studio source `type_id` to its corresponding vector [`Icon`].
@@ -390,7 +398,13 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
 
         Icon::Slideshow => {
             painter.add(Shape::line(
-                vec![pt(0.26, 0.22), pt(0.26, 0.14), pt(0.88, 0.14), pt(0.88, 0.68), pt(0.80, 0.68)],
+                vec![
+                    pt(0.26, 0.22),
+                    pt(0.26, 0.14),
+                    pt(0.88, 0.14),
+                    pt(0.88, 0.68),
+                    pt(0.80, 0.68),
+                ],
                 thin_stroke,
             ));
             painter.rect_stroke(rc(0.12, 0.26, 0.76, 0.84), r_sm, stroke, StrokeKind::Inside);
@@ -522,6 +536,47 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 stroke,
             ));
         }
+
+        Icon::Trash => {
+            // Lid handle and horizontal rim.
+            painter.line_segment([pt(0.38, 0.15), pt(0.62, 0.15)], stroke);
+            painter.line_segment([pt(0.16, 0.25), pt(0.84, 0.25)], stroke);
+            // Tapered trash bin body.
+            let body = vec![
+                pt(0.24, 0.26),
+                pt(0.29, 0.85),
+                pt(0.71, 0.85),
+                pt(0.76, 0.26),
+            ];
+            painter.add(Shape::line(body, stroke));
+            // Classic OBS vertical ribs inside the bin.
+            painter.line_segment([pt(0.42, 0.39), pt(0.44, 0.73)], thin_stroke);
+            painter.line_segment([pt(0.58, 0.39), pt(0.56, 0.73)], thin_stroke);
+        }
+
+        Icon::MoreVert => {
+            let dot_r = (s * 0.085).max(1.3);
+            for y in [0.22_f32, 0.50, 0.78] {
+                painter.circle_filled(pt(0.50, y), dot_r, color);
+            }
+        }
+
+        Icon::Undock => {
+            // Back overlapping square (top-right).
+            painter.add(Shape::line(
+                vec![
+                    pt(0.34, 0.28),
+                    pt(0.34, 0.16),
+                    pt(0.84, 0.16),
+                    pt(0.84, 0.66),
+                    pt(0.72, 0.66),
+                ],
+                thin_stroke,
+            ));
+            // Front overlapping square (bottom-left) with titlebar hairline.
+            painter.rect_stroke(rc(0.16, 0.32, 0.68, 0.84), r_xs, stroke, StrokeKind::Inside);
+            painter.line_segment([pt(0.18, 0.45), pt(0.66, 0.45)], thin_stroke);
+        }
     }
 }
 
@@ -594,6 +649,47 @@ pub fn icon_button(
     }
 }
 
+/// Renders a borderless OBS Yami flat toolbar button with a crisp vector [`Icon`].
+///
+/// Matches OBS 28+ Yami dock toolbars and header controls: transparent resting background,
+/// subtle `#3C404D` ([`INPUT_BG`]) rounded hover fill, `#284CB8` ([`PRIMARY`]) pressed fill,
+/// and zero outline stroke.
+pub fn flat_icon_button(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    icon: Icon,
+    color: Color32,
+    tooltip: &str,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let icon_color = if enabled {
+            color
+        } else {
+            scale_alpha(color, 0.40)
+        };
+
+        let rounding = CornerRadius::same(4);
+        if enabled && response.is_pointer_button_down_on() {
+            ui.painter().rect_filled(rect, rounding, PRIMARY);
+        } else if enabled && (response.hovered() || response.has_focus()) {
+            ui.painter().rect_filled(rect, rounding, INPUT_BG);
+        }
+
+        let pad = (rect.width().min(rect.height()) * 0.20).max(2.5);
+        let icon_rect = rect.shrink(pad);
+        paint_icon(ui.painter(), icon_rect, icon, icon_color);
+    }
+
+    if tooltip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tooltip)
+    }
+}
+
 /// Renders a borderless/subtle inline toggle icon button (used for Eye, Lock, Expand chevron,
 /// and mixer controls inside list rows).
 pub fn inline_icon_button(
@@ -643,7 +739,7 @@ pub fn inline_icon_button(
 mod tests {
     use super::*;
 
-    const ALL_ICONS: [Icon; 34] = [
+    const ALL_ICONS: [Icon; 37] = [
         Icon::Plus,
         Icon::Minus,
         Icon::ArrowUp,
@@ -678,6 +774,9 @@ mod tests {
         Icon::Camera,
         Icon::StudioMode,
         Icon::Import,
+        Icon::Trash,
+        Icon::MoreVert,
+        Icon::Undock,
     ];
 
     #[test]
@@ -741,6 +840,19 @@ mod tests {
 
             let btn = icon_button(ui, Vec2::new(24.0, 24.0), Icon::Plus, Color32::WHITE, "Add");
             assert_eq!(btn.rect.size(), Vec2::new(24.0, 24.0));
+
+            let flat = flat_icon_button(
+                ui,
+                Vec2::new(22.0, 22.0),
+                Icon::Trash,
+                Color32::WHITE,
+                "Delete",
+            );
+            assert_eq!(flat.rect.size(), Vec2::new(22.0, 22.0));
+
+            let flat_no_tip =
+                flat_icon_button(ui, Vec2::new(18.0, 18.0), Icon::Undock, Color32::WHITE, "");
+            assert_eq!(flat_no_tip.rect.size(), Vec2::new(18.0, 18.0));
 
             let inline =
                 inline_icon_button(ui, Vec2::new(18.0, 18.0), Icon::EyeOpen, Color32::WHITE, "");

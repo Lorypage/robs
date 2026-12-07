@@ -1,10 +1,11 @@
 //! Bottom OBS Studio telemetry status bar.
 //!
-//! Renders a compact 28px strip at the bottom of the main window showing transient status
-//! notifications (or an active WebSocket server badge) on the left and live output/performance
-//! metrics (`Dropped Frames`, bitrate `kb/s`, `LIVE`, `REC`, `CPU`, and `active / target FPS`)
-//! separated by vertical dividers on the right.
+//! Renders a clean 28px OBS Yami strip at the bottom of the main window showing subtle status
+//! notifications (or a compact `"WS :<port>"` badge when the WebSocket server is active) on the
+//! left, and crisp right-aligned OBS telemetry (`LIVE: 00:00:00`, `REC: 00:00:00`,
+//! `CPU: X.X%, XX.XX fps`, plus dropped frames and bitrate while streaming or recording).
 
+use crate::icons::{Icon, paint_icon};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 use crate::theme::{GREEN, RED, TEXT, TEXT_MUTED, YELLOW};
@@ -12,8 +13,8 @@ use crate::theme::{GREEN, RED, TEXT, TEXT_MUTED, YELLOW};
 /// Fixed height (in logical pixels) of the OBS Studio bottom status bar.
 pub const STATUS_BAR_HEIGHT: f32 = 28.0;
 
-/// Muted neutral color used for inactive LIVE/REC status indicator dots.
-const DOT_INACTIVE: egui::Color32 = egui::Color32::from_rgb(0x6C, 0x72, 0x82);
+/// Muted neutral color used for idle status indicator icons and badges.
+const ICON_INACTIVE: egui::Color32 = egui::Color32::from_rgb(0x78, 0x7E, 0x8F);
 
 /// Point-in-time snapshot of engine fields rendered by [`render_status_bar`].
 #[derive(Clone, Copy, Debug)]
@@ -32,11 +33,12 @@ struct StatusSnapshot {
 /// Renders the fixed-height OBS Studio status bar.
 ///
 /// Layout:
-/// - **Left**: transient status banner when active, otherwise a live `"WS :<port>"` badge
-///   when the embedded WebSocket v5 server is running.
-/// - **Right** (separated by vertical dividers):
-///   `Dropped Frames` (while streaming) | `XXXX kb/s` | `LIVE 00:00:00` | `REC 00:00:00` |
-///   `CPU: X.X%` | `XX.XX / XX.XX FPS`.
+/// - **Left**: subtle transient status text when active, otherwise a compact `"WS :<port>"`
+///   badge when the embedded WebSocket v5 server is running.
+/// - **Right** (separated by clean vertical dividers):
+///   `[Broadcast icon] LIVE: 00:00:00` | `[Record icon] REC: 00:00:00` |
+///   `CPU: X.X%, XX.XX fps` (with dropped frames and bitrate prepended only while streaming
+///   or recording is active).
 pub fn render_status_bar(ui: &mut egui::Ui, runtime: &StudioRuntime, ui_state: &UiState) {
     let snap = {
         let engine = runtime.engine.read();
@@ -71,49 +73,54 @@ pub fn render_status_bar(ui: &mut egui::Ui, runtime: &StudioRuntime, ui_state: &
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
 
-        // Left region: transient status banner or active WebSocket badge.
+        // Left region: subtle status text or active WebSocket badge (zero idle clutter).
         if let Some(message) = status_text {
-            ui.label(egui::RichText::new(message).color(TEXT).size(12.0));
+            ui.label(egui::RichText::new(message).color(TEXT_MUTED).size(12.0));
         } else if let Some(badge) = ws_badge {
             paint_status_dot(ui, GREEN);
             ui.label(
                 egui::RichText::new(badge)
-                    .color(GREEN)
+                    .color(TEXT_MUTED)
                     .monospace()
-                    .strong()
                     .size(11.5),
             );
-        } else {
-            ui.label(egui::RichText::new("Ready").color(TEXT_MUTED).size(12.0));
         }
 
-        // Right-aligned telemetry segments (added in reverse order due to right-to-left layout).
+        // Right-aligned OBS telemetry segments (emitted right-to-left).
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
-            // 1. Active / Target FPS
+            // 1. Combined OBS-style "CPU: X.X%, XX.XX fps" readout with per-metric health color.
             let fps_color = fps_health_color(snap.active_fps, snap.target_fps);
-            ui.label(
-                egui::RichText::new(format_fps_pair(snap.active_fps, snap.target_fps))
-                    .monospace()
-                    .color(fps_color)
-                    .size(12.0),
-            );
-
-            ui.separator();
-
-            // 2. CPU usage
             let cpu_color = cpu_usage_color(snap.cpu_usage_percent);
-            ui.label(
-                egui::RichText::new(format_cpu_percent(snap.cpu_usage_percent))
-                    .monospace()
-                    .color(cpu_color)
-                    .size(12.0),
-            );
+            if fps_color == cpu_color {
+                ui.label(
+                    egui::RichText::new(format_cpu_fps(snap.cpu_usage_percent, snap.active_fps))
+                        .color(cpu_color)
+                        .size(12.0),
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.label(
+                        egui::RichText::new(format_fps_compact(snap.active_fps))
+                            .color(fps_color)
+                            .size(12.0),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}, ",
+                            format_cpu_percent(snap.cpu_usage_percent)
+                        ))
+                        .color(cpu_color)
+                        .size(12.0),
+                    );
+                });
+            }
 
             ui.separator();
 
-            // 3. REC timer + indicator dot (red when recording, amber when paused, muted idle)
+            // 2. [Record icon] REC: 00:00:00 (+ PAUSED tag when paused)
             if snap.recording && snap.recording_paused {
                 ui.label(
                     egui::RichText::new("(PAUSED)")
@@ -123,50 +130,44 @@ pub fn render_status_bar(ui: &mut egui::Ui, runtime: &StudioRuntime, ui_state: &
                 );
             }
             let rec_text_color = if snap.recording { TEXT } else { TEXT_MUTED };
-            let rec_dot_color = if snap.recording {
+            let rec_icon_color = if snap.recording {
                 if snap.recording_paused { YELLOW } else { RED }
             } else {
-                DOT_INACTIVE
+                ICON_INACTIVE
             };
             ui.label(
                 egui::RichText::new(format!("REC: {rec_hms}"))
-                    .monospace()
                     .color(rec_text_color)
                     .size(12.0),
             );
-            paint_status_dot(ui, rec_dot_color);
+            paint_status_icon(ui, Icon::Record, rec_icon_color);
 
             ui.separator();
 
-            // 4. LIVE timer + indicator dot (red when streaming, muted idle)
+            // 3. [Broadcast icon] LIVE: 00:00:00
             let live_text_color = if snap.streaming { TEXT } else { TEXT_MUTED };
-            let live_dot_color = if snap.streaming { RED } else { DOT_INACTIVE };
+            let live_icon_color = if snap.streaming { RED } else { ICON_INACTIVE };
             ui.label(
                 egui::RichText::new(format!("LIVE: {live_hms}"))
-                    .monospace()
                     .color(live_text_color)
                     .size(12.0),
             );
-            paint_status_dot(ui, live_dot_color);
+            paint_status_icon(ui, Icon::Broadcast, live_icon_color);
 
-            ui.separator();
+            // 4. Bitrate + health indicator (only shown while streaming or recording is active).
+            if snap.streaming || snap.recording {
+                ui.separator();
+                let bitrate_color =
+                    bitrate_health_color(snap.streaming, snap.recording, snap.dropped_percent);
+                ui.label(
+                    egui::RichText::new(format_bitrate_kbps(snap.bitrate_kbps))
+                        .color(TEXT)
+                        .size(12.0),
+                );
+                paint_health_square(ui, bitrate_color);
+            }
 
-            // 5. Bitrate (kb/s) + network health indicator square
-            let bitrate_color =
-                bitrate_health_color(snap.streaming, snap.recording, snap.dropped_percent);
-            ui.label(
-                egui::RichText::new(format_bitrate_kbps(snap.bitrate_kbps))
-                    .monospace()
-                    .color(if snap.streaming || snap.recording {
-                        TEXT
-                    } else {
-                        TEXT_MUTED
-                    })
-                    .size(12.0),
-            );
-            paint_health_square(ui, bitrate_color);
-
-            // 6. Dropped frames (displayed only while streaming)
+            // 5. Dropped frames (only shown while streaming is active).
             if snap.streaming {
                 ui.separator();
                 let drop_color = dropped_frames_color(snap.dropped_percent);
@@ -175,7 +176,6 @@ pub fn render_status_bar(ui: &mut egui::Ui, runtime: &StudioRuntime, ui_state: &
                         snap.dropped_frames,
                         snap.dropped_percent,
                     ))
-                    .monospace()
                     .color(drop_color)
                     .size(12.0),
                 );
@@ -184,23 +184,16 @@ pub fn render_status_bar(ui: &mut egui::Ui, runtime: &StudioRuntime, ui_state: &
     });
 }
 
-/// Paints a crisp circular hardware-style status LED dot centered vertically in the current row.
-///
-/// Uses `egui::Painter::circle_filled` directly (never a Unicode bullet glyph) so the indicator
-/// renders cleanly on every platform and font configuration.
+/// Paints a crisp 13×13 vector [`Icon`] aligned vertically inside the status bar row.
+fn paint_status_icon(ui: &mut egui::Ui, icon: Icon, color: egui::Color32) {
+    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+    paint_icon(ui.painter(), rect, icon, color);
+}
+
+/// Paints a compact circular status LED dot used next to the active WebSocket badge.
 fn paint_status_dot(ui: &mut egui::Ui, color: egui::Color32) {
-    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-    let center = rect.center();
-    let painter = ui.painter();
-    if color != DOT_INACTIVE {
-        let [r, g, b, _] = color.to_srgba_unmultiplied();
-        painter.circle_filled(
-            center,
-            4.8,
-            egui::Color32::from_rgba_unmultiplied(r, g, b, 55),
-        );
-    }
-    painter.circle_filled(center, 3.6, color);
+    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.2, color);
 }
 
 /// Paints the classic OBS square bitrate health indicator using vector primitives.
@@ -238,6 +231,27 @@ pub fn format_cpu_percent(cpu_percent: f32) -> String {
         0.0
     };
     format!("CPU: {clamped:.1}%")
+}
+
+/// Formats active FPS in compact OBS status bar style (`"XX.XX fps"`).
+#[must_use]
+pub fn format_fps_compact(active_fps: f64) -> String {
+    let active = if active_fps.is_finite() && active_fps >= 0.0 {
+        active_fps
+    } else {
+        0.0
+    };
+    format!("{active:.2} fps")
+}
+
+/// Formats combined OBS status bar telemetry as `"CPU: X.X%, XX.XX fps"`.
+#[must_use]
+pub fn format_cpu_fps(cpu_percent: f32, active_fps: f64) -> String {
+    format!(
+        "{}, {}",
+        format_cpu_percent(cpu_percent),
+        format_fps_compact(active_fps)
+    )
 }
 
 /// Formats active and target frame rates as `"XX.XX / XX.XX FPS"`.
@@ -298,7 +312,7 @@ pub fn bitrate_health_color(
     } else if recording {
         GREEN
     } else {
-        DOT_INACTIVE
+        ICON_INACTIVE
     }
 }
 
@@ -351,6 +365,11 @@ mod tests {
         assert_eq!(format_cpu_percent(-5.0), "CPU: 0.0%");
         assert_eq!(format_cpu_percent(f32::NAN), "CPU: 0.0%");
 
+        assert_eq!(format_fps_compact(59.94), "59.94 fps");
+        assert_eq!(format_fps_compact(-3.0), "0.00 fps");
+        assert_eq!(format_fps_compact(f64::NAN), "0.00 fps");
+        assert_eq!(format_cpu_fps(1.24, 60.0), "CPU: 1.2%, 60.00 fps");
+
         assert_eq!(format_fps_pair(59.94, 60.0), "59.94 / 60.00 FPS");
         assert_eq!(format_fps_pair(-1.0, 0.0), "0.00 / 60.00 FPS");
 
@@ -372,7 +391,7 @@ mod tests {
 
     #[test]
     fn health_colors_match_thresholds() {
-        assert_eq!(bitrate_health_color(false, false, 0.0), DOT_INACTIVE);
+        assert_eq!(bitrate_health_color(false, false, 0.0), ICON_INACTIVE);
         assert_eq!(bitrate_health_color(false, true, 0.0), GREEN);
         assert_eq!(bitrate_health_color(true, false, 0.0), GREEN);
         assert_eq!(bitrate_health_color(true, false, 1.5), YELLOW);

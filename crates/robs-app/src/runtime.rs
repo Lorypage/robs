@@ -52,16 +52,21 @@ const MAC_TO_UNIX_EPOCH_SECS: u64 = 2_082_844_800;
 /// Interval between system CPU/RAM telemetry refreshes.
 const SYSINFO_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Sleep duration between background video capture polls (~120 Hz max capture cadence).
-const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(8);
+/// Sleep duration between background video capture polls (~60 Hz max capture cadence)
+/// so active capture stays smooth without starving Windows DWM cursor compositing.
+const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Maximum number of 1024-sample audio mix quanta executed in a single UI frame.
 const MAX_AUDIO_QUANTA_PER_FRAME: usize = 4;
 
 /// Background capture worker wrapping a [`VideoCaptureSession`] so OS frame acquisition
 /// and pixel-format conversion to premultiplied RGBA8 never block the UI thread.
+///
+/// Newly created workers start **parked** (`active = false`) on a [`Condvar`], consuming
+/// zero CPU and issuing zero OS capture / DWM calls until activated via [`Self::set_active`].
 struct AsyncVideoCapture {
     latest_frame: Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>,
+    active: Arc<(Mutex<bool>, Condvar)>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -69,19 +74,33 @@ struct AsyncVideoCapture {
 impl AsyncVideoCapture {
     /// Spawns a named background thread (`"robs-capture-worker"`) owning `session`.
     ///
-    /// Captured frames are converted to premultiplied RGBA8 off the UI thread and written
-    /// into a single-slot mailbox (overwriting any unread frame so latency never accumulates).
+    /// The worker starts parked (`active = false`) and sleeps on a [`Condvar`] until
+    /// [`Self::set_active`] activates it. Captured frames are converted to premultiplied
+    /// RGBA8 off the UI thread and written into a single-slot mailbox (overwriting any
+    /// unread frame so latency never accumulates).
     fn new(mut session: Box<dyn VideoCaptureSession>) -> Self {
         let latest_frame = Arc::new(Mutex::new(None));
+        let active = Arc::new((Mutex::new(false), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
         let latest_clone = Arc::clone(&latest_frame);
+        let active_clone = Arc::clone(&active);
         let stop_clone = Arc::clone(&stop);
 
         let worker = thread::Builder::new()
             .name("robs-capture-worker".to_owned())
             .spawn(move || {
-                while !stop_clone.load(Ordering::Relaxed) {
+                while !stop_clone.load(Ordering::SeqCst) {
+                    {
+                        let mut active_guard = active_clone.0.lock();
+                        while !*active_guard && !stop_clone.load(Ordering::SeqCst) {
+                            active_clone.1.wait(&mut active_guard);
+                        }
+                    }
+                    if stop_clone.load(Ordering::SeqCst) {
+                        break;
+                    }
+
                     if let Ok(Some(captured)) = session.try_next_frame() {
                         if captured.width > 0 && captured.height > 0 {
                             let rgba = captured.to_premultiplied_rgba8();
@@ -98,8 +117,14 @@ impl AsyncVideoCapture {
                             }
                         }
                     }
-                    if !stop_clone.load(Ordering::Relaxed) {
-                        thread::sleep(CAPTURE_POLL_INTERVAL);
+
+                    if !stop_clone.load(Ordering::SeqCst) {
+                        let mut active_guard = active_clone.0.lock();
+                        if *active_guard && !stop_clone.load(Ordering::SeqCst) {
+                            let _ = active_clone
+                                .1
+                                .wait_for(&mut active_guard, CAPTURE_POLL_INTERVAL);
+                        }
                     }
                 }
             });
@@ -114,8 +139,19 @@ impl AsyncVideoCapture {
 
         Self {
             latest_frame,
+            active,
             stop,
             worker,
+        }
+    }
+
+    /// Activates or parks the background capture worker, notifying the [`Condvar`] only
+    /// on state transitions so steady-state per-frame updates avoid unnecessary wakeups.
+    fn set_active(&self, active: bool) {
+        let mut guard = self.active.0.lock();
+        if *guard != active {
+            *guard = active;
+            self.active.1.notify_all();
         }
     }
 
@@ -129,7 +165,11 @@ impl AsyncVideoCapture {
 
 impl Drop for AsyncVideoCapture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
+        {
+            let _guard = self.active.0.lock();
+            self.active.1.notify_all();
+        }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -296,6 +336,7 @@ pub struct StudioRuntime {
     capture_backend: Box<dyn CaptureBackend>,
     video_captures: HashMap<SourceId, AsyncVideoCapture>,
     video_capture_gen: HashMap<SourceId, u64>,
+    video_capture_attempted: HashSet<SourceId>,
     audio_captures: HashMap<SourceId, Box<dyn AudioCaptureSession>>,
     recording_session: Option<RecordingSession>,
     video_encoder: Option<ActiveVideoEncoder>,
@@ -405,6 +446,7 @@ impl StudioRuntime {
             capture_backend: default_platform_backend(),
             video_captures: HashMap::new(),
             video_capture_gen: HashMap::new(),
+            video_capture_attempted: HashSet::new(),
             audio_captures: HashMap::new(),
             recording_session: None,
             video_encoder: None,
@@ -573,9 +615,44 @@ impl StudioRuntime {
             }
         }
 
-        // 3. Drain latest off-thread captured RGBA frames ONLY for active video sources.
+        // 3. Lazy-open display/window capture sessions for newly active scenes, gate
+        //    worker threads so inactive scenes stay parked at 0% CPU / zero OS calls,
+        //    and drain the latest captured RGBA frames for active video sources.
+        self.video_capture_attempted
+            .retain(|id| active_video_sources.contains(id));
+
+        let needs_lazy_capture_check = active_video_sources.iter().any(|id| {
+            !self.video_captures.contains_key(id)
+                && !self.video_capture_attempted.contains(id)
+                && !self.source_runtimes.contains_key(id)
+        });
+        if needs_lazy_capture_check {
+            let to_open: Vec<SourceId> = {
+                let eng = self.engine.read();
+                active_video_sources
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        !self.video_captures.contains_key(id)
+                            && !self.video_capture_attempted.contains(id)
+                            && eng.get_source(*id).is_some_and(|rec| {
+                                matches!(
+                                    rec.type_id.as_str(),
+                                    "display_capture" | "window_capture"
+                                )
+                            })
+                    })
+                    .collect()
+            };
+            for id in to_open {
+                self.open_capture_for_source(id);
+            }
+        }
+
         for (&id, capture) in &self.video_captures {
-            if !active_video_sources.contains(&id) {
+            let is_active = active_video_sources.contains(&id);
+            capture.set_active(is_active);
+            if !is_active {
                 continue;
             }
             if let Some((width, height, rgba)) = capture.try_take_frame() {
@@ -895,6 +972,7 @@ impl StudioRuntime {
                 | "audio_input_capture"
                 | "audio_output_capture"
         ) {
+            self.video_capture_attempted.remove(&id);
             self.open_capture_for_source(id);
         }
     }
@@ -1461,6 +1539,7 @@ impl StudioRuntime {
             self.stop_streaming();
         }
         self.video_captures.clear();
+        self.video_capture_attempted.clear();
         self.audio_captures.clear();
         self.sysinfo_monitor.stop();
         self.replay_buffer.clear();
@@ -1477,15 +1556,24 @@ impl StudioRuntime {
 
     /// Rebuilds all built-in [`SourceRuntime`]s, capture sessions, and [`AudioMixer`]
     /// channels to mirror the current [`StudioEngine::collection`].
+    ///
+    /// Video capture sessions (`"display_capture"` and `"window_capture"`) are only opened
+    /// for sources visible in the currently active scene(s); inactive scene captures are
+    /// deferred until those scenes become active in [`Self::tick_and_render`].
     fn rebuild_all_runtimes(&mut self) {
         self.source_runtimes.clear();
         self.video_captures.clear();
         self.video_capture_gen.clear();
+        self.video_capture_attempted.clear();
         self.audio_captures.clear();
 
-        let (audio_info, sources) = {
+        let (audio_info, sources, active_video_sources) = {
             let eng = self.engine.read();
-            (eng.profile.audio, eng.collection.sources.clone())
+            (
+                eng.profile.audio,
+                eng.collection.sources.clone(),
+                collect_active_video_sources(&eng),
+            )
         };
 
         self.audio_mixer = AudioMixer::new(audio_info);
@@ -1512,11 +1600,14 @@ impl StudioRuntime {
                 self.source_runtimes.insert(rec.id, rt);
             } else if matches!(
                 rec.type_id.as_str(),
-                "display_capture"
-                    | "window_capture"
-                    | "audio_input_capture"
-                    | "audio_output_capture"
+                "audio_input_capture" | "audio_output_capture"
             ) {
+                self.open_capture_for_source(rec.id);
+            } else if matches!(
+                rec.type_id.as_str(),
+                "display_capture" | "window_capture"
+            ) && active_video_sources.contains(&rec.id)
+            {
                 self.open_capture_for_source(rec.id);
             }
 
@@ -1544,6 +1635,7 @@ impl StudioRuntime {
 
         match type_id.as_str() {
             "display_capture" => {
+                self.video_capture_attempted.insert(id);
                 let raw_id = settings.get_str("target_id");
                 let target_id = if !raw_id.is_empty() {
                     CaptureTargetId::new(raw_id)
@@ -1573,6 +1665,7 @@ impl StudioRuntime {
                 }
             }
             "window_capture" => {
+                self.video_capture_attempted.insert(id);
                 let raw_id = settings.get_str("target_id");
                 let target_id = if !raw_id.is_empty() {
                     CaptureTargetId::new(raw_id)
@@ -2609,6 +2702,7 @@ mod tests {
             polls: Arc::clone(&polls),
             produce: Arc::clone(&produce),
         }));
+        capture.set_active(true);
 
         // Wait briefly for the background worker to produce and convert a frame.
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -2641,7 +2735,7 @@ mod tests {
             thread::sleep(Duration::from_millis(4));
         }
         produce.store(false, Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(12));
+        thread::sleep(Duration::from_millis(24));
 
         assert!(capture.try_take_frame().is_some());
         assert!(
@@ -2653,12 +2747,262 @@ mod tests {
         produce.store(true, Ordering::SeqCst);
         drop(capture);
         let count_after_drop = polls.load(Ordering::SeqCst);
-        thread::sleep(Duration::from_millis(25));
+        thread::sleep(Duration::from_millis(30));
         assert_eq!(
             polls.load(Ordering::SeqCst),
             count_after_drop,
             "capture worker must stop polling once AsyncVideoCapture is dropped"
         );
+    }
+
+    #[test]
+    fn async_video_capture_parks_while_inactive_resumes_on_activate_and_drops_instantly() {
+        use std::sync::atomic::AtomicUsize;
+        use robs_capture::{
+            CapturePixelFormat, CaptureResult, CaptureStatus, CapturedVideoFrame,
+        };
+        use robs_core::{ColorRange, ColorSpace};
+
+        struct ParkedCheckSession {
+            polls: Arc<AtomicUsize>,
+        }
+
+        impl VideoCaptureSession for ParkedCheckSession {
+            fn status(&self) -> CaptureStatus {
+                CaptureStatus::Active
+            }
+
+            fn set_cursor_visible(&mut self, _visible: bool) -> CaptureResult<()> {
+                Ok(())
+            }
+
+            fn try_next_frame(&mut self) -> CaptureResult<Option<CapturedVideoFrame>> {
+                let n = self.polls.fetch_add(1, Ordering::SeqCst) as u8;
+                Ok(Some(CapturedVideoFrame {
+                    timestamp_ns: u64::from(n) * 16_000_000,
+                    width: 1,
+                    height: 1,
+                    format: CapturePixelFormat::Bgra8,
+                    color_space: ColorSpace::Srgb,
+                    color_range: ColorRange::Full,
+                    data: vec![0, 128, 255, 255],
+                    cursor: None,
+                }))
+            }
+        }
+
+        // 1. Newly spawned worker must start parked (0 polls) and drop instantaneously.
+        let never_active_polls = Arc::new(AtomicUsize::new(0));
+        let parked_capture = AsyncVideoCapture::new(Box::new(ParkedCheckSession {
+            polls: Arc::clone(&never_active_polls),
+        }));
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            never_active_polls.load(Ordering::SeqCst),
+            0,
+            "inactive AsyncVideoCapture must stay parked with 0 polls"
+        );
+        assert!(parked_capture.try_take_frame().is_none());
+
+        let drop_parked_start = Instant::now();
+        drop(parked_capture);
+        assert!(
+            drop_parked_start.elapsed() < Duration::from_millis(200),
+            "dropping a parked AsyncVideoCapture took {:?}, expected instantaneous wakeup",
+            drop_parked_start.elapsed()
+        );
+        assert_eq!(never_active_polls.load(Ordering::SeqCst), 0);
+
+        // 2. Activating resumes polling immediately; deactivating re-parks cleanly.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let capture = AsyncVideoCapture::new(Box::new(ParkedCheckSession {
+            polls: Arc::clone(&polls),
+        }));
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+        let activate_start = Instant::now();
+        capture.set_active(true);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if capture.try_take_frame().is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for activated AsyncVideoCapture frame"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            activate_start.elapsed() < Duration::from_millis(500),
+            "expected rapid resume after set_active(true), took {:?}",
+            activate_start.elapsed()
+        );
+        assert!(polls.load(Ordering::SeqCst) >= 1);
+
+        // Park again and verify polling ceases completely.
+        capture.set_active(false);
+        thread::sleep(Duration::from_millis(25));
+        let paused_polls = polls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            paused_polls,
+            "re-parked AsyncVideoCapture must perform 0 further polls"
+        );
+
+        let drop_start = Instant::now();
+        drop(capture);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(200),
+            "dropping re-parked AsyncVideoCapture took {:?}",
+            drop_start.elapsed()
+        );
+    }
+
+    #[test]
+    fn lazy_opens_video_captures_only_for_active_scenes_and_parks_on_scene_switch() {
+        use std::sync::atomic::AtomicUsize;
+        use robs_capture::{
+            CapturePixelFormat, CaptureResult, CaptureStatus, CapturedVideoFrame,
+        };
+        use robs_core::{ColorRange, ColorSpace};
+
+        struct SceneMockCapture {
+            polls: Arc<AtomicUsize>,
+        }
+
+        impl VideoCaptureSession for SceneMockCapture {
+            fn status(&self) -> CaptureStatus {
+                CaptureStatus::Active
+            }
+
+            fn set_cursor_visible(&mut self, _visible: bool) -> CaptureResult<()> {
+                Ok(())
+            }
+
+            fn try_next_frame(&mut self) -> CaptureResult<Option<CapturedVideoFrame>> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(CapturedVideoFrame {
+                    timestamp_ns: 0,
+                    width: 2,
+                    height: 2,
+                    format: CapturePixelFormat::Bgra8,
+                    color_space: ColorSpace::Srgb,
+                    color_range: ColorRange::Full,
+                    data: vec![255; 16],
+                    cursor: None,
+                }))
+            }
+        }
+
+        let dir = temp_config_dir("lazy_capture_parking");
+        let mut rt = StudioRuntime::new_with_config_dir(dir.clone());
+
+        // Create an inactive second scene containing a display_capture source and save.
+        let (scene1_id, scene2_id, disp_id) = {
+            let mut eng = rt.engine.write();
+            let s1 = eng.collection.current_scene.expect("initial scene");
+            let s2 = eng.create_scene("Game Capture Scene").expect("create scene 2");
+            let d_id = eng
+                .create_source(
+                    "display_capture",
+                    "Inactive Monitor",
+                    SourceKind::Input,
+                    SourceCaps::VIDEO | SourceCaps::ASYNC,
+                )
+                .expect("create display_capture");
+            eng.add_source_to_scene(s2, d_id)
+                .expect("add display_capture to inactive scene");
+            (s1, s2, d_id)
+        };
+        rt.save_all().expect("save_all");
+        rt.shutdown();
+
+        // Reloading from disk must NOT eagerly open display_capture for inactive scene 2.
+        let mut rt2 = StudioRuntime::new_with_config_dir(dir.clone());
+        assert!(
+            !rt2.video_captures.contains_key(&disp_id),
+            "rebuild_all_runtimes must not eagerly open video captures for inactive scenes"
+        );
+        rt2.tick_and_render(1.0 / 60.0, None);
+        assert!(
+            !rt2.video_captures.contains_key(&disp_id),
+            "tick_and_render must not open video captures while their scene is inactive"
+        );
+
+        // Verify scene-switch activation and parking deterministically with a mock capture.
+        let mock_polls = Arc::new(AtomicUsize::new(0));
+        rt2.video_captures.insert(
+            disp_id,
+            AsyncVideoCapture::new(Box::new(SceneMockCapture {
+                polls: Arc::clone(&mock_polls),
+            })),
+        );
+
+        // While Scene 1 is active, Scene 2's capture stays parked (0 polls).
+        rt2.tick_and_render(1.0 / 60.0, None);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            mock_polls.load(Ordering::SeqCst),
+            0,
+            "inactive scene capture must stay parked"
+        );
+
+        // Switch to Scene 2 (instant Cut) -> tick_and_render immediately activates its capture worker.
+        {
+            let mut eng = rt2.engine.write();
+            eng.collection.transition_duration_ms = 0;
+            eng.set_program_scene(scene2_id)
+                .expect("switch to scene 2");
+            eng.active_transition = None;
+        }
+        rt2.tick_and_render(1.0 / 60.0, None);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while mock_polls.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for scene 2 capture worker to activate"
+            );
+            thread::sleep(Duration::from_millis(4));
+        }
+
+        // Switch back to Scene 1 -> tick_and_render immediately parks Scene 2's capture worker.
+        {
+            let mut eng = rt2.engine.write();
+            eng.set_program_scene(scene1_id)
+                .expect("switch back to scene 1");
+            eng.active_transition = None;
+        }
+        rt2.tick_and_render(1.0 / 60.0, None);
+        thread::sleep(Duration::from_millis(25));
+        let parked_count = mock_polls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            mock_polls.load(Ordering::SeqCst),
+            parked_count,
+            "capture worker must immediately park when switching away from its scene"
+        );
+
+        // Remove the mock capture and verify lazy-open triggers when switching to Scene 2.
+        rt2.video_captures.remove(&disp_id);
+        rt2.video_capture_attempted.clear();
+        {
+            let mut eng = rt2.engine.write();
+            eng.set_program_scene(scene2_id)
+                .expect("switch to scene 2 for lazy open");
+            eng.active_transition = None;
+        }
+        rt2.tick_and_render(1.0 / 60.0, None);
+        assert!(
+            rt2.video_capture_attempted.contains(&disp_id)
+                || rt2.video_captures.contains_key(&disp_id),
+            "switching to scene 2 must lazy-open its display_capture source"
+        );
+
+        rt2.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
