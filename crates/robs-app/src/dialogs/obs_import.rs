@@ -17,6 +17,7 @@ use robs_core::SourceRecord;
 use robs_migrate::{MigrationReport, ObsInstallation, detect_obs_installation, inspect_obs_dir};
 use robs_sources::SourceRegistry;
 
+use crate::icons::{Icon, icon_for_source_type, paint_icon};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 use crate::theme::{GREEN, PRIMARY, PRIMARY_LIGHTER, RED, TEXT_MUTED, YELLOW};
@@ -113,187 +114,211 @@ pub fn render_obs_import_dialog(
         .open(&mut open)
         .resizable(true)
         .collapsible(false)
+        .constrain(true)
         .default_size(Vec2::new(640.0, 520.0))
         .min_size(Vec2::new(480.0, 380.0))
         .show(ctx, |ui| {
-            egui::Panel::bottom("robs_obs_import_footer").show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let can_migrate = !ui_state.obs_import_custom_path.trim().is_empty();
-                    let migrate_btn = egui::Button::new(
-                        RichText::new("Migrate OBS Settings to ROBS (Non-Destructive)").strong(),
-                    )
-                    .fill(PRIMARY);
-                    if ui.add_enabled(can_migrate, migrate_btn).clicked() {
-                        run_migration = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            close_clicked = true;
+            egui::Panel::bottom("robs_obs_import_footer")
+                .exact_size(36.0)
+                .resizable(false)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let can_migrate = !ui_state.obs_import_custom_path.trim().is_empty();
+                        let migrate_btn = egui::Button::new(
+                            RichText::new("Migrate OBS Settings to ROBS (Non-Destructive)").strong(),
+                        )
+                        .fill(PRIMARY);
+                        if ui.add_enabled(can_migrate, migrate_btn).clicked() {
+                            run_migration = true;
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                close_clicked = true;
+                            }
+                        });
                     });
                 });
-                ui.add_space(4.0);
-            });
 
-            egui::CentralPanel::default().show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("robs_obs_import_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(
-                                "Imports your existing OBS Studio global settings, profiles, and scene collections into ROBS. Your original OBS Studio folder is strictly read-only and will never be modified.",
-                            )
-                            .color(TEXT_MUTED),
-                        );
-                        ui.add_space(8.0);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("robs_obs_import_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Imports your existing OBS Studio global settings, profiles, and scene collections into ROBS. Your original OBS Studio folder is strictly read-only and will never be modified.",
+                                )
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add_space(8.0);
 
-                        // Folder selector + Auto-Detect + Browse
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.label(RichText::new("OBS Studio Configuration Folder").strong());
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                let changed = ui
-                                    .add(
-                                        egui::TextEdit::singleline(
-                                            &mut ui_state.obs_import_custom_path,
+                            // Folder selector + Auto-Detect + Browse
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        Vec2::splat(16.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        icon_rect,
+                                        Icon::Import,
+                                        PRIMARY_LIGHTER,
+                                    );
+                                    ui.label(
+                                        RichText::new("OBS Studio Configuration Folder").strong(),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let edit_w = (ui.available_width() - 180.0).max(160.0);
+                                    let changed = ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut ui_state.obs_import_custom_path,
+                                            )
+                                            .desired_width(edit_w)
+                                            .hint_text("Path to obs-studio config folder..."),
                                         )
-                                        .desired_width(340.0)
-                                        .hint_text("Path to obs-studio config folder..."),
-                                    )
-                                    .changed();
-                                if ui.button("Browse...").clicked() {
-                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                        ui_state.obs_import_custom_path =
-                                            dir.display().to_string();
+                                        .changed();
+                                    if ui.button("Browse...").clicked() {
+                                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                            ui_state.obs_import_custom_path =
+                                                dir.display().to_string();
+                                            inspect_path_into_state(
+                                                &ui_state.obs_import_custom_path,
+                                                &mut scan,
+                                            );
+                                        }
+                                    }
+                                    if ui.button("Auto-Detect").clicked() {
+                                        if let Some(install) = detect_obs_installation() {
+                                            ui_state.obs_import_custom_path =
+                                                install.config_root.display().to_string();
+                                            scan.installation = Some(install);
+                                            scan.inspect_error = None;
+                                        } else {
+                                            scan.installation = None;
+                                            scan.inspect_error = Some(
+                                                "No standard legacy OBS Studio installation was found on this system. Use Browse... to pick a folder manually.".to_owned(),
+                                            );
+                                        }
+                                    }
+                                    if changed {
                                         inspect_path_into_state(
                                             &ui_state.obs_import_custom_path,
                                             &mut scan,
                                         );
                                     }
-                                }
-                                if ui.button("Auto-Detect").clicked() {
-                                    if let Some(install) = detect_obs_installation() {
-                                        ui_state.obs_import_custom_path =
-                                            install.config_root.display().to_string();
-                                        scan.installation = Some(install);
-                                        scan.inspect_error = None;
-                                    } else {
-                                        scan.installation = None;
-                                        scan.inspect_error = Some(
-                                            "No standard legacy OBS Studio installation was found on this system. Use Browse... to pick a folder manually.".to_owned(),
-                                        );
-                                    }
-                                }
-                                if changed {
-                                    inspect_path_into_state(
-                                        &ui_state.obs_import_custom_path,
-                                        &mut scan,
-                                    );
-                                }
-                            });
-                        });
-
-                        ui.add_space(8.0);
-
-                        // Discovered installation summary
-                        if let Some(err) = &scan.inspect_error {
-                            egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(RichText::new(err).color(YELLOW));
-                            });
-                        } else if let Some(install) = &scan.installation {
-                            egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(RichText::new("Discovered Legacy OBS Content").strong());
-                                ui.add_space(4.0);
-
-                                ui.horizontal(|ui| {
-                                    ui.label("Config Files:");
-                                    badge(ui, "global.ini", install.has_global_ini);
-                                    badge(ui, "user.ini", install.has_user_ini);
                                 });
-                                ui.add_space(4.0);
-
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Profiles ({}):",
-                                        install.profiles.len()
-                                    ))
-                                    .strong(),
-                                );
-                                if install.profiles.is_empty() {
-                                    ui.label(RichText::new("  None found").color(TEXT_MUTED));
-                                } else {
-                                    for p in &install.profiles {
-                                        let svc_tag = if p.has_service_json {
-                                            " + service.json"
-                                        } else {
-                                            ""
-                                        };
-                                        ui.label(format!(
-                                            "  • {} ({}{})",
-                                            p.display_name, p.dir_name, svc_tag
-                                        ));
-                                    }
-                                }
-
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Scene Collections ({}):",
-                                        install.collections.len()
-                                    ))
-                                    .strong(),
-                                );
-                                if install.collections.is_empty() {
-                                    ui.label(RichText::new("  None found").color(TEXT_MUTED));
-                                } else {
-                                    for c in &install.collections {
-                                        ui.label(format!(
-                                            "  • {} ({}.json — {})",
-                                            c.display_name,
-                                            c.file_stem,
-                                            format_bytes_compact(c.size_bytes)
-                                        ));
-                                    }
-                                }
                             });
-                        } else {
-                            egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(
-                                        "No legacy OBS Studio installation detected automatically. Click Browse... to choose an obs-studio configuration directory.",
-                                    )
-                                    .color(TEXT_MUTED),
-                                );
-                            });
-                        }
 
-                        // Migration result report / error
-                        if let Some(err) = &scan.migrate_error {
                             ui.add_space(8.0);
-                            egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(format!("Migration Error: {err}")).color(RED),
-                                );
-                            });
-                        }
 
-                        if let Some(report) = ui_state
-                            .last_migration_report
-                            .as_ref()
-                            .or(runtime.auto_migrated_report.as_ref())
-                        {
-                            ui.add_space(8.0);
-                            render_migration_report(ui, report);
-                        }
-                    });
-            });
+                            // Discovered installation summary
+                            if let Some(err) = &scan.inspect_error {
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(RichText::new(err).color(YELLOW));
+                                });
+                            } else if let Some(install) = &scan.installation {
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new("Discovered Legacy OBS Content").strong(),
+                                    );
+                                    ui.add_space(4.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.label("Config Files:");
+                                        badge(ui, "global.ini", install.has_global_ini);
+                                        badge(ui, "user.ini", install.has_user_ini);
+                                    });
+                                    ui.add_space(4.0);
+
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Profiles ({}):",
+                                            install.profiles.len()
+                                        ))
+                                        .strong(),
+                                    );
+                                    if install.profiles.is_empty() {
+                                        ui.label(RichText::new("  None found").color(TEXT_MUTED));
+                                    } else {
+                                        for p in &install.profiles {
+                                            let svc_tag = if p.has_service_json {
+                                                " + service.json"
+                                            } else {
+                                                ""
+                                            };
+                                            ui.label(format!(
+                                                "  - {} ({}{})",
+                                                p.display_name, p.dir_name, svc_tag
+                                            ));
+                                        }
+                                    }
+
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Scene Collections ({}):",
+                                            install.collections.len()
+                                        ))
+                                        .strong(),
+                                    );
+                                    if install.collections.is_empty() {
+                                        ui.label(RichText::new("  None found").color(TEXT_MUTED));
+                                    } else {
+                                        for c in &install.collections {
+                                            ui.label(format!(
+                                                "  - {} ({}.json - {})",
+                                                c.display_name,
+                                                c.file_stem,
+                                                format_bytes_compact(c.size_bytes)
+                                            ));
+                                        }
+                                    }
+                                });
+                            } else {
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(
+                                            "No legacy OBS Studio installation detected automatically. Click Browse... to choose an obs-studio configuration directory.",
+                                        )
+                                        .color(TEXT_MUTED),
+                                    );
+                                });
+                            }
+
+                            // Migration result report / error
+                            if let Some(err) = &scan.migrate_error {
+                                ui.add_space(8.0);
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(format!("Migration Error: {err}")).color(RED),
+                                    );
+                                });
+                            }
+
+                            if let Some(report) = ui_state
+                                .last_migration_report
+                                .as_ref()
+                                .or(runtime.auto_migrated_report.as_ref())
+                            {
+                                ui.add_space(8.0);
+                                render_migration_report(ui, report);
+                            }
+                        });
+                });
         });
 
     if run_migration {
@@ -343,17 +368,42 @@ fn inspect_path_into_state(path_str: &str, scan: &mut ObsImportScanState) {
 }
 
 fn badge(ui: &mut egui::Ui, label: &str, present: bool) {
-    let (prefix, color) = if present {
-        ("✓ ", GREEN)
-    } else {
-        ("× ", TEXT_MUTED)
-    };
-    ui.label(RichText::new(format!("{prefix}{label}")).small().color(color));
+    let color = if present { GREEN } else { TEXT_MUTED };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+        let p = ui.painter();
+        let stroke = egui::Stroke::new(1.6, color);
+        if present {
+            let a = egui::pos2(rect.left() + 2.0, rect.center().y + 0.5);
+            let b = egui::pos2(rect.left() + 4.8, rect.bottom() - 2.5);
+            let c = egui::pos2(rect.right() - 1.8, rect.top() + 2.5);
+            p.line_segment([a, b], stroke);
+            p.line_segment([b, c], stroke);
+        } else {
+            let m = 2.5;
+            p.line_segment(
+                [
+                    egui::pos2(rect.left() + m, rect.top() + m),
+                    egui::pos2(rect.right() - m, rect.bottom() - m),
+                ],
+                stroke,
+            );
+            p.line_segment(
+                [
+                    egui::pos2(rect.right() - m, rect.top() + m),
+                    egui::pos2(rect.left() + m, rect.bottom() - m),
+                ],
+                stroke,
+            );
+        }
+        ui.label(RichText::new(label).small().color(color));
+    });
 }
 
 fn render_migration_report(ui: &mut egui::Ui, report: &MigrationReport) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
+        ui.set_width(ui.available_width());
         ui.label(RichText::new("Migration Complete").strong().color(GREEN));
         ui.label(
             RichText::new(format!("Destination: {}", report.robs_root.display()))
@@ -363,7 +413,7 @@ fn render_migration_report(ui: &mut egui::Ui, report: &MigrationReport) {
         ui.add_space(4.0);
 
         ui.label(format!(
-            "• Global Config: {}",
+            "- Global Config: {}",
             if report.global_migrated {
                 "Migrated"
             } else {
@@ -371,7 +421,7 @@ fn render_migration_report(ui: &mut egui::Ui, report: &MigrationReport) {
             }
         ));
         ui.label(format!(
-            "• Profiles Migrated: {} ({})",
+            "- Profiles Migrated: {} ({})",
             report.profiles_migrated.len(),
             if report.profiles_migrated.is_empty() {
                 "none".to_owned()
@@ -380,14 +430,14 @@ fn render_migration_report(ui: &mut egui::Ui, report: &MigrationReport) {
             }
         ));
         ui.label(format!(
-            "• Scene Collections Migrated: {}",
+            "- Scene Collections Migrated: {}",
             report.collections_migrated.len()
         ));
 
         for (name, stats) in &report.collections_migrated {
             ui.label(
                 RichText::new(format!(
-                    "    – {name}: {} scenes, {} sources, {} groups, {} filters, {} transitions",
+                    "    - {name}: {} scenes, {} sources, {} groups, {} filters, {} transitions",
                     stats.scenes_imported,
                     stats.sources_imported,
                     stats.groups_imported,
@@ -416,7 +466,13 @@ fn render_migration_report(ui: &mut egui::Ui, report: &MigrationReport) {
                     .color(YELLOW),
             );
             for w in &report.warnings {
-                ui.label(RichText::new(format!("  ! {w}")).small().color(YELLOW));
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.0, YELLOW);
+                    ui.label(RichText::new(w).small().color(YELLOW));
+                });
             }
         }
     });
@@ -450,15 +506,26 @@ pub fn render_add_source_modal(
     let mut confirmed = false;
     let mut cancelled = false;
 
-    egui::Window::new(format!("Create / Select Source — {type_label}"))
+    egui::Window::new(format!("Create / Select Source - {type_label}"))
         .id(egui::Id::unique("robs_add_source_modal"))
         .open(&mut open)
         .resizable(false)
         .collapsible(false)
+        .constrain(true)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .fixed_size(Vec2::new(380.0, 150.0))
         .show(ctx, |ui| {
-            ui.label("Create new:");
+            ui.horizontal(|ui| {
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    icon_rect,
+                    icon_for_source_type(&type_id),
+                    PRIMARY_LIGHTER,
+                );
+                ui.label("Create new:");
+            });
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut ui_state.add_source_name_buf)
                     .desired_width(f32::INFINITY)
@@ -519,12 +586,13 @@ pub fn render_about_dialog(ctx: &egui::Context, ui_state: &mut UiState) {
         .open(&mut open)
         .resizable(false)
         .collapsible(false)
+        .constrain(true)
         .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .fixed_size(Vec2::new(440.0, 290.0))
         .show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(6.0);
-                ui.heading(RichText::new("ROBS — Rust Open Broadcaster Studio").strong());
+                ui.heading(RichText::new("ROBS - Rust Open Broadcaster Studio").strong());
                 ui.label(
                     RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
                         .color(PRIMARY_LIGHTER),
@@ -541,11 +609,11 @@ pub fn render_about_dialog(ctx: &egui::Context, ui_state: &mut UiState) {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "• GPU-first wgpu + WGSL compositor, blend modes, filters & transitions\n\
-                     • 6-track planar f32 audio mixer with 9 DSP filters & true-peak metering\n\
-                     • Hybrid Fragmented MP4/MOV, FLV, Replay Buffer & pure-Rust RTMP\n\
-                     • Embedded OBS WebSocket v5 remote-control server\n\
-                     • Non-destructive 1:1 legacy OBS Studio configuration migrator",
+                    "- GPU-first wgpu + WGSL compositor, blend modes, filters & transitions\n\
+                     - 6-track planar f32 audio mixer with 9 DSP filters & true-peak metering\n\
+                     - Hybrid Fragmented MP4/MOV, FLV, Replay Buffer & pure-Rust RTMP\n\
+                     - Embedded OBS WebSocket v5 remote-control server\n\
+                     - Non-destructive 1:1 legacy OBS Studio configuration migrator",
                 )
                 .small()
                 .color(TEXT_MUTED),

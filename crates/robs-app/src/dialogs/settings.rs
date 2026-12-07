@@ -1,16 +1,16 @@
 //! Full 9-tab OBS Studio Settings dialog for `robs-app`.
 //!
-//! Renders the classic left-sidebar (`160px`) + right-scroll-page + `OK | Apply | Cancel`
+//! Renders the classic left-sidebar (`145px`) + right-scroll-page + `OK | Apply | Cancel`
 //! Settings window covering:
-//! 1. **General** — confirmations, preview snapping, safe areas, spacing helpers, Studio Mode
-//! 2. **Appearance** — font scaling, Yami dark theme & density info, dock/bar visibility
-//! 3. **Stream** — [`ServiceRegistry`] service & server selectors, masked stream key
-//! 4. **Output** — Simple & Advanced output modes, multi-track bitrates/names, replay buffer, file splitting
-//! 5. **Audio** — sample rate (`44.1` / `48 kHz`) and speaker layout (`Mono`..`7.1`)
-//! 6. **Video** — base/output resolution presets & custom dimensions, downscale filter, common FPS
-//! 7. **Hotkeys** — searchable [`robs_core::HotkeyRegistry`] binding list with conflict indicators and clear actions
-//! 8. **Accessibility** — preview swatches for selection, hover, crop, and meter color bands
-//! 9. **Advanced** — color format/space/range, stream delay, auto-reconnect, DBR, low-latency, and
+//! 1. **General** - confirmations, preview snapping, safe areas, spacing helpers, Studio Mode
+//! 2. **Appearance** - font scaling, Yami dark theme & density info, dock/bar visibility
+//! 3. **Stream** - [`ServiceRegistry`] service & server selectors, masked stream key
+//! 4. **Output** - Simple & Advanced output modes, multi-track bitrates/names, replay buffer, file splitting
+//! 5. **Audio** - sample rate (`44.1` / `48 kHz`) and speaker layout (`Mono`..`7.1`)
+//! 6. **Video** - base/output resolution presets & custom dimensions, downscale filter, common FPS
+//! 7. **Hotkeys** - searchable [`robs_core::HotkeyRegistry`] binding list with conflict indicators and clear actions
+//! 8. **Accessibility** - preview swatches for selection, hover, crop, and meter color bands
+//! 9. **Advanced** - color format/space/range, stream delay, auto-reconnect, DBR, low-latency, and
 //!    live embedded OBS WebSocket v5 server control.
 
 use egui::{Color32, RichText, Sense, Vec2};
@@ -193,109 +193,121 @@ pub fn render_settings_dialog(
         .id(egui::Id::unique("robs_settings_window"))
         .open(&mut open)
         .resizable(true)
+        .constrain(true)
         .collapsible(false)
         .default_size(Vec2::new(840.0, 580.0))
         .min_size(Vec2::new(660.0, 440.0))
         .show(ctx, |ui| {
-            // Footer anchored at bottom with OK | Apply | Cancel.
-            egui::Panel::bottom("robs_settings_footer").show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Cancel").clicked() {
-                        should_cancel = true;
-                        should_close = true;
-                    }
-                    if ui.button("Apply").clicked() {
-                        should_apply = true;
-                    }
-                    let ok_btn =
-                        egui::Button::new(RichText::new("OK").strong()).fill(PRIMARY);
-                    if ui.add(ok_btn).clicked() {
-                        should_apply = true;
-                        should_close = true;
-                    }
-                });
-                ui.add_space(4.0);
-            });
+            let footer_height = crate::dialogs::dialog_footer_height(ui);
 
-            // Left 160px category sidebar.
-            egui::Panel::left("robs_settings_sidebar")
-                .exact_size(160.0)
+            // Footer strictly pinned to bottom with OK | Apply | Cancel.
+            egui::Panel::bottom("robs_settings_footer")
+                .exact_size(footer_height)
                 .resizable(false)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
                 .show(ui, |ui| {
-                    ui.add_space(4.0);
-                    for &tab in &SettingsTab::ALL {
-                        let selected = ui_state.settings_tab == tab;
-                        let resp = ui.add_sized(
-                            Vec2::new(ui.available_width(), 28.0),
-                            egui::Button::selectable(selected, tab.label()),
-                        );
-                        if resp.clicked() {
-                            ui_state.settings_tab = tab;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Cancel").clicked() {
+                            should_cancel = true;
+                            should_close = true;
                         }
-                    }
+                        if ui.button("Apply").clicked() {
+                            should_apply = true;
+                        }
+                        let ok_btn =
+                            egui::Button::new(RichText::new("OK").strong()).fill(PRIMARY);
+                        if ui.add(ok_btn).clicked() {
+                            should_apply = true;
+                            should_close = true;
+                        }
+                    });
                 });
 
-            // Right scrollable active page.
-            egui::CentralPanel::default().show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("robs_settings_page_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.heading(ui_state.settings_tab.label());
-                        ui.separator();
-                        ui.add_space(6.0);
+            // Left 145px category sidebar.
+            egui::Panel::left("robs_settings_sidebar")
+                .exact_size(145.0)
+                .resizable(false)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 4)))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("robs_settings_sidebar_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for &tab in &SettingsTab::ALL {
+                                let selected = ui_state.settings_tab == tab;
+                                let resp = ui.add_sized(
+                                    Vec2::new(ui.available_width(), 28.0),
+                                    egui::Button::selectable(selected, tab.label()),
+                                );
+                                if resp.clicked() {
+                                    ui_state.settings_tab = tab;
+                                }
+                            }
+                        });
+                });
 
-                        match ui_state.settings_tab {
-                            SettingsTab::General => {
-                                render_general_tab(
-                                    ui,
-                                    &mut draft.global,
-                                    &mut draft.studio_swap_scenes,
-                                );
+            // Right scrollable active page filling 100% of remaining interior rect.
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8)))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("robs_settings_page_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.heading(ui_state.settings_tab.label());
+                            ui.separator();
+                            ui.add_space(6.0);
+
+                            match ui_state.settings_tab {
+                                SettingsTab::General => {
+                                    render_general_tab(
+                                        ui,
+                                        &mut draft.global,
+                                        &mut draft.studio_swap_scenes,
+                                    );
+                                }
+                                SettingsTab::Appearance => {
+                                    render_appearance_tab(ui, &mut draft.global);
+                                }
+                                SettingsTab::Stream => {
+                                    render_stream_tab(
+                                        ui,
+                                        &mut draft.profile,
+                                        &mut draft.show_stream_key,
+                                    );
+                                }
+                                SettingsTab::Output => {
+                                    render_output_tab(ui, &mut draft.profile);
+                                }
+                                SettingsTab::Audio => {
+                                    render_audio_tab(ui, &mut draft.profile);
+                                }
+                                SettingsTab::Video => {
+                                    render_video_tab(ui, &mut draft.profile);
+                                }
+                                SettingsTab::Hotkeys => {
+                                    render_hotkeys_tab(
+                                        ui,
+                                        &mut draft.profile,
+                                        &mut ui_state.hotkey_filter,
+                                    );
+                                }
+                                SettingsTab::Accessibility => {
+                                    render_accessibility_tab(ui);
+                                }
+                                SettingsTab::Advanced => {
+                                    render_advanced_tab(
+                                        ui,
+                                        &mut draft.profile,
+                                        &mut draft.show_ws_password,
+                                        &mut draft.ws_status_message,
+                                        runtime,
+                                    );
+                                }
                             }
-                            SettingsTab::Appearance => {
-                                render_appearance_tab(ui, &mut draft.global);
-                            }
-                            SettingsTab::Stream => {
-                                render_stream_tab(
-                                    ui,
-                                    &mut draft.profile,
-                                    &mut draft.show_stream_key,
-                                );
-                            }
-                            SettingsTab::Output => {
-                                render_output_tab(ui, &mut draft.profile);
-                            }
-                            SettingsTab::Audio => {
-                                render_audio_tab(ui, &mut draft.profile);
-                            }
-                            SettingsTab::Video => {
-                                render_video_tab(ui, &mut draft.profile);
-                            }
-                            SettingsTab::Hotkeys => {
-                                render_hotkeys_tab(
-                                    ui,
-                                    &mut draft.profile,
-                                    &mut ui_state.hotkey_filter,
-                                );
-                            }
-                            SettingsTab::Accessibility => {
-                                render_accessibility_tab(ui);
-                            }
-                            SettingsTab::Advanced => {
-                                render_advanced_tab(
-                                    ui,
-                                    &mut draft.profile,
-                                    &mut draft.show_ws_password,
-                                    &mut draft.ws_status_message,
-                                    runtime,
-                                );
-                            }
-                        }
-                        ui.add_space(12.0);
-                    });
-            });
+                            ui.add_space(12.0);
+                        });
+                });
         });
 
     if should_apply {
@@ -564,7 +576,7 @@ fn render_stream_tab(
             ui.add_space(4.0);
             ui.label(
                 RichText::new(format!(
-                    "Service Recommendations — Protocol: {:?} | Max Video: {} Kbps | Max Audio: {} Kbps | Keyframe: {}s",
+                    "Service Recommendations - Protocol: {:?} | Max Video: {} Kbps | Max Audio: {} Kbps | Keyframe: {}s",
                     svc.protocol,
                     svc.recommended.max_video_bitrate_kbps,
                     svc.recommended.max_audio_bitrate_kbps,
@@ -656,7 +668,7 @@ fn render_output_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                                 egui::TextEdit::singleline(
                                     &mut profile.simple_output.recording_path,
                                 )
-                                .desired_width(300.0)
+                                .desired_width(240.0)
                                 .hint_text("Default recordings directory"),
                             );
                             if ui.button("Browse...").clicked() {
@@ -791,7 +803,7 @@ fn render_output_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                                 egui::TextEdit::singleline(
                                     &mut profile.advanced_output.track_names[idx],
                                 )
-                                .desired_width(220.0),
+                                .desired_width(180.0),
                             );
                             ui.end_row();
                         }
@@ -811,7 +823,7 @@ fn render_output_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                                 egui::TextEdit::singleline(
                                     &mut profile.advanced_output.record_path,
                                 )
-                                .desired_width(280.0),
+                                .desired_width(220.0),
                             );
                             if ui.button("Browse...").clicked() {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
@@ -1014,7 +1026,7 @@ fn render_video_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                     .map_or("Bicubic", |(_, l)| *l);
                 egui::ComboBox::from_id_salt("settings_video_scale_type")
                     .selected_text(scale_label)
-                    .width(280.0)
+                    .width(240.0)
                     .show_ui(ui, |ui| {
                         for (st, label) in filters {
                             ui.selectable_value(&mut profile.video.scale_type, st, label);
@@ -1155,9 +1167,9 @@ fn render_accessibility_tab(ui: &mut egui::Ui) {
             ("Selection Border", SELECT_RED, "Selected item outline & handles"),
             ("Hover / Focus Border", HOVER_BLUE, "Hovered source & interactive focus"),
             ("Crop Border", CROP_GREEN, "Active edge crop indicator"),
-            ("Audio Meter — Nominal", GREEN, "-60 dB to -20 dB safe level"),
-            ("Audio Meter — Warning", YELLOW, "-20 dB to -9 dB high level"),
-            ("Audio Meter — Peak / Clip", RED, "-9 dB to 0 dB peak warning"),
+            ("Audio Meter - Nominal", GREEN, "-60 dB to -20 dB safe level"),
+            ("Audio Meter - Warning", YELLOW, "-20 dB to -9 dB high level"),
+            ("Audio Meter - Peak / Clip", RED, "-9 dB to 0 dB peak warning"),
         ];
 
         egui::Grid::new("settings_accessibility_swatches")
@@ -1223,7 +1235,7 @@ fn render_advanced_tab(
                     .map_or("NV12", |(_, l)| *l);
                 egui::ComboBox::from_id_salt("settings_adv_color_format")
                     .selected_text(fmt_label)
-                    .width(260.0)
+                    .width(240.0)
                     .show_ui(ui, |ui| {
                         for (fmt, label) in formats {
                             ui.selectable_value(&mut profile.video.color_format, fmt, label);
@@ -1247,7 +1259,7 @@ fn render_advanced_tab(
                     .map_or("Rec. 709", |(_, l)| *l);
                 egui::ComboBox::from_id_salt("settings_adv_color_space")
                     .selected_text(space_label)
-                    .width(260.0)
+                    .width(240.0)
                     .show_ui(ui, |ui| {
                         for (sp, label) in spaces {
                             ui.selectable_value(&mut profile.video.color_space, sp, label);
@@ -1261,7 +1273,7 @@ fn render_advanced_tab(
                         ColorRange::Partial => "Limited (Partial)",
                         ColorRange::Full => "Full",
                     })
-                    .width(260.0)
+                    .width(240.0)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut profile.video.color_range,
@@ -1340,18 +1352,25 @@ fn render_advanced_tab(
         ui.horizontal(|ui| {
             ui.checkbox(&mut profile.websocket.enabled, "Enable WebSocket server");
             ui.add_space(12.0);
+            let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             if running {
                 let addr_str = runtime
                     .websocket_addr
                     .as_deref()
                     .unwrap_or("listening");
+                ui.painter().circle_filled(dot_rect.center(), 4.0, GREEN);
                 ui.label(
-                    RichText::new(format!("● Running ({addr_str})"))
+                    RichText::new(format!("Running ({addr_str})"))
                         .strong()
                         .color(GREEN),
                 );
             } else {
-                ui.label(RichText::new("○ Stopped").strong().color(TEXT_MUTED));
+                ui.painter().circle_stroke(
+                    dot_rect.center(),
+                    4.0,
+                    egui::Stroke::new(1.5, TEXT_MUTED),
+                );
+                ui.label(RichText::new("Stopped").strong().color(TEXT_MUTED));
             }
         });
 
@@ -1457,7 +1476,7 @@ fn render_advanced_tab(
 /// Helper rendering a clean framed settings card with a bold title header.
 fn section_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
+        ui.set_min_width((ui.available_width() - 2.0).max(0.0));
         ui.label(RichText::new(title).strong());
         ui.add_space(4.0);
         body(ui);
@@ -1527,5 +1546,85 @@ mod tests {
             &combos,
             "replay"
         ));
+    }
+
+    #[test]
+    fn settings_window_panel_layout_has_zero_runaway_growth() {
+        let ctx = egui::Context::default();
+        let mut sizes: Vec<Vec2> = Vec::new();
+        let mut global = GlobalConfig::default();
+        let mut swap_scenes = true;
+
+        for _ in 0..8 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1280.0, 800.0),
+            ));
+            let mut out = ctx.run_ui(raw, |root_ui| {
+                let win_resp = egui::Window::new("Settings")
+                    .id(egui::Id::unique("test_settings_stability_window"))
+                    .resizable(true)
+                    .constrain(true)
+                    .collapsible(false)
+                    .default_size(Vec2::new(840.0, 580.0))
+                    .min_size(Vec2::new(660.0, 440.0))
+                    .show(root_ui.ctx(), |ui| {
+                        let footer_h = crate::dialogs::dialog_footer_height(ui);
+                        egui::Panel::bottom("test_settings_footer")
+                            .exact_size(footer_h)
+                            .resizable(false)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
+                            .show(ui, |ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let _ = ui.button("Cancel");
+                                        let _ = ui.button("Apply");
+                                        let _ = ui.button("OK");
+                                    },
+                                );
+                            });
+                        egui::Panel::left("test_settings_sidebar")
+                            .exact_size(145.0)
+                            .resizable(false)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 4)))
+                            .show(ui, |ui| {
+                                for &tab in &SettingsTab::ALL {
+                                    let _ = ui.add_sized(
+                                        Vec2::new(ui.available_width(), 28.0),
+                                        egui::Button::selectable(
+                                            tab == SettingsTab::General,
+                                            tab.label(),
+                                        ),
+                                    );
+                                }
+                            });
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8)))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("test_settings_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        render_general_tab(ui, &mut global, &mut swap_scenes);
+                                    });
+                            });
+                    });
+                if let Some(ir) = win_resp {
+                    sizes.push(ir.response.rect.size());
+                }
+            });
+            out.textures_delta.clear();
+        }
+
+        assert_eq!(sizes.len(), 8);
+        let settled = sizes[2];
+        for &sz in &sizes[3..] {
+            assert!(
+                (sz.x - settled.x).abs() < 0.5 && (sz.y - settled.y).abs() < 0.5,
+                "Settings window drifted from {settled:?} to {sz:?}: all={sizes:?}"
+            );
+        }
     }
 }

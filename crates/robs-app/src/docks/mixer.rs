@@ -17,9 +17,9 @@
 //!   and Vertical layouts, and opening Advanced Audio Properties.
 
 use egui::{
-    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Painter, Popup,
-    PopupCloseBehavior, Pos2, Rect, Response, RichText, ScrollArea, Sense, Slider, Stroke,
-    StrokeKind, Ui, Vec2, pos2, vec2,
+    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Popup,
+    PopupCloseBehavior, Rect, Response, RichText, ScrollArea, Sense, Slider, Stroke, StrokeKind,
+    Ui, Vec2, pos2, vec2,
 };
 use robs_audio::fader::{FaderCurve, db_to_mul, mul_to_db};
 use robs_audio::volmeter::{ChannelMeter, VolmeterSnapshot};
@@ -27,6 +27,7 @@ use robs_core::ids::SourceId;
 use robs_core::source::SourceRecord;
 use robs_core::types::MonitoringType;
 
+use crate::icons::{Icon, icon_button, paint_icon};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 use crate::theme::{
@@ -251,27 +252,36 @@ pub fn render_audio_mixer_dock(
 
     let mut actions: Vec<MixerAction> = Vec::new();
 
-    // Reserve fixed height for the pinned bottom toolbar so it remains accessible
-    // regardless of how many audio channels are listed.
-    let toolbar_height = 32.0;
-    let body_height = (ui.available_height() - toolbar_height).max(80.0);
+    // Pinned fixed-height bottom toolbar panel so it never shifts or pushes the dock taller.
+    egui::Panel::bottom("robs_mixer_toolbar")
+        .exact_size(28.0)
+        .resizable(false)
+        .frame(
+            Frame::new()
+                .fill(BG_BASE)
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 0,
+                    top: 4,
+                    bottom: 2,
+                }),
+        )
+        .show(ui, |ui| {
+            render_bottom_toolbar(ui, ui_state, hidden_count, mixer_vertical, &mut actions);
+        });
 
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), body_height),
-        Layout::top_down(Align::LEFT),
-        |ui| {
+    // Main mixer body fills the exact remaining dock space inside a bounded CentralPanel.
+    egui::CentralPanel::default()
+        .frame(Frame::NONE)
+        .show(ui, |ui| {
             if entries.is_empty() {
                 render_empty_state(ui, hidden_count);
             } else if mixer_vertical {
-                render_vertical_mixer(ui, runtime, &entries, body_height, &mut actions);
+                render_vertical_mixer(ui, runtime, &entries, &mut actions);
             } else {
                 render_horizontal_mixer(ui, runtime, &entries, &mut actions);
             }
-        },
-    );
-
-    ui.separator();
-    render_bottom_toolbar(ui, ui_state, hidden_count, mixer_vertical, &mut actions);
+        });
 
     apply_mixer_actions(runtime, ui_state, actions);
 }
@@ -314,13 +324,13 @@ fn render_vertical_mixer(
     ui: &mut Ui,
     runtime: &StudioRuntime,
     entries: &[MixerEntry],
-    body_height: f32,
     actions: &mut Vec<MixerAction>,
 ) {
-    // Keep meter and fader height uniform across every column so bottom controls align.
-    let meter_height = (body_height - 118.0).clamp(96.0, 220.0);
+    // Keep meter and fader height uniform and strictly bounded so vertical columns never
+    // feed back into dock height.
+    let meter_height = (ui.available_height() - 134.0).clamp(64.0, 160.0);
 
-    ScrollArea::horizontal()
+    ScrollArea::both()
         .id_salt("audio_mixer_vertical_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -349,13 +359,18 @@ fn render_horizontal_source_card(
         GREY5
     };
 
+    // Pre-subtract frame horizontal margins (2*8px) + border (2px) so setting inner width
+    // never expands the card wider than the ScrollArea viewport.
+    let card_inner_w = (ui.available_width() - 18.0).max(120.0);
+
     let card_resp = Frame::new()
         .fill(BG_BASE)
         .stroke(Stroke::new(1.0, border_color))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width(card_inner_w);
+            ui.set_max_width(card_inner_w);
 
             // Row 1: Source name + category pills (left) and live dB readout (right).
             ui.horizontal(|ui| {
@@ -424,8 +439,8 @@ fn render_horizontal_source_card(
 
             // Row 3: Logarithmic fader slider + Mute / Monitor / Gear buttons.
             ui.horizontal(|ui| {
-                let controls_reserve = 92.0;
-                let slider_w = (ui.available_width() - controls_reserve).max(56.0);
+                let controls_reserve = 104.0;
+                let slider_w = (ui.available_width() - controls_reserve).max(40.0);
                 ui.spacing_mut().slider_width = slider_w;
 
                 let mut def = FaderCurve::Logarithmic.mul_to_deflection(entry.volume);
@@ -443,7 +458,7 @@ fn render_horizontal_source_card(
                     actions.push(MixerAction::SetVolume(entry.id, db_to_mul(0.0)));
                 }
                 if entry.volume_locked {
-                    slider_resp.on_disabled_hover_text("Volume locked — unlock from the gear menu");
+                    slider_resp.on_disabled_hover_text("Volume locked - unlock from the gear menu");
                 } else {
                     slider_resp.on_hover_text(format!(
                         "{} (double-click to reset to 0.0 dB)",
@@ -551,7 +566,7 @@ fn render_vertical_source_column(
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         ui.add_space(6.0);
-                        ui.spacing_mut().slider_width = meter_height;
+                        ui.spacing_mut().slider_width = (meter_height - 14.0).max(36.0);
 
                         let mut def = FaderCurve::Logarithmic.mul_to_deflection(entry.volume);
                         let slider_resp = ui.add_enabled(
@@ -570,7 +585,7 @@ fn render_vertical_source_column(
                         }
                         if entry.volume_locked {
                             slider_resp
-                                .on_disabled_hover_text("Volume locked — unlock from the gear menu");
+                                .on_disabled_hover_text("Volume locked - unlock from the gear menu");
                         } else {
                             slider_resp.on_hover_text(format!(
                                 "{} (double-click to reset to 0.0 dB)",
@@ -701,26 +716,29 @@ fn draw_pill(ui: &mut Ui, label: &str, fill: Color32, text_color: Color32, toolt
 
 /// Renders the Mute toggle button (red when muted, yellow warning when `mixers_mask == 0`).
 fn render_mute_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<MixerAction>) {
-    let (fill, stroke, icon_color, tooltip) = if entry.muted {
+    let (icon, fill, stroke, icon_color, tooltip) = if entry.muted {
         (
+            Icon::SpeakerMuted,
             RED_BG,
             Stroke::new(1.0, RED),
             RED,
             if entry.is_unassigned() {
-                "Muted (Warning: not assigned to any output track) — click to unmute"
+                "Muted (Warning: not assigned to any output track) - click to unmute"
             } else {
-                "Muted — click to unmute"
+                "Muted - click to unmute"
             },
         )
     } else if entry.is_unassigned() {
         (
+            Icon::SpeakerWarn,
             YELLOW_BG,
             Stroke::new(1.0, YELLOW),
             YELLOW,
-            "Warning: not assigned to any audio track — click to mute",
+            "Warning: not assigned to any audio track - click to mute",
         )
     } else {
         (
+            Icon::SpeakerOn,
             INPUT_BG,
             Stroke::new(1.0, GREY5),
             TEXT,
@@ -728,14 +746,14 @@ fn render_mute_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<MixerAc
         )
     };
 
-    let resp = icon_button(
+    let resp = styled_icon_button(
         ui,
         vec2(24.0, 22.0),
+        icon,
         fill,
         stroke,
         icon_color,
         tooltip,
-        |painter, rect, color| paint_speaker_icon(painter, rect, color, entry.muted),
     );
     if resp.clicked() {
         actions.push(MixerAction::SetMuted(entry.id, !entry.muted));
@@ -750,30 +768,30 @@ fn render_monitor_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<Mixe
             GREEN_BG,
             Stroke::new(1.0, GREEN),
             GREEN,
-            "Monitoring: Monitor and Output — click to turn off",
+            "Monitoring: Monitor and Output - click to turn off",
         ),
         MonitoringType::MonitorOnly => (
             GREEN_BG,
             Stroke::new(1.0, GREEN),
             GREEN,
-            "Monitoring: Monitor Only (mute output) — click to turn off",
+            "Monitoring: Monitor Only (mute output) - click to turn off",
         ),
         MonitoringType::None => (
             INPUT_BG,
             Stroke::new(1.0, GREY5),
             TEXT_MUTED,
-            "Monitoring: Off — click to enable Monitor and Output",
+            "Monitoring: Off - click to enable Monitor and Output",
         ),
     };
 
-    let resp = icon_button(
+    let resp = styled_icon_button(
         ui,
         vec2(24.0, 22.0),
+        Icon::Headphones,
         fill,
         stroke,
         icon_color,
         tooltip,
-        paint_headphones_icon,
     );
     if resp.clicked() {
         let next = if monitored {
@@ -790,11 +808,9 @@ fn render_gear_menu_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<Mi
     let gear_resp = icon_button(
         ui,
         vec2(24.0, 22.0),
-        INPUT_BG,
-        Stroke::new(1.0, GREY5),
+        Icon::Gear,
         TEXT_MUTED,
         "Source mixer options",
-        paint_gear_icon,
     );
 
     let popup_id = ui.scope_id().with(("audio_mixer_gear_popup", entry.id));
@@ -867,10 +883,16 @@ fn render_bottom_toolbar(
     actions: &mut Vec<MixerAction>,
 ) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+
         // Left: Hidden (N) toggle pill.
         let show_hidden = ui_state.show_hidden_mixer_sources;
         let (pill_fill, pill_stroke, pill_text_color) = if show_hidden {
-            (PRIMARY.gamma_multiply(0.35), Stroke::new(1.0, PRIMARY_LIGHT), TEXT)
+            (
+                PRIMARY.gamma_multiply(0.35),
+                Stroke::new(1.0, PRIMARY_LIGHT),
+                TEXT,
+            )
         } else {
             (INPUT_BG, Stroke::new(1.0, GREY5), TEXT_MUTED)
         };
@@ -884,50 +906,40 @@ fn render_bottom_toolbar(
         .corner_radius(CornerRadius::same(10));
 
         if ui
-            .add(hidden_btn)
+            .add_sized(vec2(76.0, 22.0), hidden_btn)
             .on_hover_text("Toggle visibility of hidden audio mixer sources")
             .clicked()
         {
             ui_state.show_hidden_mixer_sources = !ui_state.show_hidden_mixer_sources;
         }
 
-        // Right: Horizontal / Vertical layout switch | Advanced Audio Properties button.
+        // Right: Compact crisp vector icon buttons for Advanced Audio Properties & Layout toggle.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let btn_size = vec2(24.0, 22.0);
 
-            let adv_btn = Button::new(RichText::new("Advanced Audio Properties").size(11.0))
-                .fill(INPUT_BG)
-                .stroke(Stroke::new(1.0, GREY5))
-                .corner_radius(CornerRadius::same(4));
-            if ui
-                .add(adv_btn)
-                .on_hover_text("Configure per-source volume, balance, sync offset, monitoring, and track routing")
-                .clicked()
+            if icon_button(
+                ui,
+                btn_size,
+                Icon::Gear,
+                TEXT,
+                "Advanced Audio Properties (volume, balance, sync offset, monitoring, tracks)",
+            )
+            .clicked()
             {
                 actions.push(MixerAction::OpenAdvAudio);
             }
 
-            let layout_label = if mixer_vertical {
-                "Horizontal"
+            let (layout_icon, layout_tip, layout_tint) = if mixer_vertical {
+                (
+                    Icon::List,
+                    "Switch to Horizontal Mixer Layout",
+                    PRIMARY_LIGHT,
+                )
             } else {
-                "Vertical"
+                (Icon::Grid, "Switch to Vertical Mixer Layout", TEXT)
             };
-            let layout_btn = Button::new(RichText::new(layout_label).size(11.0).color(TEXT))
-                .fill(if mixer_vertical {
-                    PRIMARY.gamma_multiply(0.30)
-                } else {
-                    INPUT_BG
-                })
-                .stroke(Stroke::new(
-                    1.0,
-                    if mixer_vertical { PRIMARY_LIGHT } else { GREY5 },
-                ))
-                .corner_radius(CornerRadius::same(4));
-            if ui
-                .add(layout_btn)
-                .on_hover_text("Switch between Horizontal rows and Vertical columns")
-                .clicked()
-            {
+            if icon_button(ui, btn_size, layout_icon, layout_tint, layout_tip).clicked() {
                 actions.push(MixerAction::SetVerticalLayout(!mixer_vertical));
             }
         });
@@ -1028,7 +1040,7 @@ pub fn paint_volume_meter(
     active: bool,
     vertical: bool,
 ) {
-    let default_v_height = ui.available_height().clamp(110.0, 200.0);
+    let default_v_height = ui.available_height().clamp(64.0, 160.0);
     paint_volume_meter_sized(ui, snapshot, muted, active, vertical, default_v_height);
 }
 
@@ -1069,9 +1081,9 @@ fn paint_volume_meter_sized(
 
     let desired_size = if vertical {
         let label_column_w = 24.0;
-        vec2(bars_cross_span + 6.0 + label_column_w, vertical_height.max(60.0))
+        vec2(bars_cross_span + 6.0 + label_column_w, vertical_height.max(48.0))
     } else {
-        let avail_w = ui.available_width().max(80.0);
+        let avail_w = (ui.available_width() - 2.0).max(60.0);
         let scale_h = 15.0;
         vec2(avail_w, bars_cross_span + scale_h)
     };
@@ -1395,15 +1407,16 @@ fn paint_volume_meter_sized(
     }
 }
 
-/// Allocates and paints a crisp vector-icon button with hover highlight and tooltip.
-fn icon_button(
+/// Allocates and paints a stateful vector-icon button using [`crate::icons::paint_icon`]
+/// with custom background/border styling for active mute, warning, and monitoring states.
+fn styled_icon_button(
     ui: &mut Ui,
     size: Vec2,
+    icon: Icon,
     fill: Color32,
     stroke: Stroke,
     icon_color: Color32,
     tooltip: &str,
-    draw_icon: impl FnOnce(&Painter, Rect, Color32),
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
@@ -1424,101 +1437,9 @@ fn icon_button(
         painter.rect_stroke(rect, CornerRadius::same(4), border, StrokeKind::Inside);
 
         let icon_rect = rect.shrink2(vec2(5.0, 4.0));
-        draw_icon(painter, icon_rect, icon_color);
+        paint_icon(painter, icon_rect, icon, icon_color);
     }
     response.on_hover_text(tooltip)
-}
-
-/// Draws a crisp speaker cone icon with sound waves (unmuted) or an X slash (muted).
-fn paint_speaker_icon(painter: &Painter, rect: Rect, color: Color32, muted: bool) {
-    let l = rect.left();
-    let t = rect.top();
-    let w = rect.width();
-    let h = rect.height();
-    let cy = rect.center().y;
-
-    // Speaker base box (rect) + strictly convex trapezoid cone.
-    painter.rect_filled(
-        Rect::from_min_max(
-            pos2(l + w * 0.04, cy - h * 0.19),
-            pos2(l + w * 0.30, cy + h * 0.19),
-        ),
-        CornerRadius::same(1),
-        color,
-    );
-    let cone = vec![
-        pos2(l + w * 0.26, cy - h * 0.19),
-        pos2(l + w * 0.54, t + h * 0.08),
-        pos2(l + w * 0.54, t + h * 0.92),
-        pos2(l + w * 0.26, cy + h * 0.19),
-    ];
-    painter.add(egui::Shape::convex_polygon(cone, color, Stroke::NONE));
-
-    let stroke = Stroke::new(1.4, color);
-    if muted {
-        let x0 = l + w * 0.66;
-        let x1 = l + w * 0.96;
-        let y0 = cy - h * 0.26;
-        let y1 = cy + h * 0.26;
-        painter.line_segment([pos2(x0, y0), pos2(x1, y1)], stroke);
-        painter.line_segment([pos2(x0, y1), pos2(x1, y0)], stroke);
-    } else {
-        // Inner and outer sound wave brackets.
-        let x1 = l + w * 0.70;
-        let x2 = l + w * 0.88;
-        painter.line_segment([pos2(x1, cy - h * 0.20), pos2(x1 + 1.5, cy)], stroke);
-        painter.line_segment([pos2(x1 + 1.5, cy), pos2(x1, cy + h * 0.20)], stroke);
-
-        painter.line_segment([pos2(x2, cy - h * 0.36), pos2(x2 + 2.0, cy)], stroke);
-        painter.line_segment([pos2(x2 + 2.0, cy), pos2(x2, cy + h * 0.36)], stroke);
-    }
-}
-
-/// Draws a crisp headphones icon for the Audio Monitoring toggle button.
-fn paint_headphones_icon(painter: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let rx = rect.width() * 0.40;
-    let ry = rect.height() * 0.42;
-    let band_stroke = Stroke::new(1.5, color);
-
-    // Top headband semicircle approximated with 8 crisp line segments.
-    let segments = 8usize;
-    let mut prev: Option<Pos2> = None;
-    for i in 0..=segments {
-        let angle = std::f32::consts::PI * (1.0 - (i as f32) / (segments as f32));
-        let pt = pos2(c.x + angle.cos() * rx, c.y + ry * 0.15 - angle.sin() * ry);
-        if let Some(p0) = prev {
-            painter.line_segment([p0, pt], band_stroke);
-        }
-        prev = Some(pt);
-    }
-
-    // Left and right earcups.
-    let cup_w = (rect.width() * 0.22).max(2.5);
-    let cup_h = (rect.height() * 0.44).max(4.0);
-    let cup_top = c.y + ry * 0.05;
-    let left_cup = Rect::from_min_size(pos2(c.x - rx - cup_w * 0.35, cup_top), vec2(cup_w, cup_h));
-    let right_cup = Rect::from_min_size(pos2(c.x + rx - cup_w * 0.65, cup_top), vec2(cup_w, cup_h));
-    painter.rect_filled(left_cup, CornerRadius::same(1), color);
-    painter.rect_filled(right_cup, CornerRadius::same(1), color);
-}
-
-/// Draws a crisp 8-tooth gear icon for the per-source options menu button.
-fn paint_gear_icon(painter: &Painter, rect: Rect, color: Color32) {
-    let center = rect.center();
-    let r_outer = rect.width().min(rect.height()) * 0.46;
-    let r_ring = r_outer * 0.68;
-    let r_inner = r_outer * 0.32;
-
-    painter.circle_stroke(center, r_ring, Stroke::new(1.6, color));
-    painter.circle_filled(center, r_inner, INPUT_BG);
-
-    let tooth_stroke = Stroke::new(1.6, color);
-    for i in 0..8 {
-        let angle = (i as f32) * std::f32::consts::FRAC_PI_4;
-        let dir = vec2(angle.cos(), angle.sin());
-        painter.line_segment([center + dir * r_ring, center + dir * r_outer], tooth_stroke);
-    }
 }
 
 #[cfg(test)]

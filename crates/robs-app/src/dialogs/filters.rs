@@ -11,9 +11,10 @@ use egui::{Color32, RichText, Vec2};
 use robs_core::{FilterId, FilterRecord, Settings};
 
 use crate::dialogs::properties::{ColorByteOrder, pack_color, unpack_color};
+use crate::icons::{Icon, icon_button, inline_icon_button};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
-use crate::theme::{GREEN, TEXT_MUTED};
+use crate::theme::{GREEN, TEXT, TEXT_MUTED};
 
 /// Metadata entry for a built-in filter offered in the `+` menu.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -256,27 +257,34 @@ pub fn render_filters_dialog(
         .open(&mut open)
         .resizable(true)
         .collapsible(false)
+        .constrain(true)
         .default_size(Vec2::new(720.0, 500.0))
         .min_size(Vec2::new(540.0, 360.0))
         .show(ctx, |ui| {
             // Footer
-            egui::Panel::bottom(("robs_filters_footer", source_id)).show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Close").clicked() {
-                        close_clicked = true;
-                    }
+            egui::Panel::bottom(("robs_filters_footer", source_id))
+                .exact_size(36.0)
+                .resizable(false)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_clicked = true;
+                        }
+                    });
                 });
-                ui.add_space(4.0);
-            });
 
             // Left sidebar: split Audio Filters & Effect (Video) Filters
             egui::Panel::left(("robs_filters_left", source_id))
                 .exact_size(240.0)
                 .resizable(false)
+                .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt(("robs_filters_list_scroll", source_id))
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
                             if has_audio {
                                 render_filter_section(
@@ -319,61 +327,63 @@ pub fn render_filters_dialog(
                 });
 
             // Right panel: live parameter editor for selected filter
-            egui::CentralPanel::default().show(ui, |ui| {
-                if let Some(fid) = selected_filter
-                    && let Some(filter) = filters.iter().find(|f| f.id == fid)
-                {
-                    let mut edited_name = filter.name.clone();
-                    let mut edited_settings = filter.settings.clone();
-                    let mut dirty = false;
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    if let Some(fid) = selected_filter
+                        && let Some(filter) = filters.iter().find(|f| f.id == fid)
+                    {
+                        let mut edited_name = filter.name.clone();
+                        let mut edited_settings = filter.settings.clone();
+                        let mut dirty = false;
 
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Name:").strong());
-                        if ui
-                            .add(egui::TextEdit::singleline(&mut edited_name).desired_width(220.0))
-                            .changed()
-                        {
-                            dirty = true;
-                        }
-                        ui.label(
-                            RichText::new(format!("({})", filter.type_id))
-                                .small()
-                                .color(TEXT_MUTED),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Defaults").clicked() {
-                                pending_reset = Some((fid, filter.type_id.clone()));
-                            }
-                        });
-                    });
-                    ui.separator();
-
-                    egui::ScrollArea::vertical()
-                        .id_salt(("robs_filter_params_scroll", source_id, fid))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if render_filter_params(
-                                ui,
-                                &filter.type_id,
-                                &mut edited_settings,
-                                fid,
-                            ) {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Name:").strong());
+                            if ui
+                                .add(egui::TextEdit::singleline(&mut edited_name).desired_width(180.0))
+                                .changed()
+                            {
                                 dirty = true;
                             }
+                            ui.label(
+                                RichText::new(format!("({})", filter.type_id))
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Defaults").clicked() {
+                                    pending_reset = Some((fid, filter.type_id.clone()));
+                                }
+                            });
                         });
+                        ui.separator();
 
-                    if dirty {
-                        pending_settings_update = Some((fid, edited_name, edited_settings));
+                        egui::ScrollArea::vertical()
+                            .id_salt(("robs_filter_params_scroll", source_id, fid))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if render_filter_params(
+                                    ui,
+                                    &filter.type_id,
+                                    &mut edited_settings,
+                                    fid,
+                                ) {
+                                    dirty = true;
+                                }
+                            });
+
+                        if dirty {
+                            pending_settings_update = Some((fid, edited_name, edited_settings));
+                        }
+                    } else {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(
+                                RichText::new("Add or select a filter on the left to adjust its parameters.")
+                                    .color(TEXT_MUTED),
+                            );
+                        });
                     }
-                } else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new("Add or select a filter on the left to adjust its parameters.")
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                }
-            });
+                });
         });
 
     // Apply queued mutations cleanly to StudioEngine and sync runtime.
@@ -482,7 +492,7 @@ fn render_filter_section(
         .collect();
 
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
+        ui.set_width(ui.available_width());
         ui.label(RichText::new(title).strong());
         ui.separator();
 
@@ -493,11 +503,12 @@ fn render_filter_section(
                 let flt = &all_filters[global_idx];
                 let is_sel = *selected_filter == Some(flt.id);
                 ui.horizontal(|ui| {
-                    let eye_label = if flt.enabled { "👁" } else { "⊘" };
-                    let eye_col = if flt.enabled { GREEN } else { TEXT_MUTED };
-                    if ui
-                        .small_button(RichText::new(eye_label).color(eye_col))
-                        .on_hover_text(if flt.enabled { "Hide filter" } else { "Show filter" })
+                    let (eye_icon, eye_col, eye_tip) = if flt.enabled {
+                        (Icon::EyeOpen, GREEN, "Hide filter")
+                    } else {
+                        (Icon::EyeClosed, TEXT_MUTED, "Show filter")
+                    };
+                    if inline_icon_button(ui, Vec2::new(20.0, 20.0), eye_icon, eye_col, eye_tip)
                         .clicked()
                     {
                         *pending_toggle = Some((flt.id, !flt.enabled));
@@ -516,18 +527,29 @@ fn render_filter_section(
             .and_then(|fid| section_indices.iter().position(|&gi| all_filters[gi].id == fid));
 
         ui.horizontal(|ui| {
-            ui.menu_button("+", |ui| {
-                for &spec in specs {
-                    if ui.button(spec.label).clicked() {
-                        *pending_add = Some(spec);
-                        ui.close();
+            let btn_size = Vec2::new(24.0, 22.0);
+            let add_resp = icon_button(ui, btn_size, Icon::Plus, TEXT, "Add filter");
+            let add_popup_id = ui.scope_id().with(("robs_filter_add_popup", is_audio));
+            egui::Popup::from_toggle_button_response(&add_resp)
+                .id(add_popup_id)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(170.0);
+                    for &spec in specs {
+                        if ui.button(spec.label).clicked() {
+                            *pending_add = Some(spec);
+                            ui.close();
+                        }
                     }
-                }
-            });
+                });
 
+            let has_sel = sel_section_pos.is_some();
+            let remove_col = if has_sel { TEXT } else { TEXT_MUTED };
             if ui
-                .add_enabled(sel_section_pos.is_some(), egui::Button::new("-"))
-                .on_hover_text("Remove selected filter")
+                .add_enabled_ui(has_sel, |ui| {
+                    icon_button(ui, btn_size, Icon::Minus, remove_col, "Remove selected filter")
+                })
+                .inner
                 .clicked()
                 && let Some(fid) = *selected_filter
             {
@@ -535,9 +557,12 @@ fn render_filter_section(
             }
 
             let can_up = sel_section_pos.is_some_and(|p| p > 0);
+            let up_col = if can_up { TEXT } else { TEXT_MUTED };
             if ui
-                .add_enabled(can_up, egui::Button::new("↑"))
-                .on_hover_text("Move filter up")
+                .add_enabled_ui(can_up, |ui| {
+                    icon_button(ui, btn_size, Icon::ArrowUp, up_col, "Move filter up")
+                })
+                .inner
                 .clicked()
                 && let Some(pos) = sel_section_pos
             {
@@ -547,9 +572,12 @@ fn render_filter_section(
             }
 
             let can_down = sel_section_pos.is_some_and(|p| p + 1 < section_indices.len());
+            let down_col = if can_down { TEXT } else { TEXT_MUTED };
             if ui
-                .add_enabled(can_down, egui::Button::new("↓"))
-                .on_hover_text("Move filter down")
+                .add_enabled_ui(can_down, |ui| {
+                    icon_button(ui, btn_size, Icon::ArrowDown, down_col, "Move filter down")
+                })
+                .inner
                 .clicked()
                 && let Some(pos) = sel_section_pos
             {
@@ -576,7 +604,7 @@ fn render_filter_params(
         }
         "invert_polarity_filter" => {
             ui.label(
-                RichText::new("Inverts audio waveform polarity by 180° (multiplies samples by -1.0). No parameters required.")
+                RichText::new("Inverts audio waveform polarity by 180 degrees (multiplies samples by -1.0). No parameters required.")
                     .color(TEXT_MUTED),
             );
         }
@@ -721,7 +749,7 @@ fn render_filter_params(
             changed |= float_slider(ui, s, "contrast", "Contrast", 0.0, -2.0..=2.0, "");
             changed |= float_slider(ui, s, "brightness", "Brightness", 0.0, -1.0..=1.0, "");
             changed |= float_slider(ui, s, "saturation", "Saturation", 0.0, -1.0..=5.0, "");
-            changed |= float_slider(ui, s, "hue_shift", "Hue Shift", 0.0, -180.0..=180.0, "°");
+            changed |= float_slider(ui, s, "hue_shift", "Hue Shift", 0.0, -180.0..=180.0, " deg");
             changed |= float_slider(ui, s, "opacity", "Opacity", 1.0, 0.0..=1.0, "");
             changed |= color_row(ui, s, "color_multiply", "Color Multiply", 0xFFFF_FFFF);
             changed |= color_row(ui, s, "color_add", "Color Add", 0xFF00_0000);
@@ -833,7 +861,7 @@ fn render_filter_params(
         _ => {
             ui.label(
                 RichText::new(format!(
-                    "Custom/third-party filter `{type_id}` — settings preserved verbatim."
+                    "Custom/third-party filter `{type_id}` - settings preserved verbatim."
                 ))
                 .color(TEXT_MUTED),
             );

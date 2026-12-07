@@ -150,30 +150,37 @@ pub fn render_adv_audio_dialog(
         .id(egui::Id::unique("robs_adv_audio_window"))
         .open(&mut open)
         .resizable(true)
+        .constrain(true)
         .collapsible(false)
         .default_size(Vec2::new(980.0, 420.0))
         .min_size(Vec2::new(760.0, 260.0))
         .show(ctx, |ui| {
-            // Footer with Active Sources Only, Volume % toggle, and Close button.
-            egui::Panel::bottom("robs_adv_audio_footer").show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut ui_state.adv_audio_active_only, "Active Sources Only");
-                    ui.add_space(12.0);
-                    ui.checkbox(
-                        &mut ui_state.adv_audio_percent_mode,
-                        "Volume in % (instead of dB)",
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            close_clicked = true;
-                        }
+            let footer_height = crate::dialogs::dialog_footer_height(ui);
+
+            // Footer strictly pinned to bottom with Active Sources Only, Volume % toggle, and Close.
+            egui::Panel::bottom("robs_adv_audio_footer")
+                .exact_size(footer_height)
+                .resizable(false)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.checkbox(&mut ui_state.adv_audio_active_only, "Active Sources Only");
+                        ui.add_space(12.0);
+                        ui.checkbox(
+                            &mut ui_state.adv_audio_percent_mode,
+                            "Volume in % (instead of dB)",
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                close_clicked = true;
+                            }
+                        });
                     });
                 });
-                ui.add_space(4.0);
-            });
 
-            egui::CentralPanel::default().show(ui, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8)))
+                .show(ui, |ui| {
                 if rows.is_empty() {
                     ui.centered_and_justified(|ui| {
                         let msg = if active_only {
@@ -442,5 +449,73 @@ mod tests {
         let active_after = active_audio_source_ids(&engine);
         assert!(!active_after.contains(&media_id));
         assert!(active_after.contains(&mic_id));
+    }
+
+    #[test]
+    fn adv_audio_window_panel_layout_has_zero_runaway_growth() {
+        let ctx = egui::Context::default();
+        let mut sizes: Vec<Vec2> = Vec::new();
+        let mut active_only = false;
+        let mut percent_mode = false;
+
+        for _ in 0..8 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1280.0, 800.0),
+            ));
+            let mut out = ctx.run_ui(raw, |root_ui| {
+                let win_resp = egui::Window::new("Advanced Audio Properties")
+                    .id(egui::Id::unique("test_adv_audio_stability_window"))
+                    .resizable(true)
+                    .constrain(true)
+                    .collapsible(false)
+                    .default_size(Vec2::new(980.0, 420.0))
+                    .min_size(Vec2::new(760.0, 260.0))
+                    .show(root_ui.ctx(), |ui| {
+                        let footer_h = crate::dialogs::dialog_footer_height(ui);
+                        egui::Panel::bottom("test_adv_audio_footer")
+                            .exact_size(footer_h)
+                            .resizable(false)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    ui.checkbox(&mut active_only, "Active Sources Only");
+                                    ui.add_space(12.0);
+                                    ui.checkbox(&mut percent_mode, "Volume in % (instead of dB)");
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let _ = ui.button("Close");
+                                        },
+                                    );
+                                });
+                            });
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8)))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::both()
+                                    .id_salt("test_adv_audio_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.label("Audio table row");
+                                    });
+                            });
+                    });
+                if let Some(ir) = win_resp {
+                    sizes.push(ir.response.rect.size());
+                }
+            });
+            out.textures_delta.clear();
+        }
+
+        assert_eq!(sizes.len(), 8);
+        let settled = sizes[2];
+        for &sz in &sizes[3..] {
+            assert!(
+                (sz.x - settled.x).abs() < 0.5 && (sz.y - settled.y).abs() < 0.5,
+                "Advanced Audio window drifted from {settled:?} to {sz:?}: all={sizes:?}"
+            );
+        }
     }
 }

@@ -184,16 +184,38 @@ pub fn render_status_bar(ui: &mut egui::Ui, runtime: &StudioRuntime, ui_state: &
     });
 }
 
-/// Paints a small circular status LED dot centered vertically in the current horizontal row.
+/// Paints a crisp circular hardware-style status LED dot centered vertically in the current row.
+///
+/// Uses `egui::Painter::circle_filled` directly (never a Unicode bullet glyph) so the indicator
+/// renders cleanly on every platform and font configuration.
 fn paint_status_dot(ui: &mut egui::Ui, color: egui::Color32) {
-    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 4.0, color);
+    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+    let center = rect.center();
+    let painter = ui.painter();
+    if color != DOT_INACTIVE {
+        let [r, g, b, _] = color.to_srgba_unmultiplied();
+        painter.circle_filled(
+            center,
+            4.8,
+            egui::Color32::from_rgba_unmultiplied(r, g, b, 55),
+        );
+    }
+    painter.circle_filled(center, 3.6, color);
 }
 
-/// Paints the classic OBS square bitrate health indicator.
+/// Paints the classic OBS square bitrate health indicator using vector primitives.
 fn paint_health_square(ui: &mut egui::Ui, color: egui::Color32) {
     let (rect, _resp) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 2.0, color);
+    ui.painter().rect_stroke(
+        rect,
+        2.0,
+        egui::Stroke::new(
+            1.0,
+            egui::Color32::from_rgba_unmultiplied(0x00, 0x00, 0x00, 80),
+        ),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// Formats a bitrate in kilobits per second as `"<N> kb/s"`.

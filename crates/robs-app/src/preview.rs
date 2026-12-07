@@ -21,6 +21,7 @@ use robs_core::{
     SceneItemId, SnapGuide, SourceId, StudioEngine, TBarReleaseOutcome, Transform2D, compute_snap,
 };
 
+use crate::icons::{Icon, icon_button, icon_for_source_type, paint_icon};
 use crate::runtime::StudioRuntime;
 use crate::state::{PreviewDrag, PreviewScaleMode, PreviewState, UiState};
 use crate::theme::{
@@ -251,21 +252,27 @@ pub fn render_preview_workspace(
         )
     };
 
-    let spacing_y = ui.spacing().item_spacing.y;
-    let zoom_bar_h = 28.0;
-    let context_bar_h = if show_context_bar { 34.0 } else { 0.0 };
-    let reserved_bottom = zoom_bar_h
-        + spacing_y
-        + if show_context_bar {
-            context_bar_h + spacing_y
-        } else {
-            0.0
-        };
-    let main_h = (ui.available_height() - reserved_bottom).max(120.0);
-    let main_w = ui.available_width().max(160.0);
+    if show_context_bar {
+        egui::Panel::bottom("robs_preview_context_bar")
+            .exact_size(34.0)
+            .resizable(false)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                render_context_bar(ui, runtime, ui_state);
+            });
+    }
 
-    ui.vertical(|ui| {
-        ui.allocate_ui(egui::vec2(main_w, main_h), |ui| {
+    egui::Panel::bottom("robs_preview_zoom_bar")
+        .exact_size(30.0)
+        .resizable(false)
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| {
+            render_zoom_scale_bar(ui, runtime, ui_state);
+        });
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show(ui, |ui| {
             if studio_mode {
                 render_studio_mode_viewports(ui, runtime, ui_state, portrait);
             } else {
@@ -281,13 +288,6 @@ pub fn render_preview_workspace(
                 );
             }
         });
-
-        render_zoom_scale_bar(ui, runtime, ui_state);
-
-        if show_context_bar {
-            render_context_bar(ui, runtime, ui_state);
-        }
-    });
 }
 
 /// Renders the Studio Mode dual-viewport layout (Preview Pane, Center Transition Controls +
@@ -324,8 +324,9 @@ fn render_studio_mode_viewports(
     let header_h = 22.0;
 
     if portrait {
-        let controls_h = 64.0_f32.min((avail.y * 0.22).max(48.0));
-        let pane_h = ((avail.y - controls_h - 12.0) * 0.5).max(80.0);
+        let spacing_y = ui.spacing().item_spacing.y;
+        let controls_h = 64.0_f32.min((avail.y * 0.22).max(40.0));
+        let pane_h = ((avail.y - controls_h - spacing_y * 2.0) * 0.5).max(32.0);
 
         ui.vertical(|ui| {
             // Top: Preview Pane.
@@ -353,9 +354,10 @@ fn render_studio_mode_viewports(
             });
         });
     } else {
-        let controls_w = 152.0_f32.min((avail.x * 0.24).max(110.0));
-        let pane_w = ((avail.x - controls_w - 16.0) * 0.5).max(120.0);
-        let pane_h = avail.y.max(100.0);
+        let spacing_x = ui.spacing().item_spacing.x;
+        let controls_w = 152.0_f32.min((avail.x * 0.24).max(96.0));
+        let pane_w = ((avail.x - controls_w - spacing_x * 2.0) * 0.5).max(32.0);
+        let pane_h = avail.y.max(32.0);
 
         ui.horizontal_top(|ui| {
             // Left: Preview Pane.
@@ -1305,7 +1307,7 @@ fn render_canvas_context_menu(
                     scene_id,
                     item_id,
                     src_size,
-                    "Rotate 90° CW",
+                    "Rotate 90 deg CW",
                     |tf| tf.rotate_by(90.0),
                 );
                 ui.close();
@@ -1316,7 +1318,7 @@ fn render_canvas_context_menu(
                     scene_id,
                     item_id,
                     src_size,
-                    "Rotate 90° CCW",
+                    "Rotate 90 deg CCW",
                     |tf| tf.rotate_by(-90.0),
                 );
                 ui.close();
@@ -1327,7 +1329,7 @@ fn render_canvas_context_menu(
                     scene_id,
                     item_id,
                     src_size,
-                    "Rotate 180°",
+                    "Rotate 180 deg",
                     |tf| tf.rotate_by(180.0),
                 );
                 ui.close();
@@ -1573,10 +1575,11 @@ fn render_zoom_scale_bar(
     egui::Frame::new()
         .fill(BG_BASE)
         .stroke(egui::Stroke::new(1.0, GREY5))
-        .inner_margin(egui::Margin::symmetric(8, 3))
+        .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.small_button("-").on_hover_text("Zoom Out").clicked() {
+                let zoom_btn_size = egui::vec2(22.0, 20.0);
+                if icon_button(ui, zoom_btn_size, Icon::Minus, TEXT, "Zoom Out").clicked() {
                     ui_state.preview.zoom_level =
                         (ui_state.preview.zoom_level - 4).max(MIN_ZOOM_LEVEL);
                 }
@@ -1591,7 +1594,7 @@ fn render_zoom_scale_bar(
                     ui_state.preview.pan_offset = egui::Vec2::ZERO;
                 }
 
-                if ui.small_button("+").on_hover_text("Zoom In").clicked() {
+                if icon_button(ui, zoom_btn_size, Icon::Plus, TEXT, "Zoom In").clicked() {
                     ui_state.preview.zoom_level =
                         (ui_state.preview.zoom_level + 4).min(MAX_ZOOM_LEVEL);
                 }
@@ -1638,7 +1641,7 @@ fn render_zoom_scale_bar(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
-                        egui::RichText::new(format!("{base_w}×{base_h} @ {fps:.2} fps"))
+                        egui::RichText::new(format!("{base_w}x{base_h} @ {fps:.2} fps"))
                             .color(TEXT_MUTED)
                             .size(11.0),
                     );
@@ -1649,6 +1652,9 @@ fn render_zoom_scale_bar(
                                 .strong()
                                 .size(11.0),
                         );
+                        let (lock_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                        paint_icon(ui.painter(), lock_rect, Icon::LockClosed, SELECT_RED);
                     }
                 });
             });
@@ -1678,7 +1684,7 @@ pub fn render_context_bar(
     egui::Frame::new()
         .fill(BG_BASE)
         .stroke(egui::Stroke::new(1.0, GREY5))
-        .inner_margin(egui::Margin::symmetric(8, 4))
+        .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_min_height(24.0);
             ui.horizontal(|ui| {
@@ -1691,11 +1697,14 @@ pub fn render_context_bar(
                     return;
                 };
 
-                // Source type badge + display name.
-                ui.label(
-                    egui::RichText::new(source_type_icon(&type_id))
-                        .color(PRIMARY)
-                        .strong(),
+                // Source type vector icon + display name.
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    icon_rect,
+                    icon_for_source_type(&type_id),
+                    PRIMARY,
                 );
                 ui.label(egui::RichText::new(&source_name).color(TEXT).strong());
                 ui.separator();
@@ -2487,25 +2496,6 @@ const fn cursor_for_handle(handle: HandleKind) -> egui::CursorIcon {
         HandleKind::TopCenter | HandleKind::BottomCenter => egui::CursorIcon::ResizeVertical,
         HandleKind::CenterLeft | HandleKind::CenterRight => egui::CursorIcon::ResizeHorizontal,
         HandleKind::Rotate => egui::CursorIcon::Grab,
-    }
-}
-
-/// Returns a concise icon badge representing a built-in ROBS source `type_id`.
-fn source_type_icon(type_id: &str) -> &'static str {
-    match type_id {
-        "color_source" => "[CLR]",
-        "text_source" => "[TXT]",
-        "image_source" => "[IMG]",
-        "slideshow_source" | "slideshow" => "[SLD]",
-        "media_source" | "ffmpeg_source" => "[MED]",
-        "test_pattern" | "test_pattern_source" => "[TST]",
-        "display_capture" | "monitor_capture" => "[DSP]",
-        "window_capture" => "[WIN]",
-        "audio_input_capture" | "wasapi_input_capture" => "[MIC]",
-        "audio_output_capture" | "wasapi_output_capture" => "[SPK]",
-        "group" => "[GRP]",
-        "scene" => "[SCN]",
-        _ => "[SRC]",
     }
 }
 

@@ -1,37 +1,37 @@
 //! Non-modal Edit Transform dialog operating on the currently selected [`robs_core::SceneItem`].
 //!
 //! Matches OBS Studio's 3-card Edit Transform layout:
-//! - **Card 1**: Position X/Y, Scale X/Y, Rotation (`-360°..=360°`), and a 3×3
+//! - **Card 1**: Position X/Y, Scale X/Y, Rotation (`-360..=360 deg`), and a 3x3
 //!   Positional Alignment button grid covering all 9 [`Alignment`] combinations.
 //! - **Card 2**: Bounding Box Type dropdown, Bounds W/H, Crop to Bounding Box toggle,
-//!   and a 3×3 Bounds Alignment button grid.
+//!   and a 3x3 Bounds Alignment button grid.
 //! - **Card 3**: Crop Left / Right / Top / Bottom pixel insets.
 //! - **Footer**: `Reset` and `Close`.
 
-use egui::{RichText, Vec2};
+use egui::{Color32, RichText, Sense, Stroke, StrokeKind, Vec2};
 use robs_core::{Alignment, BoundsType, SceneId, SceneItemId, Transform2D};
 
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 use crate::theme::{PRIMARY, TEXT_MUTED, YELLOW};
 
-/// Complete 3×3 visual alignment grid in row-major order `(row 0..3, col 0..3)`
-/// mapping every button cell to its exact [`Alignment`] bitflags and tooltip label.
+/// Complete 3x3 visual alignment grid in row-major order `(row 0..3, col 0..3)`
+/// mapping every button cell to its exact [`Alignment`] bitflags, short ASCII code, and tooltip label.
 pub const ALIGNMENT_GRID: [[(Alignment, &str, &str); 3]; 3] = [
     [
-        (Alignment::TOP_LEFT, "↖", "Top Left"),
-        (Alignment::TOP, "↑", "Top Center"),
-        (Alignment::TOP_RIGHT, "↗", "Top Right"),
+        (Alignment::TOP_LEFT, "TL", "Top Left"),
+        (Alignment::TOP, "TC", "Top Center"),
+        (Alignment::TOP_RIGHT, "TR", "Top Right"),
     ],
     [
-        (Alignment::LEFT, "←", "Center Left"),
-        (Alignment::CENTER, "•", "Center"),
-        (Alignment::RIGHT, "→", "Center Right"),
+        (Alignment::LEFT, "CL", "Center Left"),
+        (Alignment::CENTER, "C", "Center"),
+        (Alignment::RIGHT, "CR", "Center Right"),
     ],
     [
-        (Alignment::BOTTOM_LEFT, "↙", "Bottom Left"),
-        (Alignment::BOTTOM, "↓", "Bottom Center"),
-        (Alignment::BOTTOM_RIGHT, "↘", "Bottom Right"),
+        (Alignment::BOTTOM_LEFT, "BL", "Bottom Left"),
+        (Alignment::BOTTOM, "BC", "Bottom Center"),
+        (Alignment::BOTTOM_RIGHT, "BR", "Bottom Right"),
     ],
 ];
 
@@ -139,30 +139,37 @@ pub fn render_transform_dialog(
         .id(egui::Id::unique("robs_edit_transform_window"))
         .open(&mut open)
         .resizable(true)
+        .constrain(true)
         .collapsible(false)
-        .default_size(Vec2::new(470.0, 560.0))
-        .min_size(Vec2::new(400.0, 440.0))
+        .default_size(Vec2::new(490.0, 560.0))
+        .min_size(Vec2::new(420.0, 400.0))
         .show(ctx, |ui| {
-            egui::Panel::bottom("robs_transform_footer").show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let can_reset = selected.as_ref().is_some_and(|s| !s.locked);
-                    if ui
-                        .add_enabled(can_reset, egui::Button::new("Reset"))
-                        .clicked()
-                    {
-                        reset_clicked = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            close_clicked = true;
+            let footer_height = crate::dialogs::dialog_footer_height(ui);
+
+            egui::Panel::bottom("robs_transform_footer")
+                .exact_size(footer_height)
+                .resizable(false)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        let can_reset = selected.as_ref().is_some_and(|s| !s.locked);
+                        if ui
+                            .add_enabled(can_reset, egui::Button::new("Reset"))
+                            .clicked()
+                        {
+                            reset_clicked = true;
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                close_clicked = true;
+                            }
+                        });
                     });
                 });
-                ui.add_space(4.0);
-            });
 
-            egui::CentralPanel::default().show(ui, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8)))
+                .show(ui, |ui| {
                 let Some(sel) = &selected else {
                     ui.centered_and_justified(|ui| {
                         ui.label(
@@ -191,7 +198,7 @@ pub fn render_transform_dialog(
                         ui.add_enabled_ui(!sel.locked, |ui| {
                             // Card 1: Position, Rotation, Scale & 3x3 Positional Alignment
                             egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
+                                ui.set_min_width((ui.available_width() - 2.0).max(0.0));
                                 ui.label(RichText::new("Position, Rotation & Scale").strong());
                                 ui.add_space(4.0);
 
@@ -246,7 +253,7 @@ pub fn render_transform_dialog(
                                                     egui::DragValue::new(&mut tf.rot_deg)
                                                         .speed(0.5)
                                                         .range(-360.0..=360.0)
-                                                        .suffix("°")
+                                                        .suffix(" deg")
                                                         .fixed_decimals(1),
                                                 )
                                                 .changed();
@@ -283,7 +290,7 @@ pub fn render_transform_dialog(
 
                             // Card 2: Bounding Box & 3x3 Bounds Alignment
                             egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
+                                ui.set_min_width((ui.available_width() - 2.0).max(0.0));
                                 ui.label(RichText::new("Bounding Box").strong());
                                 ui.add_space(4.0);
 
@@ -381,7 +388,7 @@ pub fn render_transform_dialog(
 
                             // Card 3: Crop Left / Right / Top / Bottom
                             egui::Frame::group(ui.style()).show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
+                                ui.set_min_width((ui.available_width() - 2.0).max(0.0));
                                 ui.label(RichText::new("Crop").strong());
                                 ui.add_space(4.0);
 
@@ -453,7 +460,9 @@ pub fn render_transform_dialog(
     }
 }
 
-/// Renders an interactive 3×3 alignment picker button grid. Returns `true` if `alignment` changed.
+/// Renders an interactive 3x3 alignment picker button grid using crisp vector anchor icons.
+///
+/// Returns `true` if `alignment` changed.
 fn render_alignment_grid(
     ui: &mut egui::Ui,
     grid_id: &str,
@@ -467,13 +476,51 @@ fn render_alignment_grid(
         .spacing([3.0, 3.0])
         .show(ui, |ui| {
             for (row_idx, row) in ALIGNMENT_GRID.iter().enumerate() {
-                for (col_idx, &(cell_align, glyph, tooltip)) in row.iter().enumerate() {
+                for (col_idx, &(cell_align, _code, tooltip)) in row.iter().enumerate() {
                     let is_selected = active_cell == (row_idx, col_idx);
-                    let mut btn = egui::Button::new(glyph).min_size(Vec2::new(24.0, 24.0));
-                    if is_selected {
-                        btn = btn.fill(PRIMARY);
-                    }
-                    let resp = ui.add(btn).on_hover_text(tooltip);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
+                    let visuals = ui.style().interact(&resp);
+                    let fill = if is_selected {
+                        PRIMARY
+                    } else {
+                        visuals.bg_fill
+                    };
+                    ui.painter().rect(
+                        rect,
+                        visuals.corner_radius,
+                        fill,
+                        visuals.bg_stroke,
+                        StrokeKind::Inside,
+                    );
+
+                    // Miniature alignment guide box + anchor dot at exact (col, row) anchor.
+                    let inner = rect.shrink(6.0);
+                    let guide_color = if is_selected {
+                        Color32::from_white_alpha(150)
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.painter().rect_stroke(
+                        inner,
+                        1.0,
+                        Stroke::new(1.0, guide_color),
+                        StrokeKind::Inside,
+                    );
+                    let fx = col_idx as f32 * 0.5;
+                    let fy = row_idx as f32 * 0.5;
+                    let dot_pos = egui::pos2(
+                        egui::lerp(inner.left()..=inner.right(), fx),
+                        egui::lerp(inner.top()..=inner.bottom(), fy),
+                    );
+                    let dot_color = if is_selected {
+                        Color32::WHITE
+                    } else {
+                        visuals.fg_stroke.color
+                    };
+                    ui.painter().circle_filled(dot_pos, 2.5, dot_color);
+
+                    let resp = resp.on_hover_text(tooltip);
                     if resp.clicked() && *alignment != cell_align {
                         *alignment = cell_align;
                         changed = true;
@@ -501,7 +548,9 @@ mod tests {
         for (row, row_cells) in ALIGNMENT_GRID.iter().enumerate() {
             for (col, &(align, glyph, label)) in row_cells.iter().enumerate() {
                 assert!(!glyph.is_empty());
+                assert!(glyph.is_ascii(), "alignment code must be ASCII: {glyph:?}");
                 assert!(!label.is_empty());
+                assert!(label.is_ascii(), "alignment tooltip must be ASCII: {label:?}");
                 assert!(
                     seen.insert(align),
                     "duplicate alignment {align:?} at ({row}, {col})"
@@ -552,5 +601,74 @@ mod tests {
         assert!(supports_crop_to_bounds(BoundsType::ScaleToWidth));
         assert!(supports_crop_to_bounds(BoundsType::ScaleToHeight));
         assert!(!supports_crop_to_bounds(BoundsType::MaxOnly));
+    }
+
+    #[test]
+    fn transform_window_panel_layout_has_zero_runaway_growth() {
+        let ctx = egui::Context::default();
+        let mut sizes: Vec<Vec2> = Vec::new();
+        let mut align = Alignment::CENTER;
+
+        for _ in 0..8 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1280.0, 800.0),
+            ));
+            let mut out = ctx.run_ui(raw, |root_ui| {
+                let win_resp = egui::Window::new("Scene Item Transform")
+                    .id(egui::Id::unique("test_transform_stability_window"))
+                    .resizable(true)
+                    .constrain(true)
+                    .collapsible(false)
+                    .default_size(Vec2::new(490.0, 560.0))
+                    .min_size(Vec2::new(420.0, 400.0))
+                    .show(root_ui.ctx(), |ui| {
+                        let footer_h = crate::dialogs::dialog_footer_height(ui);
+                        egui::Panel::bottom("test_transform_footer")
+                            .exact_size(footer_h)
+                            .resizable(false)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    let _ = ui.button("Reset");
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let _ = ui.button("Close");
+                                        },
+                                    );
+                                });
+                            });
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8)))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("test_transform_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let _ = render_alignment_grid(
+                                            ui,
+                                            "test_align_grid",
+                                            &mut align,
+                                        );
+                                    });
+                            });
+                    });
+                if let Some(ir) = win_resp {
+                    sizes.push(ir.response.rect.size());
+                }
+            });
+            out.textures_delta.clear();
+        }
+
+        assert_eq!(sizes.len(), 8);
+        let settled = sizes[2];
+        for &sz in &sizes[3..] {
+            assert!(
+                (sz.x - settled.x).abs() < 0.5 && (sz.y - settled.y).abs() < 0.5,
+                "Transform window drifted from {settled:?} to {sz:?}: all={sizes:?}"
+            );
+        }
     }
 }

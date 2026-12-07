@@ -16,9 +16,10 @@ use robs_core::{
 use robs_sources::SourceRegistry;
 use serde_json::{Value, json};
 
+use crate::icons::{Icon, icon_for_source_type, inline_icon_button, paint_icon};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
-use crate::theme::{HOVER_BLUE, PRIMARY, RED, TEXT_MUTED, YELLOW};
+use crate::theme::{HOVER_BLUE, PRIMARY, RED, TEXT, TEXT_MUTED, YELLOW};
 
 /// Color byte-packing order used by a source's `u32` color settings.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -291,56 +292,71 @@ pub fn render_properties_dialog(
         .open(&mut open)
         .resizable(true)
         .collapsible(false)
+        .constrain(true)
         .default_size(Vec2::new(560.0, 520.0))
         .min_size(Vec2::new(420.0, 320.0))
         .show(ctx, |ui| {
             // Footer with Restore Defaults and Close.
-            egui::Panel::bottom(("robs_props_footer", source_id)).show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Restore Defaults").clicked() {
-                        restore_defaults = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ok = egui::Button::new(RichText::new("OK").strong()).fill(PRIMARY);
-                        if ui.add(ok).clicked() || ui.button("Close").clicked() {
-                            close_clicked = true;
+            egui::Panel::bottom(("robs_props_footer", source_id))
+                .exact_size(36.0)
+                .resizable(false)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Restore Defaults").clicked() {
+                            restore_defaults = true;
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let ok = egui::Button::new(RichText::new("OK").strong()).fill(PRIMARY);
+                            if ui.add(ok).clicked() || ui.button("Close").clicked() {
+                                close_clicked = true;
+                            }
+                        });
                     });
                 });
-                ui.add_space(4.0);
-            });
 
             // Scrollable schema property list.
-            egui::CentralPanel::default().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("Type: {type_id}"))
-                            .small()
-                            .color(TEXT_MUTED),
-                    );
-                });
-                ui.separator();
-
-                egui::ScrollArea::vertical()
-                    .id_salt(("robs_props_scroll", source_id))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for prop in &schema.properties {
-                            if render_property(
-                                ctx,
-                                ui,
-                                source_id,
-                                prop,
-                                &mut settings,
-                                color_order,
-                            ) {
-                                changed = true;
-                            }
-                            ui.add_space(4.0);
-                        }
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                        paint_icon(
+                            ui.painter(),
+                            icon_rect,
+                            icon_for_source_type(&type_id),
+                            TEXT_MUTED,
+                        );
+                        ui.label(
+                            RichText::new(format!("Type: {type_id}"))
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
                     });
-            });
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt(("robs_props_scroll", source_id))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for prop in &schema.properties {
+                                if render_property(
+                                    ctx,
+                                    ui,
+                                    source_id,
+                                    prop,
+                                    &mut settings,
+                                    color_order,
+                                ) {
+                                    changed = true;
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                });
         });
 
     if restore_defaults {
@@ -803,13 +819,40 @@ fn render_property(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("×").clicked() {
+                                    let btn_size = Vec2::new(20.0, 18.0);
+                                    if inline_icon_button(
+                                        ui,
+                                        btn_size,
+                                        Icon::Minus,
+                                        RED,
+                                        "Remove entry",
+                                    )
+                                    .clicked()
+                                    {
                                         remove_idx = Some(idx);
                                     }
-                                    if idx + 1 < len && ui.small_button("↓").clicked() {
+                                    if idx + 1 < len
+                                        && inline_icon_button(
+                                            ui,
+                                            btn_size,
+                                            Icon::ArrowDown,
+                                            TEXT,
+                                            "Move entry down",
+                                        )
+                                        .clicked()
+                                    {
                                         swap_pair = Some((idx, idx + 1));
                                     }
-                                    if idx > 0 && ui.small_button("↑").clicked() {
+                                    if idx > 0
+                                        && inline_icon_button(
+                                            ui,
+                                            btn_size,
+                                            Icon::ArrowUp,
+                                            TEXT,
+                                            "Move entry up",
+                                        )
+                                        .clicked()
+                                    {
                                         swap_pair = Some((idx, idx - 1));
                                     }
                                 },
@@ -906,7 +949,7 @@ fn render_property(
 
             PropertyKind::Group { style, children } => {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
+                    ui.set_width(ui.available_width());
                     let enabled_inner = match style {
                         GroupStyle::Normal => {
                             ui.label(RichText::new(&prop.label).strong());

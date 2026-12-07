@@ -1,11 +1,13 @@
 //! OBS-compatible Scene Transitions dock for selecting, timing, adding, and removing
 //! scene transition presets.
 
-use egui::{Button, ComboBox, DragValue, Popup, PopupCloseBehavior, Vec2};
+use egui::{ComboBox, DragValue, Frame, Margin, Popup, PopupCloseBehavior, ScrollArea, Vec2};
 use robs_core::{TransitionId, TransitionRecord};
 
+use crate::icons::{Icon, icon_button};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
+use crate::theme;
 
 /// Minimum configurable scene transition duration in milliseconds (matches OBS).
 pub const MIN_TRANSITION_DURATION_MS: u32 = 50;
@@ -13,7 +15,7 @@ pub const MIN_TRANSITION_DURATION_MS: u32 = 50;
 /// Maximum configurable scene transition duration in milliseconds (matches OBS).
 pub const MAX_TRANSITION_DURATION_MS: u32 = 20_000;
 
-/// Height reserved for the pinned bottom toolbar in the Scene Transitions dock.
+/// Fixed height reserved for the pinned bottom toolbar panel in the Scene Transitions dock.
 const TOOLBAR_HEIGHT: f32 = 28.0;
 
 /// Configurable transition types offered in the `+` Add Transition popup menu.
@@ -107,87 +109,118 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, _ui_state: &mut Ui
 
     let mut action: Option<TransitionAction> = None;
 
-    let body_height = (ui.available_height() - TOOLBAR_HEIGHT - 4.0).max(40.0);
-    ui.allocate_ui(Vec2::new(ui.available_width(), body_height), |ui| {
-        ui.add_space(2.0);
-
-        // Active transition preset dropdown
-        ComboBox::from_id_salt("robs_scene_transition_combo")
-            .selected_text(selected_name)
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                for (id, name, _) in &snap.transitions {
-                    let is_selected = selected_id == Some(*id);
-                    if ui.selectable_label(is_selected, name).clicked() {
-                        action = Some(TransitionAction::Select(*id));
-                    }
-                }
-            });
-
-        // Duration control (hidden for fixed-duration transitions like Cut)
-        if selected_fixed_duration.is_none() {
-            ui.add_space(6.0);
+    // Pinned bottom toolbar: +, -.
+    egui::Panel::bottom("robs_transitions_toolbar")
+        .exact_size(TOOLBAR_HEIGHT)
+        .resizable(false)
+        .frame(
+            Frame::new()
+                .fill(theme::BG_BASE)
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 0,
+                    top: 4,
+                    bottom: 2,
+                }),
+        )
+        .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Duration");
-                let mut duration = clamp_transition_duration(snap.duration_ms);
-                let resp = ui.add(
-                    DragValue::new(&mut duration)
-                        .range(MIN_TRANSITION_DURATION_MS..=MAX_TRANSITION_DURATION_MS)
-                        .speed(10.0)
-                        .suffix(" ms"),
-                );
-                if resp.changed() {
-                    action = Some(TransitionAction::SetDuration(clamp_transition_duration(
-                        duration,
-                    )));
-                }
-            });
-        }
-    });
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let btn_size = Vec2::new(24.0, 22.0);
 
-    ui.separator();
+                let add_btn = icon_button(ui, btn_size, Icon::Plus, theme::TEXT, "Add Transition");
 
-    // Pinned bottom toolbar: +, -
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let btn_size = Vec2::new(24.0, 22.0);
+                let add_popup_id = ui.scope_id().with("robs_add_transition_popup");
+                Popup::from_toggle_button_response(&add_btn)
+                    .id(add_popup_id)
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(140.0);
+                        for &(type_id, label) in &ADDABLE_TRANSITIONS {
+                            if ui.button(label).clicked() {
+                                action = Some(TransitionAction::Add {
+                                    type_id,
+                                    base_name: label,
+                                });
+                                ui.close();
+                            }
+                        }
+                    });
 
-        let add_btn = ui
-            .add_sized(btn_size, Button::new("+"))
-            .on_hover_text("Add Transition");
-
-        let add_popup_id = ui.scope_id().with("robs_add_transition_popup");
-        Popup::from_toggle_button_response(&add_btn)
-            .id(add_popup_id)
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.set_min_width(140.0);
-                for &(type_id, label) in &ADDABLE_TRANSITIONS {
-                    if ui.button(label).clicked() {
-                        action = Some(TransitionAction::Add {
-                            type_id,
-                            base_name: label,
-                        });
-                        ui.close();
+                let can_remove = selected_id.is_some()
+                    && snap.transitions.len() > 1
+                    && selected_fixed_duration.is_none();
+                let remove_tint = if can_remove {
+                    theme::TEXT
+                } else {
+                    theme::TEXT_MUTED
+                };
+                if ui
+                    .add_enabled_ui(can_remove, |ui| {
+                        icon_button(
+                            ui,
+                            btn_size,
+                            Icon::Minus,
+                            remove_tint,
+                            "Remove Selected Transition",
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    if let Some(id) = selected_id {
+                        action = Some(TransitionAction::Remove(id));
                     }
                 }
             });
+        });
 
-        let can_remove =
-            selected_id.is_some() && snap.transitions.len() > 1 && selected_fixed_duration.is_none();
-        if ui
-            .add_enabled_ui(can_remove, |ui| {
-                ui.add_sized(btn_size, Button::new("-"))
-                    .on_hover_text("Remove Selected Transition")
-            })
-            .inner
-            .clicked()
-        {
-            if let Some(id) = selected_id {
-                action = Some(TransitionAction::Remove(id));
-            }
-        }
-    });
+    // Main transition controls filling the exact remaining height with strictly bounded widths.
+    egui::CentralPanel::default()
+        .frame(Frame::NONE)
+        .show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("robs_transitions_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(2.0);
+
+                    // Active transition preset dropdown (bounded width prevents horizontal drift).
+                    let combo_w = (ui.available_width() - 10.0).clamp(64.0, 260.0);
+                    ComboBox::from_id_salt("robs_scene_transition_combo")
+                        .selected_text(selected_name)
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            for (id, name, _) in &snap.transitions {
+                                let is_selected = selected_id == Some(*id);
+                                if ui.selectable_label(is_selected, name).clicked() {
+                                    action = Some(TransitionAction::Select(*id));
+                                }
+                            }
+                        });
+
+                    // Duration control (hidden for fixed-duration transitions like Cut)
+                    if selected_fixed_duration.is_none() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label("Duration");
+                            let mut duration = clamp_transition_duration(snap.duration_ms);
+                            let resp = ui.add(
+                                DragValue::new(&mut duration)
+                                    .range(MIN_TRANSITION_DURATION_MS..=MAX_TRANSITION_DURATION_MS)
+                                    .speed(10.0)
+                                    .suffix(" ms"),
+                            );
+                            if resp.changed() {
+                                action = Some(TransitionAction::SetDuration(
+                                    clamp_transition_duration(duration),
+                                ));
+                            }
+                        });
+                    }
+                });
+        });
 
     if let Some(act) = action {
         let mut engine = runtime.engine.write();

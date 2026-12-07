@@ -5,7 +5,7 @@
 //! docks, central interactive Preview/Studio Mode viewport, modal dialogs, bottom status bar,
 //! and clean RAII shutdown.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use robs_migrate::MigrationReport;
 
@@ -30,8 +30,14 @@ const MIN_DT_SEC: f32 = 0.0001;
 /// Maximum clamped frame delta time in seconds (guards against sleep/debugger pauses).
 const MAX_DT_SEC: f32 = 0.25;
 
-/// Target repaint interval for smooth 60 FPS GPU preview and live audio meters.
-const FRAME_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
+/// Minimum height (in logical pixels) of the resizable bottom dock area.
+const DOCKS_PANEL_MIN_HEIGHT: f32 = 160.0;
+
+/// Maximum height (in logical pixels) of the resizable bottom dock area.
+const DOCKS_PANEL_MAX_HEIGHT: f32 = 480.0;
+
+/// Initial height (in logical pixels) of the resizable bottom dock area.
+const DOCKS_PANEL_DEFAULT_HEIGHT: f32 = 260.0;
 
 /// Root ROBS desktop Studio application owned by `eframe`.
 pub struct RobsApp {
@@ -143,20 +149,33 @@ impl eframe::App for RobsApp {
         }
 
         // 3. Bottom Resizable Panel — `egui_dock::DockArea` hosting OBS Studio docks.
+        //    The DockArea is rendered inside a strictly bounded, clipped child `Ui` whose
+        //    size cannot feed back into the parent panel's `min_rect`, eliminating runaway
+        //    frame-by-frame vertical growth while keeping smooth top-edge drag resizing.
         let has_open_docks = self.ui_state.dock_state.iter_all_tabs().next().is_some();
         if has_open_docks {
             egui::Panel::bottom("robs_docks_panel")
                 .resizable(!docks_locked)
-                .default_size(260.0)
-                .min_size(140.0)
-                .max_size(560.0)
+                .default_size(DOCKS_PANEL_DEFAULT_HEIGHT)
+                .min_size(DOCKS_PANEL_MIN_HEIGHT)
+                .max_size(DOCKS_PANEL_MAX_HEIGHT)
                 .frame(
                     egui::Frame::new()
                         .fill(BG_BASE)
                         .inner_margin(egui::Margin::same(2)),
                 )
                 .show(ui, |ui| {
-                    let dock_style = yami_dock_style(ui.style().as_ref());
+                    let dock_rect = ui.available_rect_before_wrap();
+                    ui.allocate_rect(dock_rect, egui::Sense::hover());
+
+                    let mut dock_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("robs_docks_bounded")
+                            .max_rect(dock_rect),
+                    );
+                    dock_ui.set_clip_rect(dock_rect);
+
+                    let dock_style = yami_dock_style(dock_ui.style().as_ref());
                     let mut dock_state = std::mem::replace(
                         &mut self.ui_state.dock_state,
                         egui_dock::DockState::new(Vec::new()),
@@ -172,7 +191,7 @@ impl eframe::App for RobsApp {
                         .show_close_buttons(!docks_locked)
                         .show_leaf_close_all_buttons(false)
                         .show_leaf_collapse_buttons(false)
-                        .show_inside(ui, &mut viewer);
+                        .show_inside(&mut dock_ui, &mut viewer);
                     self.ui_state.dock_state = dock_state;
                 });
         }
@@ -191,8 +210,8 @@ impl eframe::App for RobsApp {
         // 5. Floating Dialogs (Settings, Properties, Filters, Advanced Audio, Transform, Importer, About).
         render_dialogs(&ctx, &mut self.runtime, &mut self.ui_state);
 
-        // 6. Schedule smooth 60 FPS repaint for live GPU compositor preview and audio meters.
-        ctx.request_repaint_after(FRAME_REPAINT_INTERVAL);
+        // 6. Request immediate vsync-paced repaint for smooth GPU preview and live audio meters.
+        ctx.request_repaint();
     }
 
     fn on_exit(&mut self) {
@@ -275,5 +294,61 @@ mod tests {
             format_startup_banner(Some(&report)),
             "Auto-migrated OBS Studio settings (2 profile(s), 1 scene collection(s))"
         );
+    }
+
+    #[test]
+    fn bounded_bottom_dock_panel_height_never_grows_across_frames() {
+        let ctx = egui::Context::default();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..egui::RawInput::default()
+        };
+
+        let mut recorded_heights = Vec::new();
+        for _ in 0..12 {
+            let mut panel_h = 0.0_f32;
+            let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+                let resp = egui::Panel::bottom("robs_docks_panel")
+                    .resizable(true)
+                    .default_size(DOCKS_PANEL_DEFAULT_HEIGHT)
+                    .min_size(DOCKS_PANEL_MIN_HEIGHT)
+                    .max_size(DOCKS_PANEL_MAX_HEIGHT)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(BG_BASE)
+                            .inner_margin(egui::Margin::same(2)),
+                    )
+                    .show(ui, |ui| {
+                        let dock_rect = ui.available_rect_before_wrap();
+                        ui.allocate_rect(dock_rect, egui::Sense::hover());
+                        let mut dock_ui = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt("robs_docks_bounded")
+                                .max_rect(dock_rect),
+                        );
+                        dock_ui.set_clip_rect(dock_rect);
+                        // Simulate tall inner dock content attempting to overflow `dock_rect`.
+                        dock_ui.allocate_space(egui::vec2(dock_rect.width(), 400.0));
+                    });
+                panel_h = resp.response.rect.height();
+            });
+            out.textures_delta.clear();
+            recorded_heights.push(panel_h);
+        }
+
+        let first = recorded_heights[0];
+        assert!(
+            (first - DOCKS_PANEL_DEFAULT_HEIGHT).abs() <= 1.0,
+            "expected initial dock height ~{DOCKS_PANEL_DEFAULT_HEIGHT}, got {first}"
+        );
+        for (frame_idx, &h) in recorded_heights.iter().enumerate() {
+            assert!(
+                (h - first).abs() < 0.01,
+                "panel height drifted on frame {frame_idx}: first={first}, current={h}"
+            );
+        }
     }
 }

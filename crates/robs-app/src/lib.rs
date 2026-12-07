@@ -2,7 +2,8 @@
 //! `egui_dock`, and `wgpu`.
 //!
 //! This crate assembles the complete ROBS Studio frontend on top of the 8 core library crates:
-//! - Yami dark theme styling ([`theme`])
+//! - Yami dark theme styling and native OS font loading ([`theme`])
+//! - Pure `egui::Painter` anti-aliased vector icon library ([`icons`])
 //! - Shared UI state and modal dialog routing ([`state`])
 //! - Live backend runtime coordinating `StudioEngine`, GPU compositing, audio metering,
 //!   recording/streaming outputs, and the embedded OBS WebSocket v5 server ([`runtime`])
@@ -20,6 +21,7 @@
 pub mod app;
 pub mod dialogs;
 pub mod docks;
+pub mod icons;
 pub mod menubar;
 pub mod preview;
 pub mod runtime;

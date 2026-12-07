@@ -5,17 +5,18 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::{
-    Align, Button, Color32, CornerRadius, Key, Layout, Popup, PopupCloseBehavior, RichText,
-    ScrollArea, Sense, TextEdit, Vec2,
+    Align, Button, Color32, CornerRadius, Frame, Key, Layout, Margin, Popup, PopupCloseBehavior,
+    RichText, ScrollArea, Sense, TextEdit, Vec2,
 };
 use robs_core::{OrderMove, SceneId, SceneItemId, SourceCaps, SourceId, SourceKind};
 use robs_sources::SourceRegistry;
 
+use crate::icons::{Icon, icon_button, icon_for_source_type, inline_icon_button, paint_icon};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 use crate::theme;
 
-/// Height reserved for the pinned bottom toolbar in the Sources dock.
+/// Fixed height reserved for the pinned bottom toolbar panel in the Sources dock.
 const TOOLBAR_HEIGHT: f32 = 28.0;
 
 /// Horizontal indentation in pixels applied to items nested inside a group.
@@ -255,68 +256,91 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
     let mut action: Option<SourceAction> = None;
     let mut hovered_this_frame: Option<SceneItemId> = None;
 
-    let list_height = (ui.available_height() - TOOLBAR_HEIGHT - 4.0).max(40.0);
-    let scroll_output = ScrollArea::vertical()
-        .id_salt("robs_sources_scroll")
-        .max_height(list_height)
-        .auto_shrink([false, false])
+    // Pinned bottom toolbar: +, -, Properties, Filters, Up, Down.
+    egui::Panel::bottom("robs_sources_toolbar")
+        .exact_size(TOOLBAR_HEIGHT)
+        .resizable(false)
+        .frame(
+            Frame::new()
+                .fill(theme::BG_BASE)
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 0,
+                    top: 4,
+                    bottom: 2,
+                }),
+        )
         .show(ui, |ui| {
-            if rows.is_empty() {
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("No sources in this scene.\nClick '+' below to add one.")
-                            .size(12.0)
-                            .color(theme::TEXT_MUTED),
-                    );
-                });
-                return;
-            }
+            render_bottom_toolbar(ui, &selected_top_level, &mut action);
+        });
 
-            for row in &rows {
-                let is_collapsed = collapsed_groups.contains(&row.item_id);
-                let mut toggle_collapse = false;
-
-                render_source_row(
-                    ui,
-                    row,
-                    show_icons,
-                    is_collapsed,
-                    can_group_selected,
-                    ui_state,
-                    rename_focus_id,
-                    &mut toggle_collapse,
-                    &mut hovered_this_frame,
-                    &mut action,
-                );
-
-                if toggle_collapse {
-                    if is_collapsed {
-                        collapsed_groups.remove(&row.item_id);
-                    } else {
-                        collapsed_groups.insert(row.item_id);
+    // Main scrollable source list filling the exact remaining height without expanding the dock.
+    let scroll_inner_rect = egui::CentralPanel::default()
+        .frame(Frame::NONE)
+        .show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("robs_sources_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if rows.is_empty() {
+                        ui.add_space(12.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("No sources in this scene.\nClick '+' below to add one.")
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        });
+                        return;
                     }
-                }
 
-                if row.is_group && !is_collapsed {
-                    for child in &row.children {
-                        let mut dummy_toggle = false;
+                    for row in &rows {
+                        let is_collapsed = collapsed_groups.contains(&row.item_id);
+                        let mut toggle_collapse = false;
+
                         render_source_row(
                             ui,
-                            child,
+                            row,
                             show_icons,
-                            false,
+                            is_collapsed,
                             can_group_selected,
                             ui_state,
                             rename_focus_id,
-                            &mut dummy_toggle,
+                            &mut toggle_collapse,
                             &mut hovered_this_frame,
                             &mut action,
                         );
+
+                        if toggle_collapse {
+                            if is_collapsed {
+                                collapsed_groups.remove(&row.item_id);
+                            } else {
+                                collapsed_groups.insert(row.item_id);
+                            }
+                        }
+
+                        if row.is_group && !is_collapsed {
+                            for child in &row.children {
+                                let mut dummy_toggle = false;
+                                render_source_row(
+                                    ui,
+                                    child,
+                                    show_icons,
+                                    false,
+                                    can_group_selected,
+                                    ui_state,
+                                    rename_focus_id,
+                                    &mut dummy_toggle,
+                                    &mut hovered_this_frame,
+                                    &mut action,
+                                );
+                            }
+                        }
                     }
-                }
-            }
-        });
+                })
+                .inner_rect
+        })
+        .inner;
 
     ui.data_mut(|d| d.insert_temp(collapsed_id, collapsed_groups));
 
@@ -325,15 +349,10 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
         ui_state.preview.hovered_item = Some(hovered_id);
     } else if ui
         .input(|i| i.pointer.hover_pos())
-        .is_some_and(|pos| scroll_output.inner_rect.contains(pos))
+        .is_some_and(|pos| scroll_inner_rect.contains(pos))
     {
         ui_state.preview.hovered_item = None;
     }
-
-    ui.separator();
-
-    // Pinned bottom toolbar: +, -, Props, Filters, Up, Down
-    render_bottom_toolbar(ui, &selected_top_level, &mut action);
 
     if let Some(act) = action {
         apply_source_action(
@@ -412,33 +431,33 @@ fn render_source_row(
 
         // Collapsible group chevron button.
         if row.is_group {
-            let chevron = if is_collapsed { "▸" } else { "▾" };
-            if ui
-                .add_sized(
-                    Vec2::new(16.0, 20.0),
-                    Button::new(RichText::new(chevron).size(11.0)).frame(false),
-                )
-                .on_hover_text(if is_collapsed {
-                    "Expand Group"
-                } else {
-                    "Collapse Group"
-                })
+            let (chevron_icon, tip) = if is_collapsed {
+                (Icon::ChevronRight, "Expand Group")
+            } else {
+                (Icon::ChevronDown, "Collapse Group")
+            };
+            let chevron_tint = if row.selected {
+                theme::TEXT
+            } else {
+                theme::TEXT_MUTED
+            };
+            if inline_icon_button(ui, Vec2::new(16.0, 20.0), chevron_icon, chevron_tint, tip)
                 .clicked()
             {
                 *toggle_collapse = true;
             }
         }
 
-        // Reserve space for Eye + Lock buttons on the right.
-        let right_controls_width = 46.0;
-        let label_width = (ui.available_width() - right_controls_width).max(36.0);
+        // Reserve space for Eye + Lock buttons on the right without ever overflowing the row.
+        let right_controls_width = 48.0;
+        let label_width = (ui.available_width() - right_controls_width - 2.0).max(16.0);
 
         if is_renaming {
             if let Some((_, ref mut draft)) = ui_state.rename_item_target {
                 let needs_focus =
                     ui.data_mut(|d| d.get_temp::<bool>(rename_focus_id).unwrap_or(false));
                 let resp = ui.add_sized(
-                    Vec2::new(label_width, 20.0),
+                    Vec2::new((label_width - 4.0).max(16.0), 20.0),
                     TextEdit::singleline(draft).id(ui.scope_id().with(("source_rename_edit", row.item_id))),
                 );
                 if needs_focus {
@@ -470,18 +489,26 @@ fn render_source_row(
                 ui.visuals().text_color()
             };
 
-            let display_text = if show_icons {
-                let glyph = source_type_glyph(&row.type_id, row.is_group);
-                format!("{glyph} {}", row.name)
-            } else {
-                row.name.clone()
-            };
-
             let clip_painter = ui.painter_at(label_rect);
+            let mut text_x = label_rect.min.x + 4.0;
+            if show_icons {
+                let icon = if row.is_group {
+                    Icon::GroupFolder
+                } else {
+                    icon_for_source_type(&row.type_id)
+                };
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(label_rect.min.x + 11.0, label_rect.center().y),
+                    Vec2::splat(14.0),
+                );
+                paint_icon(&clip_painter, icon_rect, icon, text_color);
+                text_x = icon_rect.max.x + 6.0;
+            }
+
             clip_painter.text(
-                egui::pos2(label_rect.min.x + 4.0, label_rect.center().y),
+                egui::pos2(text_x, label_rect.center().y),
                 egui::Align2::LEFT_CENTER,
-                display_text,
+                &row.name,
                 egui::FontId::proportional(12.5),
                 text_color,
             );
@@ -507,18 +534,12 @@ fn render_source_row(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
 
-            let (lock_glyph, lock_color, lock_tip) = if row.locked {
-                ("L", theme::YELLOW, "Unlock Source")
+            let (lock_icon, lock_color, lock_tip) = if row.locked {
+                (Icon::LockClosed, theme::YELLOW, "Unlock Source")
             } else {
-                ("·", theme::TEXT_MUTED, "Lock Source")
+                (Icon::LockOpen, theme::TEXT_MUTED, "Lock Source")
             };
-            if ui
-                .add_sized(
-                    Vec2::new(20.0, 20.0),
-                    Button::new(RichText::new(lock_glyph).size(12.0).color(lock_color))
-                        .frame(false),
-                )
-                .on_hover_text(lock_tip)
+            if inline_icon_button(ui, Vec2::new(20.0, 20.0), lock_icon, lock_color, lock_tip)
                 .clicked()
             {
                 *action = Some(SourceAction::ToggleLocked {
@@ -527,9 +548,9 @@ fn render_source_row(
                 });
             }
 
-            let (eye_glyph, eye_color, eye_tip) = if row.visible {
+            let (eye_icon, eye_color, eye_tip) = if row.visible {
                 (
-                    "●",
+                    Icon::EyeOpen,
                     if row.selected {
                         theme::TEXT
                     } else {
@@ -538,15 +559,9 @@ fn render_source_row(
                     "Hide Source",
                 )
             } else {
-                ("○", theme::TEXT_MUTED, "Show Source")
+                (Icon::EyeClosed, theme::TEXT_MUTED, "Show Source")
             };
-            if ui
-                .add_sized(
-                    Vec2::new(20.0, 20.0),
-                    Button::new(RichText::new(eye_glyph).size(12.0).color(eye_color))
-                        .frame(false),
-                )
-                .on_hover_text(eye_tip)
+            if inline_icon_button(ui, Vec2::new(20.0, 20.0), eye_icon, eye_color, eye_tip)
                 .clicked()
             {
                 *action = Some(SourceAction::ToggleVisible {
@@ -656,7 +671,41 @@ fn attach_source_context_menu(
     });
 }
 
-/// Renders the pinned bottom toolbar (`+`, `-`, `Props`, `Filters`, `Up`, `Down`)
+/// Renders one icon-prefixed entry inside the `+` Add Source popup menu.
+fn add_source_menu_item(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    tooltip: Option<&str>,
+) -> egui::Response {
+    let desired = Vec2::new(ui.available_width().max(168.0), 22.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if response.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(3), theme::BUTTON_HOVER);
+        }
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + 12.0, rect.center().y),
+            Vec2::splat(14.0),
+        );
+        paint_icon(painter, icon_rect, icon, theme::TEXT);
+        painter.text(
+            egui::pos2(icon_rect.max.x + 7.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(12.5),
+            theme::TEXT,
+        );
+    }
+    if let Some(tip) = tooltip {
+        response.on_hover_text(tip)
+    } else {
+        response
+    }
+}
+
+/// Renders the pinned bottom toolbar (`+`, `-`, Properties, Filters, Up, Down)
 /// including the `+` Add Source popup menu.
 fn render_bottom_toolbar(
     ui: &mut egui::Ui,
@@ -671,22 +720,17 @@ fn render_bottom_toolbar(
         let icon_btn = Vec2::new(24.0, 22.0);
 
         // '+' Add Source popup button listing all built-in + platform capture sources.
-        let add_btn = ui
-            .add_sized(icon_btn, Button::new("+"))
-            .on_hover_text("Add Source");
+        let add_btn = icon_button(ui, icon_btn, Icon::Plus, theme::TEXT, "Add Source");
 
         let add_popup_id = ui.scope_id().with("robs_add_source_popup");
         Popup::from_toggle_button_response(&add_btn)
             .id(add_popup_id)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                ui.set_min_width(180.0);
+                ui.set_min_width(184.0);
                 for desc in SourceRegistry::descriptors() {
-                    let glyph = source_type_glyph(desc.type_id, false);
-                    let label = format!("{glyph} {}", desc.display_name);
-                    if ui
-                        .button(label)
-                        .on_hover_text(desc.description)
+                    let icon = icon_for_source_type(desc.type_id);
+                    if add_source_menu_item(ui, icon, desc.display_name, Some(desc.description))
                         .clicked()
                     {
                         *action = Some(SourceAction::AddNewSource {
@@ -698,9 +742,8 @@ fn render_bottom_toolbar(
                 }
                 ui.separator();
                 for &(type_id, display_name, _caps) in capture_source_entries() {
-                    let glyph = source_type_glyph(type_id, false);
-                    let label = format!("{glyph} {display_name}");
-                    if ui.button(label).clicked() {
+                    let icon = icon_for_source_type(type_id);
+                    if add_source_menu_item(ui, icon, display_name, None).clicked() {
                         *action = Some(SourceAction::AddNewSource {
                             type_id: type_id.to_owned(),
                             display_name: display_name.to_owned(),
@@ -710,10 +753,20 @@ fn render_bottom_toolbar(
                 }
             });
 
+        let remove_tint = if has_selection {
+            theme::TEXT
+        } else {
+            theme::TEXT_MUTED
+        };
         if ui
             .add_enabled_ui(has_selection, |ui| {
-                ui.add_sized(icon_btn, Button::new("-"))
-                    .on_hover_text("Remove Selected Source(s)")
+                icon_button(
+                    ui,
+                    icon_btn,
+                    Icon::Minus,
+                    remove_tint,
+                    "Remove Selected Source(s)",
+                )
             })
             .inner
             .clicked()
@@ -721,10 +774,22 @@ fn render_bottom_toolbar(
             *action = Some(SourceAction::RemoveSelected);
         }
 
+        let has_primary = primary_selected.is_some();
+        let primary_tint = if has_primary {
+            theme::TEXT
+        } else {
+            theme::TEXT_MUTED
+        };
+
         if ui
-            .add_enabled_ui(primary_selected.is_some(), |ui| {
-                ui.add_sized(Vec2::new(42.0, 22.0), Button::new("Props"))
-                    .on_hover_text("Open Source Properties")
+            .add_enabled_ui(has_primary, |ui| {
+                icon_button(
+                    ui,
+                    icon_btn,
+                    Icon::Gear,
+                    primary_tint,
+                    "Open Source Properties",
+                )
             })
             .inner
             .clicked()
@@ -735,9 +800,14 @@ fn render_bottom_toolbar(
         }
 
         if ui
-            .add_enabled_ui(primary_selected.is_some(), |ui| {
-                ui.add_sized(Vec2::new(46.0, 22.0), Button::new("Filters"))
-                    .on_hover_text("Open Source Filters")
+            .add_enabled_ui(has_primary, |ui| {
+                icon_button(
+                    ui,
+                    icon_btn,
+                    Icon::Filters,
+                    primary_tint,
+                    "Open Source Filters",
+                )
             })
             .inner
             .clicked()
@@ -748,9 +818,8 @@ fn render_bottom_toolbar(
         }
 
         if ui
-            .add_enabled_ui(primary_selected.is_some(), |ui| {
-                ui.add_sized(icon_btn, Button::new("▲"))
-                    .on_hover_text("Move Source Up")
+            .add_enabled_ui(has_primary, |ui| {
+                icon_button(ui, icon_btn, Icon::ArrowUp, primary_tint, "Move Source Up")
             })
             .inner
             .clicked()
@@ -764,9 +833,14 @@ fn render_bottom_toolbar(
         }
 
         if ui
-            .add_enabled_ui(primary_selected.is_some(), |ui| {
-                ui.add_sized(icon_btn, Button::new("▼"))
-                    .on_hover_text("Move Source Down")
+            .add_enabled_ui(has_primary, |ui| {
+                icon_button(
+                    ui,
+                    icon_btn,
+                    Icon::ArrowDown,
+                    primary_tint,
+                    "Move Source Down",
+                )
             })
             .inner
             .clicked()

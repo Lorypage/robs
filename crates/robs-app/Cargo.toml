@@ -25,6 +25,7 @@ eframe.workspace = true
 egui.workspace = true
 egui_dock.workspace = true
 glam.workspace = true
+image.workspace = true
 parking_lot.workspace = true
 rfd.workspace = true
 serde.workspace = true

@@ -8,8 +8,8 @@
 //! - [`filters`]: Source Filters dialog managing all 9 audio DSP filters and all
 //!   10 GPU video/effect filters with live parameter editors.
 //! - [`adv_audio`]: Advanced Audio Properties matrix (volume dB/%, mono, balance,
-//!   sync offset, monitoring, tracks 1–6).
-//! - [`transform`]: Non-modal Edit Transform dialog with 3×3 alignment grids,
+//!   sync offset, monitoring, tracks 1-6).
+//! - [`transform`]: Non-modal Edit Transform dialog with 3x3 alignment grids,
 //!   bounding-box controls, and crop editors.
 //! - [`obs_import`]: Non-destructive Legacy OBS Studio Importer, Add Source name
 //!   prompt modal, and About ROBS dialog.
@@ -23,6 +23,23 @@ pub mod transform;
 
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
+
+/// Minimum exact height in logical points for pinned modal dialog footer bars.
+pub(crate) const DIALOG_FOOTER_MIN_HEIGHT: f32 = 38.0;
+
+/// Computes a deterministic, exact footer bar height for resizable modal dialogs.
+///
+/// Depends solely on the active button text style and padding - never on the parent
+/// window rect - so `egui::Panel::bottom(...).exact_size(...)` stays strictly pinned
+/// to the bottom edge without triggering runaway window auto-growth.
+#[must_use]
+pub(crate) fn dialog_footer_height(ui: &egui::Ui) -> f32 {
+    (ui.text_style_height(&egui::TextStyle::Button)
+        + ui.spacing().button_padding.y * 2.0
+        + 16.0)
+        .ceil()
+        .max(DIALOG_FOOTER_MIN_HEIGHT)
+}
 
 /// Renders all currently open Studio dialog windows onto `ctx`.
 ///
@@ -69,10 +86,32 @@ pub fn render_dialogs(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::state::SettingsTab;
 
     #[test]
     fn settings_tabs_contract_covers_all_nine_pages() {
         assert_eq!(SettingsTab::ALL.len(), 9);
+    }
+
+    #[test]
+    fn dialog_footer_height_is_deterministic_and_bounded() {
+        let ctx = egui::Context::default();
+        let mut h1 = 0.0;
+        let mut h2 = 0.0;
+
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            h1 = dialog_footer_height(ui);
+        });
+        out1.textures_delta.clear();
+        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            h2 = dialog_footer_height(ui);
+        });
+        out2.textures_delta.clear();
+
+        assert!(h1.is_finite());
+        assert!(h1 >= DIALOG_FOOTER_MIN_HEIGHT);
+        assert_eq!(h1, h2);
+        assert_eq!(h1.fract(), 0.0);
     }
 }

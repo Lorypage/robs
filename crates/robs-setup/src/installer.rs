@@ -8,7 +8,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
 use std::process::Command;
 
 use robs_core::{
@@ -34,10 +33,29 @@ pub const ROBS_BINARY_NAME: &str = "robs";
 /// Name of the auto-configured profile written by the setup wizard.
 pub const AUTOCONFIG_PROFILE_NAME: &str = "ROBS_AutoConfig";
 
-/// Windows registry key under `HKCU` for Add/Remove Programs uninstaller registration.
+/// System-wide Windows registry key under `HKLM` for Add/Remove Programs uninstaller registration.
 #[cfg(windows)]
-const WINDOWS_UNINSTALL_REG_KEY: &str =
+const WINDOWS_UNINSTALL_REG_KEY_HKLM: &str =
+    r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ROBS";
+
+/// Per-user Windows registry fallback key under `HKCU` when running without Administrator rights.
+#[cfg(windows)]
+const WINDOWS_UNINSTALL_REG_KEY_HKCU: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\ROBS";
+
+/// Creates a [`Command`] configured to suppress console window creation on Windows
+/// (`CREATE_NO_WINDOW`, `0x0800_0000`), ensuring no CMD console window ever flashes
+/// while running helper tools (`curl.exe`, `gh`, `powershell.exe`, `reg.exe`).
+fn hidden_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 
 /// Hardware-tuned video, audio, and recording settings recommended for the host machine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,14 +235,15 @@ pub fn recommend_hardware_config() -> HardwareRecommendation {
 
 /// Returns the platform-default ROBS installation directory.
 ///
-/// - Windows: `%LOCALAPPDATA%\ROBS`
+/// - Windows: `%ProgramFiles%\ROBS` (typically `C:\Program Files\ROBS`)
 /// - Linux / macOS: `~/.local/bin`
 #[must_use]
 pub fn default_install_dir() -> PathBuf {
     #[cfg(windows)]
     {
-        dirs::data_local_dir()
-            .map(|d| d.join("ROBS"))
+        std::env::var_os("ProgramFiles")
+            .filter(|pf| !pf.is_empty())
+            .map(|pf| PathBuf::from(pf).join("ROBS"))
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\ROBS"))
     }
     #[cfg(not(windows))]
@@ -241,37 +260,75 @@ fn default_recordings_dir() -> Option<PathBuf> {
     dirs::video_dir().or_else(dirs::home_dir)
 }
 
-/// Attempts to locate an adjacent `robs.exe` (Windows) or `robs` (Unix) binary next to the
-/// currently executing `robs-setup` binary.
+/// Default GitHub repository (`owner/repo`) used for auto-downloading release binaries.
+pub const DEFAULT_RELEASE_REPO: &str = "robs-foundation/robs";
+
+/// Returns the GitHub Release asset filename for the current OS and architecture.
+#[must_use]
+pub const fn platform_release_asset_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "robs-windows-x86_64.exe"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "robs-macos-arm64.tar.gz"
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        "robs-linux-x86_64.tar.gz"
+    }
+}
+
+/// Returns the direct GitHub Releases latest-download URL for the current platform.
+#[must_use]
+pub fn latest_release_download_url(repo: &str) -> String {
+    format!(
+        "https://github.com/{repo}/releases/latest/download/{}",
+        platform_release_asset_name()
+    )
+}
+
+/// Attempts to locate an adjacent `robs.exe` / `robs-windows-x86_64.exe` (Windows) or `robs`
+/// (Unix) binary next to the currently executing `robs-setup` binary.
 #[must_use]
 pub fn detect_adjacent_robs_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let parent = exe.parent()?;
-    let candidate = parent.join(ROBS_BINARY_NAME);
-    if candidate.is_file() {
-        Some(candidate)
-    } else {
-        None
+    for name in [ROBS_BINARY_NAME, platform_release_asset_name()] {
+        let candidate = parent.join(name);
+        if candidate.is_file() && !same_filesystem_path(&exe, &candidate) {
+            return Some(candidate);
+        }
     }
+    None
 }
 
 /// Configuration options controlling a ROBS installation run.
 #[derive(Clone, Debug)]
 pub struct InstallOptions {
-    /// Target directory where the `robs` executable and uninstaller script are installed.
+    /// Target directory where the `robs` executable and uninstaller are installed.
     pub install_dir: PathBuf,
     /// Target ROBS configuration directory (`global.toml`, `profiles/`, `scenes/`).
     pub robs_config_dir: PathBuf,
     /// Optional path to the `robs` / `robs.exe` binary to copy into [`Self::install_dir`].
     pub source_binary: Option<PathBuf>,
+    /// Automatically download the latest ROBS release binary from GitHub if no local binary
+    /// is found next to `robs-setup`.
+    pub auto_download: bool,
+    /// GitHub `owner/repo` slug used when [`Self::auto_download`] is enabled.
+    pub release_repo: String,
     /// Create a Start Menu shortcut (Windows) or `.desktop` application entry (Linux).
     pub create_start_menu_shortcut: bool,
     /// Create a Desktop shortcut pointing to ROBS Studio.
     pub create_desktop_shortcut: bool,
-    /// Write an uninstaller script and register Add/Remove Programs entry on Windows.
+    /// Install native uninstaller (`uninstall.exe` on Windows, `uninstall.sh` on Unix)
+    /// and register Add/Remove Programs entry on Windows.
     pub register_uninstaller: bool,
     /// Run 1:1 non-destructive migration from a legacy OBS Studio configuration directory.
     pub migrate_legacy_obs: bool,
+    /// Overwrite previously migrated files in [`Self::robs_config_dir`] during OBS migration.
+    pub overwrite_obs_migration: bool,
     /// Path to the legacy OBS Studio configuration root (`%APPDATA%\obs-studio`, etc.).
     pub obs_config_dir: Option<PathBuf>,
     /// Generate a hardware-tuned `profiles/ROBS_AutoConfig.toml` profile.
@@ -289,10 +346,13 @@ impl Default for InstallOptions {
             install_dir: default_install_dir(),
             robs_config_dir: default_robs_config_dir(),
             source_binary: detect_adjacent_robs_binary(),
+            auto_download: true,
+            release_repo: DEFAULT_RELEASE_REPO.to_owned(),
             create_start_menu_shortcut: true,
             create_desktop_shortcut: true,
             register_uninstaller: true,
             migrate_legacy_obs,
+            overwrite_obs_migration: false,
             obs_config_dir,
             apply_hardware_autoconfig: true,
             dry_run: false,
@@ -300,14 +360,23 @@ impl Default for InstallOptions {
     }
 }
 
+/// Real-time progress snapshot emitted during [`execute_install_with_progress`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstallProgress {
+    /// Normalized completion fraction in `[0.0, 1.0]`.
+    pub fraction: f32,
+    /// Human-readable description of the currently active installation stage.
+    pub status: String,
+}
+
 /// Detailed outcome report produced by [`execute_install`].
 #[derive(Clone, Debug, Default)]
 pub struct InstallReport {
-    /// Path to the installed `robs` executable, if copied (or planned during `--dry-run`).
+    /// Path to the installed `robs` executable, if copied/downloaded (or planned during `--dry-run`).
     pub installed_binary: Option<PathBuf>,
     /// Filesystem paths of all Start Menu / Desktop shortcuts created (or planned).
     pub shortcuts_created: Vec<PathBuf>,
-    /// Path to the generated uninstaller script (`uninstall.cmd` or `uninstall.sh`), if any.
+    /// Path to the installed uninstaller (`uninstall.exe` on Windows, `uninstall.sh` on Unix), if any.
     pub uninstaller_script: Option<PathBuf>,
     /// Report returned by [`ObsMigrator::migrate`] if legacy OBS migration ran.
     pub migration_report: Option<MigrationReport>,
@@ -328,7 +397,7 @@ impl InstallReport {
         if let Some(bin) = &self.installed_binary {
             out.push_str(&format!("Binary:       {}\n", bin.display()));
         } else {
-            out.push_str("Binary:       (not copied — standalone dev mode)\n");
+            out.push_str("Binary:       (not copied - standalone dev mode)\n");
         }
         out.push_str(&format!("Shortcuts:    {}\n", self.shortcuts_created.len()));
         if let Some(uninst) = &self.uninstaller_script {
@@ -363,10 +432,11 @@ impl InstallReport {
 ///
 /// Steps performed:
 /// 1. Creates `install_dir` and `robs_config_dir` (skipped on `dry_run`).
-/// 2. Copies `robs.exe` / `robs` when found (logs a non-fatal warning in standalone dev builds).
-/// 3. Creates Start Menu and Desktop shortcuts, writes `uninstall.cmd` (or `uninstall.sh`),
-///    and registers `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\ROBS` on Windows
-///    (best-effort with warnings on error; never fails the installation).
+/// 2. Copies local `robs.exe` / `robs` when found, or downloads the latest release binary
+///    from GitHub when `auto_download` is enabled.
+/// 3. Creates Start Menu and Desktop shortcuts, installs `uninstall.exe` (Windows) or
+///    `uninstall.sh` (Unix), and registers Add/Remove Programs under `HKLM` (with graceful
+///    `HKCU` fallback if not elevated) on Windows.
 /// 4. Runs [`ObsMigrator::migrate`] non-destructively when `migrate_legacy_obs` is enabled
 ///    and `obs_config_dir` is provided.
 /// 5. Writes `profiles/ROBS_AutoConfig.toml` and initializes `global.toml` (only if not
@@ -377,9 +447,34 @@ impl InstallReport {
 /// Returns an error string if creating target directories, copying the executable, or
 /// writing ROBS configuration files fails.
 pub fn execute_install(opts: &InstallOptions) -> Result<InstallReport, String> {
+    execute_install_with_progress(opts, |_| {})
+}
+
+/// Executes the ROBS installation workflow while reporting real-time [`InstallProgress`]
+/// milestones to `on_progress`.
+///
+/// # Errors
+///
+/// Returns an error string if creating target directories, copying the executable, or
+/// writing ROBS configuration files fails.
+pub fn execute_install_with_progress<F>(
+    opts: &InstallOptions,
+    mut on_progress: F,
+) -> Result<InstallReport, String>
+where
+    F: FnMut(InstallProgress),
+{
+    let mut emit = |fraction: f32, status: &str| {
+        on_progress(InstallProgress {
+            fraction: fraction.clamp(0.0, 1.0),
+            status: status.to_owned(),
+        });
+    };
+
     let mut report = InstallReport::default();
 
     // 1. Create install_dir and robs_config_dir.
+    emit(0.08, "Preparing installation directories...");
     if opts.dry_run {
         report.steps_log.push(format!(
             "[dry-run] Would ensure install directory exists: {}",
@@ -413,10 +508,11 @@ pub fn execute_install(opts: &InstallOptions) -> Result<InstallReport, String> {
         ));
     }
 
-    // 2. Copy robs.exe / robs binary when available.
+    // 2. Copy local robs.exe / robs binary or download latest release from GitHub.
     let target_binary = opts.install_dir.join(ROBS_BINARY_NAME);
     match &opts.source_binary {
         Some(src) if src.is_file() => {
+            emit(0.22, "Installing ROBS Studio application files...");
             if opts.dry_run {
                 report.installed_binary = Some(target_binary.clone());
                 report.steps_log.push(format!(
@@ -447,6 +543,7 @@ pub fn execute_install(opts: &InstallOptions) -> Result<InstallReport, String> {
             }
         }
         Some(src) => {
+            emit(0.22, "Checking ROBS Studio binary...");
             let msg = format!(
                 "Configured source binary '{}' does not exist (standalone dev build); skipped binary copy.",
                 src.display()
@@ -455,10 +552,46 @@ pub fn execute_install(opts: &InstallOptions) -> Result<InstallReport, String> {
             report.warnings.push(msg.clone());
             report.steps_log.push(msg);
         }
+        None if opts.auto_download => {
+            emit(0.22, "Downloading ROBS Studio from GitHub & installing...");
+            let repo = if opts.release_repo.trim().is_empty() {
+                DEFAULT_RELEASE_REPO
+            } else {
+                opts.release_repo.trim()
+            };
+            let url = latest_release_download_url(repo);
+            if opts.dry_run {
+                report.installed_binary = Some(target_binary.clone());
+                report.steps_log.push(format!(
+                    "[dry-run] Would download latest ROBS binary from '{url}' -> '{}'",
+                    target_binary.display()
+                ));
+            } else {
+                match download_latest_robs_binary(repo, &target_binary) {
+                    Ok(source_desc) => {
+                        ensure_executable(&target_binary);
+                        report.installed_binary = Some(target_binary.clone());
+                        report.steps_log.push(format!(
+                            "Downloaded and installed ROBS binary from {source_desc}: {}",
+                            target_binary.display()
+                        ));
+                    }
+                    Err(err) => {
+                        let msg = format!(
+                            "Auto-download of '{ROBS_BINARY_NAME}' from GitHub ({repo}) failed: {err}"
+                        );
+                        warn!("{msg}");
+                        report.warnings.push(msg.clone());
+                        report.steps_log.push(msg);
+                    }
+                }
+            }
+        }
         None => {
+            emit(0.22, "Configuring ROBS Studio workspace...");
             let msg = format!(
                 "No adjacent '{ROBS_BINARY_NAME}' found next to setup executable \
-                 (running standalone dev build); skipped binary copy."
+                 (auto-download disabled); skipped binary installation."
             );
             warn!("{msg}");
             report.warnings.push(msg.clone());
@@ -466,7 +599,8 @@ pub fn execute_install(opts: &InstallOptions) -> Result<InstallReport, String> {
         }
     }
 
-    // 3. Shortcuts, uninstaller script, and platform uninstaller registration.
+    // 3. Shortcuts, native uninstaller, and platform uninstaller registration.
+    emit(0.62, "Creating shortcuts and registering uninstaller...");
     let shortcut_target = report
         .installed_binary
         .clone()
@@ -475,6 +609,7 @@ pub fn execute_install(opts: &InstallOptions) -> Result<InstallReport, String> {
 
     // 4. Non-destructive legacy OBS Studio migration.
     if opts.migrate_legacy_obs {
+        emit(0.78, "Migrating legacy OBS Studio profiles and scenes...");
         if let Some(obs_dir) = &opts.obs_config_dir {
             if opts.dry_run {
                 match inspect_obs_dir(obs_dir) {
@@ -504,7 +639,7 @@ pub fn execute_install(opts: &InstallOptions) -> Result<InstallReport, String> {
                     import_global: true,
                     import_profiles: true,
                     import_collections: true,
-                    overwrite_existing: false,
+                    overwrite_existing: opts.overwrite_obs_migration,
                 };
                 match ObsMigrator::migrate(&mig_opts) {
                     Ok(mig_report) => {
@@ -545,6 +680,7 @@ pub fn execute_install(opts: &InstallOptions) -> Result<InstallReport, String> {
 
     // 5. Hardware Auto-Configuration profile (`profiles/ROBS_AutoConfig.toml`) + optional `global.toml`.
     if opts.apply_hardware_autoconfig {
+        emit(0.90, "Applying hardware auto-configuration profile...");
         let rec = recommend_hardware_config();
         let profile_path = opts
             .robs_config_dir
@@ -609,6 +745,8 @@ pub fn execute_install(opts: &InstallOptions) -> Result<InstallReport, String> {
             .push("Hardware auto-configuration skipped per user options.".to_owned());
     }
 
+    emit(1.0, "Installation complete.");
+
     info!(
         install_dir = %opts.install_dir.display(),
         dry_run = opts.dry_run,
@@ -620,15 +758,16 @@ pub fn execute_install(opts: &InstallOptions) -> Result<InstallReport, String> {
     Ok(report)
 }
 
-/// Removes the installed ROBS binary, shortcuts, uninstaller script, and Windows HKCU
-/// Add/Remove Programs registration while preserving user configuration files in
-/// `%APPDATA%\robs` (or platform equivalent).
+/// Removes the installed ROBS binary, shortcuts, uninstaller binary/script, and Windows
+/// Add/Remove Programs (`HKLM` / `HKCU`) registration while preserving user configuration
+/// files in `%APPDATA%\robs` (or platform equivalent).
 ///
 /// # Errors
 ///
 /// Returns an error string if removing the installed binary fails due to a filesystem error.
 pub fn execute_uninstall(install_dir: &Path) -> Result<Vec<String>, String> {
     let mut log = Vec::new();
+    let current_exe = std::env::current_exe().ok();
 
     // 1. Remove installed binary.
     let bin_path = install_dir.join(ROBS_BINARY_NAME);
@@ -643,18 +782,35 @@ pub fn execute_uninstall(install_dir: &Path) -> Result<Vec<String>, String> {
         ));
     }
 
-    // 2. Remove uninstaller script(s).
-    for script_name in ["uninstall.cmd", "uninstall.sh"] {
-        let script_path = install_dir.join(script_name);
-        if script_path.exists() {
-            match fs::remove_file(&script_path) {
+    // 2. Remove native uninstaller executable and any legacy uninstaller script(s).
+    #[cfg(windows)]
+    let mut self_delete_exe: Option<PathBuf> = None;
+
+    for uninstaller_name in ["uninstall.exe", "uninstall.cmd", "uninstall.sh"] {
+        let uninstaller_path = install_dir.join(uninstaller_name);
+        if uninstaller_path.exists() {
+            let is_running_self = current_exe
+                .as_ref()
+                .is_some_and(|exe| same_filesystem_path(exe, &uninstaller_path));
+            if is_running_self {
+                #[cfg(windows)]
+                {
+                    self_delete_exe = Some(uninstaller_path.clone());
+                }
+                log.push(format!(
+                    "Scheduled removal of running uninstaller: {}",
+                    uninstaller_path.display()
+                ));
+                continue;
+            }
+            match fs::remove_file(&uninstaller_path) {
                 Ok(()) => log.push(format!(
-                    "Removed uninstaller script: {}",
-                    script_path.display()
+                    "Removed uninstaller: {}",
+                    uninstaller_path.display()
                 )),
                 Err(err) => log.push(format!(
                     "Warning: could not remove '{}': {err}",
-                    script_path.display()
+                    uninstaller_path.display()
                 )),
             }
         }
@@ -687,28 +843,53 @@ pub fn execute_uninstall(install_dir: &Path) -> Result<Vec<String>, String> {
         }
     }
 
-    // 5. Remove Windows HKCU Add/Remove Programs uninstall registration.
+    // 5. Remove Windows Add/Remove Programs uninstall registration (both HKLM and HKCU).
     #[cfg(windows)]
     {
-        match Command::new("reg.exe")
-            .args(["delete", WINDOWS_UNINSTALL_REG_KEY, "/f"])
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                log.push(format!(
-                    "Removed Windows uninstall registry entry: {WINDOWS_UNINSTALL_REG_KEY}"
-                ));
+        for key in [WINDOWS_UNINSTALL_REG_KEY_HKLM, WINDOWS_UNINSTALL_REG_KEY_HKCU] {
+            match hidden_command("reg.exe")
+                .args(["delete", key, "/f"])
+                .output()
+            {
+                Ok(output) if output.status.success() => {
+                    log.push(format!("Removed Windows uninstall registry entry: {key}"));
+                }
+                Ok(_) => {
+                    log.push(format!(
+                        "Windows uninstall registry entry not present: {key}"
+                    ));
+                }
+                Err(err) => {
+                    log.push(format!(
+                        "Warning: failed to invoke reg.exe to remove uninstall key '{key}': {err}"
+                    ));
+                }
             }
-            Ok(_) => {
-                log.push(format!(
-                    "Windows uninstall registry entry not present: {WINDOWS_UNINSTALL_REG_KEY}"
-                ));
-            }
-            Err(err) => {
-                log.push(format!(
-                    "Warning: failed to invoke reg.exe to remove uninstall key: {err}"
-                ));
-            }
+        }
+
+        // If uninstall.exe is deleting itself, spawn a hidden delayed cleanup so the
+        // locked binary and now-empty install folder are cleanly removed right after exit.
+        if let Some(exe_path) = self_delete_exe {
+            let script = format!(
+                "Start-Sleep -Milliseconds 700; \
+                 Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue; \
+                 if ((Get-ChildItem -LiteralPath '{}' -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0) {{ \
+                     Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue \
+                 }}",
+                escape_powershell_single_quoted(&exe_path.to_string_lossy()),
+                escape_powershell_single_quoted(&install_dir.to_string_lossy()),
+                escape_powershell_single_quoted(&install_dir.to_string_lossy()),
+            );
+            let _ = hidden_command("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &script,
+                ])
+                .spawn();
         }
     }
 
@@ -767,7 +948,7 @@ fn desktop_shortcut_path() -> Option<PathBuf> {
     }
 }
 
-/// Creates OS shortcuts, writes the uninstaller script, and registers the uninstaller
+/// Creates OS shortcuts, installs the native uninstaller, and registers Add/Remove Programs
 /// (best-effort on Windows registry / PowerShell COM calls so installation never aborts).
 fn setup_platform_integrations(
     opts: &InstallOptions,
@@ -810,62 +991,57 @@ fn setup_platform_integrations(
         }
     }
 
-    // Uninstaller script + Add/Remove Programs registration
+    // Native uninstaller + Add/Remove Programs registration
     #[cfg(windows)]
-    {
-        let uninstall_cmd = opts.install_dir.join("uninstall.cmd");
+    if opts.register_uninstaller {
+        let uninstall_exe = opts.install_dir.join("uninstall.exe");
         if opts.dry_run {
-            report.uninstaller_script = Some(uninstall_cmd.clone());
+            report.uninstaller_script = Some(uninstall_exe.clone());
             report.steps_log.push(format!(
-                "[dry-run] Would write uninstaller script: {}",
-                uninstall_cmd.display()
+                "[dry-run] Would install native uninstaller: {}",
+                uninstall_exe.display()
             ));
-            if opts.register_uninstaller {
-                report.steps_log.push(format!(
-                    "[dry-run] Would register Windows Add/Remove Programs key: {WINDOWS_UNINSTALL_REG_KEY}"
-                ));
-            }
+            report.steps_log.push(format!(
+                "[dry-run] Would register Windows Add/Remove Programs key: {WINDOWS_UNINSTALL_REG_KEY_HKLM}"
+            ));
         } else {
-            match write_windows_uninstaller_script(&uninstall_cmd, &opts.install_dir) {
+            match install_windows_uninstaller_exe(&uninstall_exe) {
                 Ok(()) => {
-                    report.uninstaller_script = Some(uninstall_cmd.clone());
+                    report.uninstaller_script = Some(uninstall_exe.clone());
                     report.steps_log.push(format!(
-                        "Wrote uninstaller script: {}",
-                        uninstall_cmd.display()
+                        "Installed native uninstaller: {}",
+                        uninstall_exe.display()
                     ));
                 }
                 Err(err) => {
                     let msg = format!(
-                        "Failed to write uninstaller script '{}': {err}",
-                        uninstall_cmd.display()
+                        "Failed to install native uninstaller '{}': {err}",
+                        uninstall_exe.display()
                     );
                     warn!("{msg}");
                     report.warnings.push(msg);
                 }
             }
 
-            if opts.register_uninstaller {
-                match register_windows_uninstaller(&opts.install_dir, &uninstall_cmd, target_binary)
-                {
-                    Ok(()) => {
-                        report.steps_log.push(format!(
-                            "Registered Windows Add/Remove Programs entry: {WINDOWS_UNINSTALL_REG_KEY}"
-                        ));
-                    }
-                    Err(err) => {
-                        let msg = format!(
-                            "Could not register Windows Add/Remove Programs entry (non-fatal): {err}"
-                        );
-                        warn!("{msg}");
-                        report.warnings.push(msg);
-                    }
+            match register_windows_uninstaller(&opts.install_dir, &uninstall_exe, target_binary) {
+                Ok(registered_key) => {
+                    report.steps_log.push(format!(
+                        "Registered Windows Add/Remove Programs entry: {registered_key}"
+                    ));
+                }
+                Err(err) => {
+                    let msg = format!(
+                        "Could not register Windows Add/Remove Programs entry (non-fatal): {err}"
+                    );
+                    warn!("{msg}");
+                    report.warnings.push(msg);
                 }
             }
         }
     }
 
     #[cfg(not(windows))]
-    {
+    if opts.register_uninstaller {
         let uninstall_sh = opts.install_dir.join("uninstall.sh");
         if opts.dry_run {
             report.uninstaller_script = Some(uninstall_sh.clone());
@@ -873,7 +1049,7 @@ fn setup_platform_integrations(
                 "[dry-run] Would write uninstaller script: {}",
                 uninstall_sh.display()
             ));
-        } else if opts.register_uninstaller {
+        } else {
             match write_unix_uninstaller_script(&uninstall_sh, &opts.install_dir) {
                 Ok(()) => {
                     report.uninstaller_script = Some(uninstall_sh.clone());
@@ -939,7 +1115,13 @@ fn escape_powershell_single_quoted(value: &str) -> String {
     value.replace('\'', "''")
 }
 
-/// Creates a `.lnk` shortcut on Windows via PowerShell `WScript.Shell` COM automation.
+/// Formats the Windows Add/Remove Programs `UninstallString` for `uninstall_exe`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_windows_uninstall_string(uninstall_exe: &Path) -> String {
+    format!("\"{}\" --uninstall", uninstall_exe.to_string_lossy())
+}
+
+/// Creates a `.lnk` shortcut on Windows via hidden PowerShell `WScript.Shell` COM automation.
 #[cfg(windows)]
 fn create_platform_shortcut(
     link_path: &Path,
@@ -964,7 +1146,7 @@ fn create_platform_shortcut(
          $sc.Save()"
     );
 
-    let output = Command::new("powershell.exe")
+    let output = hidden_command("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -1017,23 +1199,23 @@ fn create_platform_shortcut(
     Ok(())
 }
 
-/// Writes `uninstall.cmd` inside `install_dir` for clean Windows uninstallation.
+/// Copies the currently running `robs-setup.exe` binary into `<install_dir>\uninstall.exe`
+/// so Windows Add/Remove Programs invokes a native console-free executable.
 #[cfg(windows)]
-fn write_windows_uninstaller_script(script_path: &Path, install_dir: &Path) -> Result<(), String> {
-    let dir_str = install_dir.to_string_lossy();
-    let content = format!(
-        "@echo off\r\n\
-         setlocal\r\n\
-         echo Uninstalling ROBS Studio from \"{dir_str}\"...\r\n\
-         if exist \"{dir_str}\\robs.exe\" del /f /q \"{dir_str}\\robs.exe\"\r\n\
-         if exist \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\ROBS Studio.lnk\" del /f /q \"%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\ROBS Studio.lnk\"\r\n\
-         if exist \"%USERPROFILE%\\Desktop\\ROBS Studio.lnk\" del /f /q \"%USERPROFILE%\\Desktop\\ROBS Studio.lnk\"\r\n\
-         reg.exe delete \"{WINDOWS_UNINSTALL_REG_KEY}\" /f >nul 2>&1\r\n\
-         echo User configurations in %%APPDATA%%\\robs were preserved.\r\n\
-         echo ROBS Studio has been uninstalled.\r\n\
-         endlocal\r\n"
-    );
-    fs::write(script_path, content).map_err(|e| e.to_string())
+fn install_windows_uninstaller_exe(uninstall_exe: &Path) -> Result<(), String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("failed to locate current setup executable: {e}"))?;
+    if same_filesystem_path(&current_exe, uninstall_exe) {
+        return Ok(());
+    }
+    fs::copy(&current_exe, uninstall_exe).map_err(|e| {
+        format!(
+            "failed to copy '{}' to '{}': {e}",
+            current_exe.display(),
+            uninstall_exe.display()
+        )
+    })?;
+    Ok(())
 }
 
 /// Writes `uninstall.sh` inside `install_dir` for Unix platforms.
@@ -1054,16 +1236,17 @@ fn write_unix_uninstaller_script(script_path: &Path, install_dir: &Path) -> Resu
     Ok(())
 }
 
-/// Registers `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\ROBS` via `reg.exe`.
+/// Writes the Add/Remove Programs values into a specific Windows registry key via `reg.exe`.
 #[cfg(windows)]
-fn register_windows_uninstaller(
+fn write_windows_uninstall_reg_key(
+    reg_key: &str,
     install_dir: &Path,
-    uninstall_cmd: &Path,
+    uninstall_exe: &Path,
     display_icon: &Path,
 ) -> Result<(), String> {
     let version = env!("CARGO_PKG_VERSION");
     let install_loc = install_dir.to_string_lossy().into_owned();
-    let uninstall_str = format!("cmd.exe /c \"{}\"", uninstall_cmd.to_string_lossy());
+    let uninstall_str = format_windows_uninstall_string(uninstall_exe);
     let icon_str = display_icon.to_string_lossy().into_owned();
 
     let entries: &[(&str, &str, &str)] = &[
@@ -1072,34 +1255,59 @@ fn register_windows_uninstaller(
         ("Publisher", "REG_SZ", "ROBS Contributors"),
         ("InstallLocation", "REG_SZ", &install_loc),
         ("UninstallString", "REG_SZ", &uninstall_str),
+        ("QuietUninstallString", "REG_SZ", &uninstall_str),
         ("DisplayIcon", "REG_SZ", &icon_str),
         ("NoModify", "REG_DWORD", "1"),
         ("NoRepair", "REG_DWORD", "1"),
     ];
 
     for (name, reg_type, data) in entries {
-        let output = Command::new("reg.exe")
+        let output = hidden_command("reg.exe")
             .args([
-                "add",
-                WINDOWS_UNINSTALL_REG_KEY,
-                "/v",
-                name,
-                "/t",
-                reg_type,
-                "/d",
-                data,
-                "/f",
+                "add", reg_key, "/v", name, "/t", reg_type, "/d", data, "/f",
             ])
             .output()
             .map_err(|e| format!("failed to launch reg.exe: {e}"))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(format!("reg.exe failed for {name}: {stderr}"));
+            return Err(format!("reg.exe failed for {name} in {reg_key}: {stderr}"));
         }
     }
 
     Ok(())
+}
+
+/// Registers ROBS Studio in Windows Add/Remove Programs under `HKLM` when elevated,
+/// gracefully falling back to `HKCU` when running without Administrator privileges.
+#[cfg(windows)]
+fn register_windows_uninstaller(
+    install_dir: &Path,
+    uninstall_exe: &Path,
+    display_icon: &Path,
+) -> Result<&'static str, String> {
+    match write_windows_uninstall_reg_key(
+        WINDOWS_UNINSTALL_REG_KEY_HKLM,
+        install_dir,
+        uninstall_exe,
+        display_icon,
+    ) {
+        Ok(()) => Ok(WINDOWS_UNINSTALL_REG_KEY_HKLM),
+        Err(hklm_err) => {
+            warn!(
+                error = %hklm_err,
+                "HKLM uninstall registration failed (likely non-elevated); falling back to HKCU"
+            );
+            write_windows_uninstall_reg_key(
+                WINDOWS_UNINSTALL_REG_KEY_HKCU,
+                install_dir,
+                uninstall_exe,
+                display_icon,
+            )
+            .map(|()| WINDOWS_UNINSTALL_REG_KEY_HKCU)
+            .map_err(|hkcu_err| format!("HKLM failed ({hklm_err}); HKCU fallback failed ({hkcu_err})"))
+        }
+    }
 }
 
 /// Marks a file as executable (`0o755`) on Unix systems; no-op on Windows.
@@ -1116,6 +1324,200 @@ fn ensure_executable(path: &Path) {
 /// Marks a file as executable (no-op on Windows).
 #[cfg(not(unix))]
 fn ensure_executable(_path: &Path) {}
+
+/// Validates that a downloaded executable file looks like a real native binary
+/// (at least 64 KiB and valid PE / ELF / Mach-O header magic).
+fn validate_downloaded_binary(path: &Path) -> Result<(), String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("failed to stat downloaded binary '{}': {e}", path.display()))?;
+    if meta.len() < 64 * 1024 {
+        return Err(format!(
+            "downloaded file '{}' is unexpectedly small ({} bytes)",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let bytes = fs::read(path)
+        .map_err(|e| format!("failed to read downloaded binary '{}': {e}", path.display()))?;
+    let header = &bytes[..bytes.len().min(4)];
+    #[cfg(target_os = "windows")]
+    let valid_magic = header.len() >= 2 && header[0] == b'M' && header[1] == b'Z';
+    #[cfg(target_os = "linux")]
+    let valid_magic = header == [0x7F, b'E', b'L', b'F'];
+    #[cfg(target_os = "macos")]
+    let valid_magic = matches!(
+        header,
+        [0xCF, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCF]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+            | [0xBE, 0xBA, 0xFE, 0xCA]
+    );
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    let valid_magic = true;
+
+    if !valid_magic {
+        return Err(format!(
+            "downloaded file '{}' does not have a valid native executable header",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Downloads the latest ROBS release binary for the current OS from GitHub Releases into
+/// `target_binary`.
+///
+/// Strategy:
+/// 1. Direct HTTPS download via `curl` (`https://github.com/<repo>/releases/latest/download/<asset>`).
+/// 2. Authenticated fallback via GitHub CLI (`gh release download`) for private repositories.
+/// 3. PowerShell `Invoke-WebRequest` fallback on Windows.
+fn download_latest_robs_binary(repo: &str, target_binary: &Path) -> Result<String, String> {
+    let asset = platform_release_asset_name();
+    let url = latest_release_download_url(repo);
+    let staging_dir = target_binary
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".robs-download-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging_dir);
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("failed to create download staging dir: {e}"))?;
+
+    let download_path = staging_dir.join(asset);
+    let mut errors = Vec::new();
+    let mut downloaded_from: Option<String> = None;
+
+    // 1. Try curl (built into Windows 10/11, Linux, and macOS).
+    #[cfg(windows)]
+    let curl_bin = "curl.exe";
+    #[cfg(not(windows))]
+    let curl_bin = "curl";
+
+    match hidden_command(curl_bin)
+        .args(["-fsSL", "--retry", "2", "-o"])
+        .arg(&download_path)
+        .arg(&url)
+        .output()
+    {
+        Ok(out) if out.status.success() && download_path.is_file() => {
+            downloaded_from = Some(format!("GitHub Releases ({url})"));
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            errors.push(format!("curl exited {}: {stderr}", out.status));
+        }
+        Err(err) => {
+            errors.push(format!("curl unavailable: {err}"));
+        }
+    }
+
+    // 2. Fallback to `gh release download` (handles private repositories when signed in).
+    if downloaded_from.is_none() {
+        let _ = fs::remove_file(&download_path);
+        match hidden_command("gh")
+            .args([
+                "release",
+                "download",
+                "--repo",
+                repo,
+                "--pattern",
+                asset,
+                "--dir",
+            ])
+            .arg(&staging_dir)
+            .arg("--clobber")
+            .output()
+        {
+            Ok(out) if out.status.success() && download_path.is_file() => {
+                downloaded_from = Some(format!("GitHub CLI ({repo} latest release)"));
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                errors.push(format!("gh release download failed: {stderr}"));
+            }
+            Err(err) => {
+                errors.push(format!("gh CLI unavailable: {err}"));
+            }
+        }
+    }
+
+    // 3. Windows PowerShell Invoke-WebRequest fallback.
+    #[cfg(windows)]
+    if downloaded_from.is_none() {
+        let _ = fs::remove_file(&download_path);
+        let ps = format!(
+            "$ProgressPreference = 'SilentlyContinue'; \
+             Invoke-WebRequest -UseBasicParsing -Uri '{}' -OutFile '{}'",
+            escape_powershell_single_quoted(&url),
+            escape_powershell_single_quoted(&download_path.to_string_lossy()),
+        );
+        match hidden_command("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &ps,
+            ])
+            .output()
+        {
+            Ok(out) if out.status.success() && download_path.is_file() => {
+                downloaded_from = Some(format!("GitHub Releases ({url})"));
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                errors.push(format!("Invoke-WebRequest failed: {stderr}"));
+            }
+            Err(err) => {
+                errors.push(format!("PowerShell unavailable: {err}"));
+            }
+        }
+    }
+
+    let Some(source_desc) = downloaded_from else {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(errors.join("; "));
+    };
+
+    // Extract archive on Unix or move executable directly on Windows.
+    let extracted_bin = if asset.ends_with(".tar.gz") {
+        let extract_dir = staging_dir.join("extracted");
+        fs::create_dir_all(&extract_dir)
+            .map_err(|e| format!("failed to create extract dir: {e}"))?;
+        let out = hidden_command("tar")
+            .args(["-xzf"])
+            .arg(&download_path)
+            .args(["-C"])
+            .arg(&extract_dir)
+            .output()
+            .map_err(|e| format!("failed to invoke tar: {e}"))?;
+        if !out.status.success() {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(format!(
+                "tar extraction failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        extract_dir.join(ROBS_BINARY_NAME)
+    } else {
+        download_path
+    };
+
+    if let Err(err) = validate_downloaded_binary(&extracted_bin) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    fs::copy(&extracted_bin, target_binary).map_err(|e| {
+        let _ = fs::remove_dir_all(&staging_dir);
+        format!(
+            "failed to install downloaded binary to '{}': {e}",
+            target_binary.display()
+        )
+    })?;
+    let _ = fs::remove_dir_all(&staging_dir);
+    Ok(source_desc)
+}
 
 /// Returns `true` if `a` and `b` refer to the exact same path on disk.
 fn same_filesystem_path(a: &Path, b: &Path) -> bool {
@@ -1139,6 +1541,10 @@ pub struct CliArgs {
     pub obs_dir: Option<PathBuf>,
     /// Disable legacy OBS Studio migration (`--no-migrate`).
     pub no_migrate: bool,
+    /// Overwrite previously migrated ROBS configs during OBS migration (`--overwrite-migration`).
+    pub overwrite_migration: bool,
+    /// Disable automatic GitHub Release download when no local `robs` binary is adjacent (`--no-download`).
+    pub no_download: bool,
     /// Disable creation of Start Menu and Desktop shortcuts (`--no-shortcuts`).
     pub no_shortcuts: bool,
     /// Preview all installation steps without touching disk or registry (`--dry-run`).
@@ -1180,6 +1586,8 @@ impl CliArgs {
             match arg.as_str() {
                 "--silent" => parsed.silent = true,
                 "--no-migrate" => parsed.no_migrate = true,
+                "--overwrite-migration" => parsed.overwrite_migration = true,
+                "--no-download" | "--offline" => parsed.no_download = true,
                 "--no-shortcuts" => parsed.no_shortcuts = true,
                 "--dry-run" => parsed.dry_run = true,
                 "--uninstall" => parsed.uninstall = true,
@@ -1234,6 +1642,12 @@ impl CliArgs {
         if self.no_migrate {
             opts.migrate_legacy_obs = false;
         }
+        if self.overwrite_migration {
+            opts.overwrite_obs_migration = true;
+        }
+        if self.no_download {
+            opts.auto_download = false;
+        }
         if self.no_shortcuts {
             opts.create_start_menu_shortcut = false;
             opts.create_desktop_shortcut = false;
@@ -1246,7 +1660,7 @@ impl CliArgs {
     /// Returns formatted command-line usage documentation for `robs-setup`.
     #[must_use]
     pub const fn usage() -> &'static str {
-        "ROBS Studio Setup — Native Installer, Hardware Auto-Configurator & OBS Migrator\n\
+        "ROBS Studio Setup - Native Installer, Hardware Auto-Configurator & OBS Migrator\n\
          \n\
          USAGE:\n\
              robs-setup [OPTIONS]\n\
@@ -1256,6 +1670,8 @@ impl CliArgs {
              --install-dir <DIR>    Override target installation directory\n\
              --obs-dir <DIR>        Override legacy OBS Studio configuration directory\n\
              --no-migrate           Skip 1:1 non-destructive legacy OBS Studio migration\n\
+             --overwrite-migration  Overwrite existing ROBS files when re-migrating OBS settings\n\
+             --no-download          Disable auto-downloading latest ROBS binary from GitHub\n\
              --no-shortcuts         Skip Start Menu and Desktop shortcut creation\n\
              --dry-run              Preview all installation steps without modifying disk/registry\n\
              --uninstall            Uninstall ROBS binary, shortcuts, and uninstaller entry\n\
@@ -1435,6 +1851,33 @@ mod tests {
     }
 
     #[test]
+    fn default_install_dir_uses_system_program_files_on_windows() {
+        let dir = default_install_dir();
+        #[cfg(windows)]
+        {
+            assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some("ROBS"));
+            let expected_parent = std::env::var_os("ProgramFiles")
+                .filter(|pf| !pf.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+            assert_eq!(dir, expected_parent.join("ROBS"));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(dir.ends_with("bin"));
+        }
+    }
+
+    #[test]
+    fn windows_uninstall_string_quotes_executable_and_appends_flag() {
+        let exe = PathBuf::from(r"C:\Program Files\ROBS\uninstall.exe");
+        assert_eq!(
+            format_windows_uninstall_string(&exe),
+            "\"C:\\Program Files\\ROBS\\uninstall.exe\" --uninstall"
+        );
+    }
+
+    #[test]
     fn cli_args_parsing_and_error_cases() {
         let empty = CliArgs::parse_from(Vec::<String>::new()).expect("empty args");
         assert_eq!(empty, CliArgs::default());
@@ -1445,6 +1888,8 @@ mod tests {
             "/tmp/robs-bin",
             "--obs-dir=/tmp/obs-studio",
             "--no-migrate",
+            "--overwrite-migration",
+            "--no-download",
             "--no-shortcuts",
             "--dry-run",
             "--uninstall",
@@ -1456,6 +1901,8 @@ mod tests {
         assert_eq!(parsed.install_dir, Some(PathBuf::from("/tmp/robs-bin")));
         assert_eq!(parsed.obs_dir, Some(PathBuf::from("/tmp/obs-studio")));
         assert!(parsed.no_migrate);
+        assert!(parsed.overwrite_migration);
+        assert!(parsed.no_download);
         assert!(parsed.no_shortcuts);
         assert!(parsed.dry_run);
         assert!(parsed.uninstall);
@@ -1465,13 +1912,16 @@ mod tests {
         assert_eq!(opts.install_dir, PathBuf::from("/tmp/robs-bin"));
         assert_eq!(opts.obs_config_dir, Some(PathBuf::from("/tmp/obs-studio")));
         assert!(!opts.migrate_legacy_obs);
+        assert!(opts.overwrite_obs_migration);
+        assert!(!opts.auto_download);
         assert!(!opts.create_start_menu_shortcut);
         assert!(!opts.create_desktop_shortcut);
         assert!(opts.dry_run);
 
-        // Short help flag
-        let short_help = CliArgs::parse_from(["-h"]).expect("parse -h");
+        // Short help flag and offline alias
+        let short_help = CliArgs::parse_from(["-h", "--offline"]).expect("parse -h --offline");
         assert!(short_help.help);
+        assert!(short_help.no_download);
 
         // Error cases
         assert!(CliArgs::parse_from(["--install-dir"]).is_err());
@@ -1500,16 +1950,30 @@ mod tests {
             install_dir: install_dir.clone(),
             robs_config_dir: robs_config_dir.clone(),
             source_binary: Some(fake_binary.clone()),
+            auto_download: false,
+            release_repo: DEFAULT_RELEASE_REPO.to_owned(),
             create_start_menu_shortcut: false,
             create_desktop_shortcut: false,
             register_uninstaller: false,
             migrate_legacy_obs: true,
+            overwrite_obs_migration: false,
             obs_config_dir: Some(obs_config_dir.clone()),
             apply_hardware_autoconfig: true,
             dry_run: false,
         };
 
-        let report = execute_install(&opts).expect("execute_install succeeds");
+        let mut progress_events = Vec::new();
+        let report = execute_install_with_progress(&opts, |p| progress_events.push(p))
+            .expect("execute_install succeeds");
+
+        // Verify monotonic progress updates ending at 1.0.
+        assert!(progress_events.len() >= 4);
+        assert!(progress_events.first().unwrap().fraction > 0.0);
+        assert!((progress_events.last().unwrap().fraction - 1.0).abs() < f32::EPSILON);
+        for window in progress_events.windows(2) {
+            assert!(window[0].fraction <= window[1].fraction);
+            assert!(!window[0].status.is_empty());
+        }
 
         // 1. Source OBS directory must have ZERO mutations.
         let obs_after = snapshot_tree(&obs_config_dir);
@@ -1555,7 +2019,10 @@ mod tests {
             load_toml(robs_config_dir.join("profiles/ROBS_AutoConfig.toml"))
                 .expect("load ROBS_AutoConfig.toml");
         assert_eq!(autoconfig_profile.name, AUTOCONFIG_PROFILE_NAME);
-        assert_eq!(autoconfig_profile.simple_output.recording_format, "hybrid_mp4");
+        assert_eq!(
+            autoconfig_profile.simple_output.recording_format,
+            "hybrid_mp4"
+        );
 
         // 5. Formatted summary is non-empty and informative.
         let summary = report.format_summary();
@@ -1587,10 +2054,13 @@ mod tests {
             install_dir,
             robs_config_dir: robs_config_dir.clone(),
             source_binary: None,
+            auto_download: false,
+            release_repo: DEFAULT_RELEASE_REPO.to_owned(),
             create_start_menu_shortcut: false,
             create_desktop_shortcut: false,
             register_uninstaller: false,
             migrate_legacy_obs: false,
+            overwrite_obs_migration: false,
             obs_config_dir: None,
             apply_hardware_autoconfig: true,
             dry_run: false,
@@ -1623,10 +2093,13 @@ mod tests {
             install_dir: install_dir.clone(),
             robs_config_dir: robs_config_dir.clone(),
             source_binary: Some(fake_bin),
+            auto_download: false,
+            release_repo: DEFAULT_RELEASE_REPO.to_owned(),
             create_start_menu_shortcut: true,
             create_desktop_shortcut: true,
             register_uninstaller: true,
             migrate_legacy_obs: true,
+            overwrite_obs_migration: false,
             obs_config_dir: Some(obs_config_dir),
             apply_hardware_autoconfig: true,
             dry_run: true,
@@ -1639,6 +2112,7 @@ mod tests {
             "dry-run must not create robs_config_dir"
         );
         assert!(report.installed_binary.is_some());
+        assert!(report.uninstaller_script.is_some());
         assert!(report.autoconfig_applied.is_some());
         assert!(report.steps_log.iter().all(|s| s.starts_with("[dry-run]")));
 

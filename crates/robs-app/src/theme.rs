@@ -4,7 +4,13 @@
 //! configuring global `egui` visuals, typography, and spacing, and [`yami_dock_style`]
 //! for styling `egui_dock` dock panels, tab bars, and splitters to match OBS Studio.
 
-use egui::{Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, Style, TextStyle, Visuals};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Margin, Stroke,
+    Style, TextStyle, Visuals,
+};
 
 /// Main window and outer dock background (`#1D1F26`).
 pub const BG_WINDOW: Color32 = Color32::from_rgb(0x1D, 0x1F, 0x26);
@@ -84,11 +90,163 @@ const MIN_FONT_SCALE: f32 = 0.5;
 /// Maximum supported UI font scaling multiplier.
 const MAX_FONT_SCALE: f32 = 2.5;
 
-/// Applies the OBS Studio Yami dark theme, spacing, and scaled typography to `ctx`.
+/// Internal `egui::FontDefinitions` key for the native OS proportional UI font.
+const NATIVE_PROPORTIONAL_FONT: &str = "robs_native_proportional";
+
+/// Internal `egui::FontDefinitions` key for the native OS monospace font.
+const NATIVE_MONOSPACE_FONT: &str = "robs_native_monospace";
+
+/// Cached raw font bytes loaded once from the host operating system's font directory.
+struct NativeFontBytes {
+    proportional: Option<Vec<u8>>,
+    monospace: Option<Vec<u8>>,
+}
+
+/// Process-wide cache so native font files are read from disk at most once.
+static NATIVE_FONT_CACHE: OnceLock<NativeFontBytes> = OnceLock::new();
+
+/// Candidate filesystem paths for the host OS's native proportional UI font.
+fn proportional_font_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        &[r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ]
+    }
+}
+
+/// Candidate filesystem paths for the host OS's native monospace font.
+fn monospace_font_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        &[
+            r"C:\Windows\Fonts\consola.ttf",
+            r"C:\Windows\Fonts\cascadiamono.ttf",
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        &["/System/Library/Fonts/Menlo.ttc"]
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        ]
+    }
+}
+
+/// Reads the first existing, non-empty font file from `candidates`.
+fn load_first_existing_font(candidates: &[&str]) -> Option<Vec<u8>> {
+    for path_str in candidates {
+        let path = Path::new(path_str);
+        if let Ok(bytes) = std::fs::read(path) {
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+/// Loads (and caches once per process) the host OS's native proportional and monospace fonts.
+fn native_font_bytes() -> &'static NativeFontBytes {
+    NATIVE_FONT_CACHE.get_or_init(|| NativeFontBytes {
+        proportional: load_first_existing_font(proportional_font_candidates()),
+        monospace: load_first_existing_font(monospace_font_candidates()),
+    })
+}
+
+/// Builds [`FontDefinitions`] placing any available native OS proportional/monospace fonts
+/// at priority index `0` while retaining all of `egui`'s built-in fonts as fallbacks.
+fn build_native_font_definitions(
+    proportional: Option<&[u8]>,
+    monospace: Option<&[u8]>,
+) -> Option<FontDefinitions> {
+    if proportional.is_none() && monospace.is_none() {
+        return None;
+    }
+
+    let mut fonts = FontDefinitions::default();
+
+    if let Some(bytes) = proportional {
+        fonts.font_data.insert(
+            NATIVE_PROPORTIONAL_FONT.to_owned(),
+            Arc::new(FontData::from_owned(bytes.to_vec())),
+        );
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, NATIVE_PROPORTIONAL_FONT.to_owned());
+    }
+
+    if let Some(bytes) = monospace {
+        fonts.font_data.insert(
+            NATIVE_MONOSPACE_FONT.to_owned(),
+            Arc::new(FontData::from_owned(bytes.to_vec())),
+        );
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, NATIVE_MONOSPACE_FONT.to_owned());
+    }
+
+    Some(fonts)
+}
+
+/// Installs native operating-system UI and monospace fonts into `ctx` at most once.
+///
+/// Replaces `egui`'s thin default `Ubuntu-Light` with crisp native fonts (`Segoe UI` +
+/// `Consolas` on Windows, `SFNS`/`Helvetica` + `Menlo` on macOS, `DejaVuSans`/`LiberationSans`
+/// + `DejaVuSansMono` on Linux) while preserving `egui`'s bundled fonts as fallbacks.
+pub fn install_native_fonts(ctx: &egui::Context) {
+    let installed_key = Id::unique("robs_native_fonts_installed");
+    let should_install = ctx.data_mut(|data| {
+        if data.get_temp::<bool>(installed_key).unwrap_or(false) {
+            false
+        } else {
+            data.insert_temp(installed_key, true);
+            true
+        }
+    });
+
+    if !should_install {
+        return;
+    }
+
+    let cached = native_font_bytes();
+    if let Some(fonts) = build_native_font_definitions(
+        cached.proportional.as_deref(),
+        cached.monospace.as_deref(),
+    ) {
+        ctx.set_fonts(fonts);
+    }
+}
+
+/// Applies the OBS Studio Yami dark theme, native OS fonts, spacing, and scaled typography to `ctx`.
 ///
 /// Non-finite `font_scale` values fall back to `1.0`, and finite values are clamped
 /// to `[0.5, 2.5]`.
 pub fn apply_yami_theme(ctx: &egui::Context, font_scale: f32) {
+    install_native_fonts(ctx);
+
     let scale = if font_scale.is_finite() {
         font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE)
     } else {
@@ -347,5 +505,40 @@ mod tests {
         assert_eq!(dock.tab.inactive.text_color, TEXT_MUTED);
         assert_eq!(dock.separator.color_idle, BG_WINDOW);
         assert_eq!(dock.separator.color_hovered, PRIMARY_LIGHT);
+    }
+
+    #[test]
+    fn native_font_definitions_prepend_native_and_preserve_fallbacks() {
+        assert!(build_native_font_definitions(None, None).is_none());
+
+        let defs = build_native_font_definitions(Some(b"fake-prop"), Some(b"fake-mono"))
+            .expect("should build definitions when font bytes exist");
+
+        let prop_family = &defs.families[&FontFamily::Proportional];
+        assert_eq!(prop_family[0], NATIVE_PROPORTIONAL_FONT);
+        assert!(
+            prop_family.len() > 1,
+            "default egui fallback fonts must remain after native proportional font"
+        );
+
+        let mono_family = &defs.families[&FontFamily::Monospace];
+        assert_eq!(mono_family[0], NATIVE_MONOSPACE_FONT);
+        assert!(
+            mono_family.len() > 1,
+            "default egui fallback fonts must remain after native monospace font"
+        );
+    }
+
+    #[test]
+    fn install_native_fonts_is_idempotent_per_context() {
+        let ctx = egui::Context::default();
+        install_native_fonts(&ctx);
+        install_native_fonts(&ctx);
+
+        let installed = ctx.data(|d| {
+            d.get_temp::<bool>(Id::unique("robs_native_fonts_installed"))
+                .unwrap_or(false)
+        });
+        assert!(installed);
     }
 }

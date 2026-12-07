@@ -1,14 +1,18 @@
 //! OBS-compatible Scenes dock supporting List Mode, Grid Mode, inline rename,
 //! context menu actions, and scene reordering.
 
-use egui::{Align, Button, Color32, CornerRadius, Key, Layout, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2};
+use egui::{
+    Align, Button, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea, Sense,
+    Stroke, StrokeKind, TextEdit, Vec2,
+};
 use robs_core::SceneId;
 
+use crate::icons::{Icon, icon_button};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 use crate::theme;
 
-/// Height reserved for the pinned bottom toolbar in the Scenes dock.
+/// Fixed height reserved for the pinned bottom toolbar panel in the Scenes dock.
 const TOOLBAR_HEIGHT: f32 = 28.0;
 
 /// Minimum width per tile when laying out scenes in Grid Mode.
@@ -99,110 +103,134 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
     let rename_focus_id = ui.scope_id().with("scene_inline_rename_needs_focus");
     let mut action: Option<SceneAction> = None;
 
-    let list_height = (ui.available_height() - TOOLBAR_HEIGHT - 4.0).max(40.0);
-
-    ScrollArea::vertical()
-        .id_salt("robs_scenes_scroll")
-        .max_height(list_height)
-        .auto_shrink([false, false])
+    // Pinned bottom toolbar: +, -, Up, Down, List/Grid toggle.
+    egui::Panel::bottom("robs_scenes_toolbar")
+        .exact_size(TOOLBAR_HEIGHT)
+        .resizable(false)
+        .frame(
+            Frame::new()
+                .fill(theme::BG_BASE)
+                .inner_margin(Margin {
+                    left: 0,
+                    right: 0,
+                    top: 4,
+                    bottom: 2,
+                }),
+        )
         .show(ui, |ui| {
-            if snap.grid_mode {
-                render_grid_mode(
-                    ui,
-                    &snap,
-                    active_scene_id,
-                    ui_state,
-                    rename_focus_id,
-                    &mut action,
-                );
-            } else {
-                render_list_mode(
-                    ui,
-                    &snap,
-                    active_scene_id,
-                    ui_state,
-                    rename_focus_id,
-                    &mut action,
-                );
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let btn_size = Vec2::new(24.0, 22.0);
+
+                if icon_button(ui, btn_size, Icon::Plus, theme::TEXT, "Add Scene").clicked() {
+                    action = Some(SceneAction::Create);
+                }
+
+                let can_remove = active_scene_id.is_some() && snap.scenes.len() > 1;
+                let remove_tint = if can_remove {
+                    theme::TEXT
+                } else {
+                    theme::TEXT_MUTED
+                };
+                if ui
+                    .add_enabled_ui(can_remove, |ui| {
+                        icon_button(
+                            ui,
+                            btn_size,
+                            Icon::Minus,
+                            remove_tint,
+                            "Remove Selected Scene",
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    if let Some(id) = active_scene_id {
+                        action = Some(SceneAction::Remove(id));
+                    }
+                }
+
+                let active_idx = active_scene_id
+                    .and_then(|id| snap.scenes.iter().position(|(sid, _)| *sid == id));
+
+                let can_up = active_idx.is_some_and(|idx| idx > 0);
+                let up_tint = if can_up {
+                    theme::TEXT
+                } else {
+                    theme::TEXT_MUTED
+                };
+                if ui
+                    .add_enabled_ui(can_up, |ui| {
+                        icon_button(ui, btn_size, Icon::ArrowUp, up_tint, "Move Scene Up")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    if let Some(id) = active_scene_id {
+                        action = Some(SceneAction::MoveUp(id));
+                    }
+                }
+
+                let can_down = active_idx.is_some_and(|idx| idx + 1 < snap.scenes.len());
+                let down_tint = if can_down {
+                    theme::TEXT
+                } else {
+                    theme::TEXT_MUTED
+                };
+                if ui
+                    .add_enabled_ui(can_down, |ui| {
+                        icon_button(ui, btn_size, Icon::ArrowDown, down_tint, "Move Scene Down")
+                    })
+                    .inner
+                    .clicked()
+                {
+                    if let Some(id) = active_scene_id {
+                        action = Some(SceneAction::MoveDown(id));
+                    }
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (mode_icon, mode_tip) = if snap.grid_mode {
+                        (Icon::List, "Switch to List Mode")
+                    } else {
+                        (Icon::Grid, "Switch to Grid Mode")
+                    };
+                    if icon_button(ui, btn_size, mode_icon, theme::TEXT, mode_tip).clicked() {
+                        action = Some(SceneAction::ToggleGridMode);
+                    }
+                });
+            });
         });
 
-    ui.separator();
-
-    // Bottom toolbar: +, -, Up, Down, List/Grid toggle
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let btn_size = Vec2::new(24.0, 22.0);
-
-        if ui
-            .add_sized(btn_size, Button::new("+"))
-            .on_hover_text("Add Scene")
-            .clicked()
-        {
-            action = Some(SceneAction::Create);
-        }
-
-        let can_remove = active_scene_id.is_some() && snap.scenes.len() > 1;
-        if ui
-            .add_enabled_ui(can_remove, |ui| {
-                ui.add_sized(btn_size, Button::new("-"))
-                    .on_hover_text("Remove Selected Scene")
-            })
-            .inner
-            .clicked()
-        {
-            if let Some(id) = active_scene_id {
-                action = Some(SceneAction::Remove(id));
-            }
-        }
-
-        let active_idx = active_scene_id
-            .and_then(|id| snap.scenes.iter().position(|(sid, _)| *sid == id));
-
-        let can_up = active_idx.is_some_and(|idx| idx > 0);
-        if ui
-            .add_enabled_ui(can_up, |ui| {
-                ui.add_sized(btn_size, Button::new("▲"))
-                    .on_hover_text("Move Scene Up")
-            })
-            .inner
-            .clicked()
-        {
-            if let Some(id) = active_scene_id {
-                action = Some(SceneAction::MoveUp(id));
-            }
-        }
-
-        let can_down = active_idx.is_some_and(|idx| idx + 1 < snap.scenes.len());
-        if ui
-            .add_enabled_ui(can_down, |ui| {
-                ui.add_sized(btn_size, Button::new("▼"))
-                    .on_hover_text("Move Scene Down")
-            })
-            .inner
-            .clicked()
-        {
-            if let Some(id) = active_scene_id {
-                action = Some(SceneAction::MoveDown(id));
-            }
-        }
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let mode_label = if snap.grid_mode { "List" } else { "Grid" };
-            let mode_tip = if snap.grid_mode {
-                "Switch to List Mode"
-            } else {
-                "Switch to Grid Mode"
-            };
-            if ui
-                .add_sized(Vec2::new(40.0, 22.0), Button::new(mode_label))
-                .on_hover_text(mode_tip)
-                .clicked()
-            {
-                action = Some(SceneAction::ToggleGridMode);
-            }
+    // Main scrollable scene list/grid filling the exact remaining height without expanding the dock.
+    egui::CentralPanel::default()
+        .frame(Frame::NONE)
+        .show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("robs_scenes_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if snap.grid_mode {
+                        render_grid_mode(
+                            ui,
+                            &snap,
+                            active_scene_id,
+                            ui_state,
+                            rename_focus_id,
+                            &mut action,
+                        );
+                    } else {
+                        render_list_mode(
+                            ui,
+                            &snap,
+                            active_scene_id,
+                            ui_state,
+                            rename_focus_id,
+                            &mut action,
+                        );
+                    }
+                });
         });
-    });
 
     if let Some(act) = action {
         apply_scene_action(ui, runtime, ui_state, rename_focus_id, act);
@@ -232,7 +260,7 @@ fn render_list_mode(
             continue;
         }
 
-        let desired_size = Vec2::new(ui.available_width(), 24.0);
+        let desired_size = Vec2::new((ui.available_width() - 2.0).max(40.0), 24.0);
         let (rect, response) = ui.allocate_exact_size(desired_size, Sense::click());
 
         let bg = if is_active {
@@ -296,11 +324,11 @@ fn render_grid_mode(
     action: &mut Option<SceneAction>,
 ) {
     let scene_count = snap.scenes.len();
-    let cols = grid_column_count(ui.available_width());
+    let avail_w = (ui.available_width() - 2.0).max(48.0);
+    let cols = grid_column_count(avail_w);
     let spacing = ui.spacing().item_spacing.x;
     let tile_width =
-        ((ui.available_width() - spacing * (cols.saturating_sub(1) as f32)) / cols as f32)
-            .max(64.0);
+        ((avail_w - spacing * (cols.saturating_sub(1) as f32)) / cols as f32).max(24.0);
     let tile_height = 34.0;
 
     for row_start in (0..scene_count).step_by(cols) {
@@ -386,7 +414,7 @@ fn render_inline_rename_editor(
 
     let resp = ui.add(
         TextEdit::singleline(draft)
-            .desired_width(ui.available_width())
+            .desired_width((ui.available_width() - 8.0).max(32.0))
             .id(ui.scope_id().with(("scene_rename_edit", scene_id))),
     );
 

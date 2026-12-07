@@ -2,14 +2,16 @@
 //! `robs-sources`, `robs-capture`, `robs-media`, `robs-websocket`, and `robs-migrate`
 //! into a unified desktop runtime loop for `robs-app`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use glam::Vec2;
-use parking_lot::RwLock;
+use parking_lot::{Condvar, Mutex, RwLock};
 use robs_audio::filters::{
     CompressorConfig, CompressorFilter, DetectorMode, ExpanderConfig, ExpanderFilter, GainConfig,
     GainFilter, InvertPolarityFilter, LimiterConfig, LimiterFilter, NoiseGateConfig,
@@ -26,8 +28,8 @@ use robs_capture::{
 };
 use robs_core::{
     BoundsType, EngineEvent, FilterRecord, FontDesc, FrameStatsTracker, GlobalConfig, OutputMode,
-    ProfileConfig, Settings, SourceAudioSettings, SourceCaps, SourceId, SourceKind, StudioEngine,
-    Transform2D, load_toml, save_toml_atomic,
+    ProfileConfig, SceneItem, Settings, SourceAudioSettings, SourceCaps, SourceId, SourceKind,
+    StudioEngine, Transform2D, load_toml, save_toml_atomic,
 };
 use robs_gpu::{GpuContext, SceneCompositor};
 use robs_media::{
@@ -50,8 +52,165 @@ const MAC_TO_UNIX_EPOCH_SECS: u64 = 2_082_844_800;
 /// Interval between system CPU/RAM telemetry refreshes.
 const SYSINFO_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Sleep duration between background video capture polls (~120 Hz max capture cadence).
+const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(8);
+
 /// Maximum number of 1024-sample audio mix quanta executed in a single UI frame.
 const MAX_AUDIO_QUANTA_PER_FRAME: usize = 4;
+
+/// Background capture worker wrapping a [`VideoCaptureSession`] so OS frame acquisition
+/// and pixel-format conversion to premultiplied RGBA8 never block the UI thread.
+struct AsyncVideoCapture {
+    latest_frame: Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AsyncVideoCapture {
+    /// Spawns a named background thread (`"robs-capture-worker"`) owning `session`.
+    ///
+    /// Captured frames are converted to premultiplied RGBA8 off the UI thread and written
+    /// into a single-slot mailbox (overwriting any unread frame so latency never accumulates).
+    fn new(mut session: Box<dyn VideoCaptureSession>) -> Self {
+        let latest_frame = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let latest_clone = Arc::clone(&latest_frame);
+        let stop_clone = Arc::clone(&stop);
+
+        let worker = thread::Builder::new()
+            .name("robs-capture-worker".to_owned())
+            .spawn(move || {
+                while !stop_clone.load(Ordering::Relaxed) {
+                    if let Ok(Some(captured)) = session.try_next_frame() {
+                        if captured.width > 0 && captured.height > 0 {
+                            let rgba = captured.to_premultiplied_rgba8();
+                            let expected = (captured.width as usize)
+                                .saturating_mul(captured.height as usize)
+                                .saturating_mul(4);
+                            if rgba.len() == expected {
+                                // Drop any overwritten frame buffer outside the mutex lock
+                                // to keep UI-thread `try_lock()` contention near zero.
+                                let _dropped = {
+                                    let mut slot = latest_clone.lock();
+                                    slot.replace((captured.width, captured.height, rgba))
+                                };
+                            }
+                        }
+                    }
+                    if !stop_clone.load(Ordering::Relaxed) {
+                        thread::sleep(CAPTURE_POLL_INTERVAL);
+                    }
+                }
+            });
+
+        let worker = match worker {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                warn!(error = %err, "failed to spawn robs-capture-worker thread");
+                None
+            }
+        };
+
+        Self {
+            latest_frame,
+            stop,
+            worker,
+        }
+    }
+
+    /// Non-blocking take of the newest premultiplied RGBA8 frame `(width, height, rgba)`.
+    ///
+    /// Uses `try_lock()` so the UI thread never blocks waiting for the capture worker.
+    fn try_take_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+        self.latest_frame.try_lock()?.take()
+    }
+}
+
+impl Drop for AsyncVideoCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Lightweight background monitor polling process CPU usage (%) and resident memory (MiB)
+/// via `sysinfo` every [`SYSINFO_POLL_INTERVAL`] without stalling the UI thread.
+struct AsyncSysinfoMonitor {
+    metrics: Arc<Mutex<(f32, f64)>>,
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<()>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AsyncSysinfoMonitor {
+    /// Spawns the `"robs-sysinfo-worker"` background thread.
+    fn spawn() -> Self {
+        let metrics = Arc::new(Mutex::new((0.0_f32, 0.0_f64)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
+
+        let metrics_clone = Arc::clone(&metrics);
+        let stop_clone = Arc::clone(&stop);
+        let wake_clone = Arc::clone(&wake);
+
+        let worker = thread::Builder::new()
+            .name("robs-sysinfo-worker".to_owned())
+            .spawn(move || {
+                let mut sys = System::new();
+                while !stop_clone.load(Ordering::SeqCst) {
+                    let sample = poll_system_metrics(&mut sys);
+                    *metrics_clone.lock() = sample;
+
+                    let mut guard = wake_clone.0.lock();
+                    if stop_clone.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = wake_clone.1.wait_for(&mut guard, SYSINFO_POLL_INTERVAL);
+                }
+            });
+
+        let worker = match worker {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                warn!(error = %err, "failed to spawn robs-sysinfo-worker thread");
+                None
+            }
+        };
+
+        Self {
+            metrics,
+            stop,
+            wake,
+            worker,
+        }
+    }
+
+    /// Non-blocking read of the latest `(cpu_usage_percent, memory_usage_mb)` sample.
+    fn try_read(&self) -> Option<(f32, f64)> {
+        self.metrics.try_lock().map(|guard| *guard)
+    }
+
+    /// Signals the background worker to wake and exit cleanly, joining its thread.
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        {
+            let _guard = self.wake.0.lock();
+            self.wake.1.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AsyncSysinfoMonitor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 
 /// Active video encoder backend used for local recording and the replay buffer.
 enum ActiveVideoEncoder {
@@ -135,7 +294,7 @@ pub struct StudioRuntime {
     pub auto_migrated_report: Option<MigrationReport>,
 
     capture_backend: Box<dyn CaptureBackend>,
-    video_captures: HashMap<SourceId, Box<dyn VideoCaptureSession>>,
+    video_captures: HashMap<SourceId, AsyncVideoCapture>,
     video_capture_gen: HashMap<SourceId, u64>,
     audio_captures: HashMap<SourceId, Box<dyn AudioCaptureSession>>,
     recording_session: Option<RecordingSession>,
@@ -149,8 +308,7 @@ pub struct StudioRuntime {
     streaming_timer: MonotonicTimer,
     recording_timer: MonotonicTimer,
     frame_stats: FrameStatsTracker,
-    sys: System,
-    last_sysinfo_poll: Instant,
+    sysinfo_monitor: AsyncSysinfoMonitor,
     elapsed_sec: f32,
     tokio_rt: tokio::runtime::Runtime,
     ws_handle: Option<WebSocketServerHandle>,
@@ -259,10 +417,7 @@ impl StudioRuntime {
             streaming_timer: MonotonicTimer::new(),
             recording_timer: MonotonicTimer::new(),
             frame_stats: FrameStatsTracker::new(),
-            sys: System::new(),
-            last_sysinfo_poll: Instant::now()
-                .checked_sub(SYSINFO_POLL_INTERVAL)
-                .unwrap_or_else(Instant::now),
+            sysinfo_monitor: AsyncSysinfoMonitor::spawn(),
             elapsed_sec: 0.0,
             tokio_rt,
             ws_handle: None,
@@ -363,67 +518,77 @@ impl StudioRuntime {
         // 0. Ensure GPU targets track any resolution changes made in Settings -> Video.
         self.sync_compositor_dimensions(render_state);
 
-        // 1. Tick built-in SourceRuntimes, upload dirty RGBA frames, and push source audio.
+        // 1. Collect sources referenced by visible items in the active Program scene,
+        //    Preview scene (when Studio Mode is enabled), and active Transition scenes.
+        let active_video_sources = {
+            let eng = self.engine.read();
+            collect_active_video_sources(&eng)
+        };
+
+        // 2. Tick built-in SourceRuntimes: always tick & drain audio sources, while only
+        //    ticking and uploading video frames for sources visible in active scenes.
         let mut dim_updates: Vec<(SourceId, u32, u32)> = Vec::new();
         for (&id, runtime) in &mut self.source_runtimes {
+            let is_active_video = active_video_sources.contains(&id);
+            let has_audio = runtime.caps().contains(SourceCaps::AUDIO);
+
+            if !is_active_video && !has_audio {
+                continue;
+            }
+
             runtime.tick(dt);
-            if let Some(frame) = runtime.video_frame() {
-                if frame.is_valid() {
-                    dim_updates.push((id, frame.width, frame.height));
-                    if let Some(compositor) = &mut self.compositor {
-                        if let Err(err) = compositor.upload_source_rgba(
-                            id,
-                            frame.width,
-                            frame.height,
-                            frame.generation,
-                            &frame.data,
-                        ) {
-                            debug!(?id, error = %err, "source RGBA upload skipped");
-                        }
-                    }
-                }
-            }
-            for pkt in runtime.drain_audio() {
-                if pkt.is_valid() && pkt.frames > 0 {
-                    let audio_frame = AudioFrame {
-                        planes: pkt.planes,
-                        frames: pkt.frames,
-                        sample_rate: pkt.sample_rate,
-                        layout: pkt.layout,
-                        timestamp_ns: pkt.timestamp_ns,
-                    };
-                    self.audio_mixer.push_source_audio(id, &audio_frame);
-                }
-            }
-        }
 
-        // 2. Poll active video capture sessions and upload fresh RGBA frames.
-        for (&id, session) in &mut self.video_captures {
-            if let Ok(Some(captured)) = session.try_next_frame() {
-                if captured.width > 0 && captured.height > 0 {
-                    let rgba = captured.to_premultiplied_rgba8();
-                    let expected = (captured.width as usize)
-                        .saturating_mul(captured.height as usize)
-                        .saturating_mul(4);
-                    if rgba.len() == expected {
-                        dim_updates.push((id, captured.width, captured.height));
-                        let gen_slot = self.video_capture_gen.entry(id).or_insert(0);
-                        *gen_slot = gen_slot.wrapping_add(1).max(1);
+            if is_active_video {
+                if let Some(frame) = runtime.video_frame() {
+                    if frame.is_valid() {
+                        dim_updates.push((id, frame.width, frame.height));
                         if let Some(compositor) = &mut self.compositor {
-                            let _ = compositor.upload_source_rgba(
+                            if let Err(err) = compositor.upload_source_rgba(
                                 id,
-                                captured.width,
-                                captured.height,
-                                *gen_slot,
-                                &rgba,
-                            );
+                                frame.width,
+                                frame.height,
+                                frame.generation,
+                                &frame.data,
+                            ) {
+                                debug!(?id, error = %err, "source RGBA upload skipped");
+                            }
                         }
+                    }
+                }
+            }
+
+            if has_audio {
+                for pkt in runtime.drain_audio() {
+                    if pkt.is_valid() && pkt.frames > 0 {
+                        let audio_frame = AudioFrame {
+                            planes: pkt.planes,
+                            frames: pkt.frames,
+                            sample_rate: pkt.sample_rate,
+                            layout: pkt.layout,
+                            timestamp_ns: pkt.timestamp_ns,
+                        };
+                        self.audio_mixer.push_source_audio(id, &audio_frame);
                     }
                 }
             }
         }
 
-        // 3. Poll active audio capture sessions and push captured chunks into AudioMixer.
+        // 3. Drain latest off-thread captured RGBA frames ONLY for active video sources.
+        for (&id, capture) in &self.video_captures {
+            if !active_video_sources.contains(&id) {
+                continue;
+            }
+            if let Some((width, height, rgba)) = capture.try_take_frame() {
+                dim_updates.push((id, width, height));
+                let gen_slot = self.video_capture_gen.entry(id).or_insert(0);
+                *gen_slot = gen_slot.wrapping_add(1).max(1);
+                if let Some(compositor) = &mut self.compositor {
+                    let _ = compositor.upload_source_rgba(id, width, height, *gen_slot, &rgba);
+                }
+            }
+        }
+
+        // 4. Poll active audio capture sessions and push captured chunks into AudioMixer.
         let mut capture_chunks: Vec<CapturedAudioChunk> = Vec::new();
         for (&id, session) in &mut self.audio_captures {
             capture_chunks.clear();
@@ -443,7 +608,7 @@ impl StudioRuntime {
             }
         }
 
-        // 4. Sync source dimensions and advance active scene transitions inside StudioEngine.
+        // 5. Sync source dimensions and advance active scene transitions inside StudioEngine.
         let (recording_active, recording_paused, streaming_active, replay_active, target_interval_ns) = {
             let mut eng = self.engine.write();
             for (id, w, h) in dim_updates {
@@ -464,7 +629,7 @@ impl StudioRuntime {
             )
         };
 
-        // 5. Render GPU compositor frame (Preview, Program, and scaled Output when active).
+        // 6. Render GPU compositor frame (Preview, Program, and scaled Output when active).
         let needs_output_pipeline =
             (recording_active && !recording_paused) || streaming_active || replay_active;
         if let Some(compositor) = &mut self.compositor {
@@ -475,7 +640,7 @@ impl StudioRuntime {
             }
         }
 
-        // 6. Advance AudioMixer in 1024-sample quanta and encode audio when outputs are active.
+        // 7. Advance AudioMixer in 1024-sample quanta and encode audio when outputs are active.
         let sample_rate = self.audio_mixer.info().sample_rate.max(1);
         let quantum_sec = AUDIO_FRAME_SIZE as f64 / f64::from(sample_rate);
         self.audio_tick_accum_sec += f64::from(dt);
@@ -509,7 +674,7 @@ impl StudioRuntime {
             self.audio_mixer.tick_idle_meters(dt);
         }
 
-        // 7. Encode video frame for active recording and/or replay buffer.
+        // 8. Encode video frame for active recording and/or replay buffer.
         if need_encoded_packets {
             self.encode_and_dispatch_video_frame(
                 recording_active && !recording_paused,
@@ -518,7 +683,7 @@ impl StudioRuntime {
         }
         self.replay_buffer_bytes = self.replay_buffer.total_bytes();
 
-        // 8. Update FrameStatsTracker and TelemetrySnapshot (plus CPU/RAM every 2s).
+        // 9. Update FrameStatsTracker and TelemetrySnapshot using non-blocking sysinfo cache.
         let work_time_ns = frame_start
             .elapsed()
             .as_nanos()
@@ -527,14 +692,7 @@ impl StudioRuntime {
         self.frame_stats
             .record_frame(work_time_ns, frame_delta_ns, target_interval_ns);
 
-        let poll_sys = self.last_sysinfo_poll.elapsed() >= SYSINFO_POLL_INTERVAL;
-        let (cpu_pct, mem_mb) = if poll_sys {
-            self.last_sysinfo_poll = Instant::now();
-            Some(self.poll_system_metrics())
-        } else {
-            None
-        }
-        .unzip();
+        let sys_metrics = self.sysinfo_monitor.try_read();
 
         let rec_stats = self.recording_session.as_ref().map(RecordingSession::stats);
         let stream_elapsed_secs = self.streaming_timer.elapsed().as_secs();
@@ -544,10 +702,8 @@ impl StudioRuntime {
             eng.telemetry.target_fps = eng.profile.video.fps();
             self.frame_stats.apply_to_snapshot(&mut eng.telemetry);
 
-            if let Some(cpu) = cpu_pct {
+            if let Some((cpu, mem)) = sys_metrics {
                 eng.telemetry.cpu_usage_percent = cpu;
-            }
-            if let Some(mem) = mem_mb {
                 eng.telemetry.memory_usage_mb = mem;
             }
 
@@ -1306,6 +1462,7 @@ impl StudioRuntime {
         }
         self.video_captures.clear();
         self.audio_captures.clear();
+        self.sysinfo_monitor.stop();
         self.replay_buffer.clear();
         self.replay_buffer_bytes = 0;
 
@@ -1407,7 +1564,8 @@ impl StudioRuntime {
                 };
                 match self.capture_backend.open_display(cfg) {
                     Ok(session) => {
-                        self.video_captures.insert(id, session);
+                        self.video_captures
+                            .insert(id, AsyncVideoCapture::new(session));
                     }
                     Err(err) => {
                         warn!(?id, error = %err, "failed to open display capture session");
@@ -1440,7 +1598,8 @@ impl StudioRuntime {
                 };
                 match self.capture_backend.open_window(cfg) {
                     Ok(session) => {
-                        self.video_captures.insert(id, session);
+                        self.video_captures
+                            .insert(id, AsyncVideoCapture::new(session));
                     }
                     Err(err) => {
                         warn!(?id, error = %err, "failed to open window capture session");
@@ -1754,27 +1913,73 @@ impl StudioRuntime {
             split_max_duration_secs,
         }
     }
+}
 
-    /// Refreshes process CPU usage (%) and resident memory usage (MiB) via `sysinfo`.
-    fn poll_system_metrics(&mut self) -> (f32, f64) {
-        self.sys.refresh_cpu_usage();
-        let cpu_count = self.sys.cpus().len().max(1) as f32;
-
-        if let Ok(pid) = get_current_pid() {
-            self.sys
-                .refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
-            if let Some(proc_info) = self.sys.process(pid) {
-                let proc_cpu = (proc_info.cpu_usage() / cpu_count).clamp(0.0, 100.0);
-                let mem_mb = proc_info.memory() as f64 / (1024.0 * 1024.0);
-                return (proc_cpu, mem_mb);
+/// Collects all [`SourceId`]s referenced by visible items in the currently rendered scenes:
+/// the Program scene, the Preview scene (when Studio Mode is enabled), and both endpoints
+/// of any in-flight [`robs_core::ActiveTransition`].
+fn collect_active_video_sources(engine: &StudioEngine) -> HashSet<SourceId> {
+    fn visit_items(items: &[SceneItem], out: &mut HashSet<SourceId>) {
+        for item in items {
+            if !item.visible {
+                continue;
+            }
+            out.insert(item.source_id);
+            if let Some(children) = &item.group_children {
+                visit_items(children, out);
             }
         }
-
-        self.sys.refresh_memory();
-        let cpu = self.sys.global_cpu_usage().clamp(0.0, 100.0);
-        let mem_mb = self.sys.used_memory() as f64 / (1024.0 * 1024.0);
-        (cpu, mem_mb)
     }
+
+    let mut active = HashSet::new();
+    let mut scene_ids = Vec::with_capacity(4);
+
+    if let Some(program_id) = engine.collection.current_scene {
+        scene_ids.push(program_id);
+    }
+    if engine.global.ui.studio_mode {
+        if let Some(preview_id) = engine.collection.current_preview_scene {
+            if !scene_ids.contains(&preview_id) {
+                scene_ids.push(preview_id);
+            }
+        }
+    }
+    if let Some(tr) = &engine.active_transition {
+        if !scene_ids.contains(&tr.from_scene) {
+            scene_ids.push(tr.from_scene);
+        }
+        if !scene_ids.contains(&tr.to_scene) {
+            scene_ids.push(tr.to_scene);
+        }
+    }
+
+    for scene_id in scene_ids {
+        if let Some(scene) = engine.get_scene(scene_id) {
+            visit_items(&scene.items, &mut active);
+        }
+    }
+
+    active
+}
+
+/// Refreshes process CPU usage (%) and resident memory usage (MiB) via `sysinfo`.
+fn poll_system_metrics(sys: &mut System) -> (f32, f64) {
+    sys.refresh_cpu_usage();
+    let cpu_count = sys.cpus().len().max(1) as f32;
+
+    if let Ok(pid) = get_current_pid() {
+        sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        if let Some(proc_info) = sys.process(pid) {
+            let proc_cpu = (proc_info.cpu_usage() / cpu_count).clamp(0.0, 100.0);
+            let mem_mb = proc_info.memory() as f64 / (1024.0 * 1024.0);
+            return (proc_cpu, mem_mb);
+        }
+    }
+
+    sys.refresh_memory();
+    let cpu = sys.global_cpu_usage().clamp(0.0, 100.0);
+    let mem_mb = sys.used_memory() as f64 / (1024.0 * 1024.0);
+    (cpu, mem_mb)
 }
 
 /// Loads `global.toml`, the active profile, and the active scene collection from `dir`
@@ -2154,7 +2359,7 @@ fn unix_timestamp_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2352,6 +2557,323 @@ mod tests {
 
         rt.reset_stats();
         assert_eq!(rt.engine.read().telemetry.render_total_frames, 0);
+
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_video_capture_converts_off_thread_overwrites_stale_and_drops_cleanly() {
+        use std::sync::atomic::AtomicUsize;
+        use robs_capture::{
+            CapturePixelFormat, CaptureResult, CaptureStatus, CapturedVideoFrame,
+        };
+        use robs_core::{ColorRange, ColorSpace};
+
+        struct MockCaptureSession {
+            polls: Arc<AtomicUsize>,
+            produce: Arc<AtomicBool>,
+        }
+
+        impl VideoCaptureSession for MockCaptureSession {
+            fn status(&self) -> CaptureStatus {
+                CaptureStatus::Active
+            }
+
+            fn set_cursor_visible(&mut self, _visible: bool) -> CaptureResult<()> {
+                Ok(())
+            }
+
+            fn try_next_frame(&mut self) -> CaptureResult<Option<CapturedVideoFrame>> {
+                if !self.produce.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                let n = self.polls.fetch_add(1, Ordering::Relaxed) as u8;
+                // 2x1 BGRA8 pixels: (B=10, G=20, R=n, A=0), (B=1, G=2, R=3, A=42)
+                Ok(Some(CapturedVideoFrame {
+                    timestamp_ns: u64::from(n) * 16_000_000,
+                    width: 2,
+                    height: 1,
+                    format: CapturePixelFormat::Bgra8,
+                    color_space: ColorSpace::Srgb,
+                    color_range: ColorRange::Full,
+                    data: vec![10, 20, n, 0, 1, 2, 3, 42],
+                    cursor: None,
+                }))
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let produce = Arc::new(AtomicBool::new(true));
+        let capture = AsyncVideoCapture::new(Box::new(MockCaptureSession {
+            polls: Arc::clone(&polls),
+            produce: Arc::clone(&produce),
+        }));
+
+        // Wait briefly for the background worker to produce and convert a frame.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let frame = loop {
+            if let Some(f) = capture.try_take_frame() {
+                break f;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for async capture frame");
+            thread::sleep(Duration::from_millis(2));
+        };
+
+        let (w, h, rgba) = frame;
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba.len(), 8);
+        // Verify off-thread BGRA -> opaque RGBA conversion.
+        assert_eq!(rgba[1], 20);
+        assert_eq!(rgba[2], 10);
+        assert_eq!(rgba[3], 255);
+        assert_eq!(&rgba[4..8], &[3, 2, 1, 255]);
+
+        // Allow multiple unread frames to overwrite the mailbox, then pause production
+        // so we can deterministically verify single-slot overwrite (no queue buildup).
+        let target_polls = polls.load(Ordering::Relaxed) + 3;
+        let overwrite_deadline = Instant::now() + Duration::from_secs(1);
+        while polls.load(Ordering::Relaxed) < target_polls {
+            assert!(
+                Instant::now() < overwrite_deadline,
+                "timed out waiting for background capture overwrites"
+            );
+            thread::sleep(Duration::from_millis(4));
+        }
+        produce.store(false, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(12));
+
+        assert!(capture.try_take_frame().is_some());
+        assert!(
+            capture.try_take_frame().is_none(),
+            "single-slot mailbox must immediately empty after take (no frame queue buildup)"
+        );
+
+        // Resume polling, drop AsyncVideoCapture, and verify the worker stops cleanly.
+        produce.store(true, Ordering::SeqCst);
+        drop(capture);
+        let count_after_drop = polls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            count_after_drop,
+            "capture worker must stop polling once AsyncVideoCapture is dropped"
+        );
+    }
+
+    #[test]
+    fn async_sysinfo_monitor_populates_off_thread_and_stops_immediately() {
+        let mut monitor = AsyncSysinfoMonitor::spawn();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (cpu, mem) = loop {
+            if let Some((c, m)) = monitor.try_read() {
+                if m > 0.0 {
+                    break (c, m);
+                }
+            }
+            if Instant::now() >= deadline {
+                break monitor.try_read().unwrap_or((0.0, 0.0));
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        assert!((0.0..=100.0).contains(&cpu), "cpu out of bounds: {cpu}");
+        assert!(mem >= 0.0, "memory usage must be non-negative: {mem}");
+
+        // Stopping must wake the 2-second Condvar wait immediately rather than sleeping 2s.
+        let stop_start = Instant::now();
+        monitor.stop();
+        assert!(
+            stop_start.elapsed() < Duration::from_millis(500),
+            "sysinfo monitor stop took {:?}, expected immediate wakeup",
+            stop_start.elapsed()
+        );
+    }
+
+    #[test]
+    fn tick_and_render_skips_inactive_and_hidden_video_sources_while_ticking_audio() {
+        use std::sync::atomic::AtomicUsize;
+        use robs_core::{ActiveTransition, PropertySchema};
+        use robs_sources::{SourceAudioPacket, VideoFrameRgba};
+
+        struct CountingMockSource {
+            caps: SourceCaps,
+            ticks: Arc<AtomicUsize>,
+            frame: VideoFrameRgba,
+        }
+
+        impl CountingMockSource {
+            fn new(caps: SourceCaps, ticks: Arc<AtomicUsize>) -> Self {
+                Self {
+                    caps,
+                    ticks,
+                    frame: VideoFrameRgba::new_zeroed(4, 4, 1),
+                }
+            }
+        }
+
+        impl SourceRuntime for CountingMockSource {
+            fn type_id(&self) -> &'static str {
+                "counting_mock"
+            }
+
+            fn display_name(&self) -> &'static str {
+                "Counting Mock"
+            }
+
+            fn caps(&self) -> SourceCaps {
+                self.caps
+            }
+
+            fn property_schema(&self) -> PropertySchema {
+                PropertySchema::default()
+            }
+
+            fn default_settings(&self) -> Settings {
+                Settings::new()
+            }
+
+            fn apply_settings(&mut self, _settings: &Settings) {}
+
+            fn tick(&mut self, _dt_sec: f32) {
+                self.ticks.fetch_add(1, Ordering::Relaxed);
+                self.frame.generation = self.frame.generation.saturating_add(1);
+            }
+
+            fn video_frame(&self) -> Option<&VideoFrameRgba> {
+                if self.caps.contains(SourceCaps::VIDEO) {
+                    Some(&self.frame)
+                } else {
+                    None
+                }
+            }
+
+            fn drain_audio(&mut self) -> Vec<SourceAudioPacket> {
+                Vec::new()
+            }
+        }
+
+        let dir = temp_config_dir("active_scene_culling");
+        let mut rt = StudioRuntime::new_with_config_dir(dir.clone());
+
+        let active_vis_ticks = Arc::new(AtomicUsize::new(0));
+        let active_hid_ticks = Arc::new(AtomicUsize::new(0));
+        let inactive_vid_ticks = Arc::new(AtomicUsize::new(0));
+        let inactive_aud_ticks = Arc::new(AtomicUsize::new(0));
+
+        let (prog_scene_id, brb_scene_id, active_vis_id, active_hid_id, inactive_vid_id, inactive_aud_id) = {
+            let mut eng = rt.engine.write();
+            let prog_id = eng.collection.current_scene.expect("program scene");
+            let brb_id = eng.create_scene("BRB").expect("create BRB scene");
+
+            let vis_id = eng
+                .create_source("counting_mock", "ProgVisible", SourceKind::Input, SourceCaps::VIDEO)
+                .expect("create visible video source");
+            eng.add_source_to_scene(prog_id, vis_id).expect("add to program");
+
+            let hid_id = eng
+                .create_source("counting_mock", "ProgHidden", SourceKind::Input, SourceCaps::VIDEO)
+                .expect("create hidden video source");
+            let hid_item = eng.add_source_to_scene(prog_id, hid_id).expect("add hidden to program");
+            eng.set_item_visible(prog_id, hid_item, false)
+                .expect("hide item");
+
+            let brb_vid_id = eng
+                .create_source("counting_mock", "BrbVideo", SourceKind::Input, SourceCaps::VIDEO)
+                .expect("create BRB video source");
+            eng.add_source_to_scene(brb_id, brb_vid_id)
+                .expect("add BRB video");
+
+            let brb_aud_id = eng
+                .create_source(
+                    "counting_mock",
+                    "BrbAudio",
+                    SourceKind::Input,
+                    SourceCaps::VIDEO | SourceCaps::AUDIO,
+                )
+                .expect("create BRB audio+video source");
+            eng.add_source_to_scene(brb_id, brb_aud_id)
+                .expect("add BRB audio");
+
+            (prog_id, brb_id, vis_id, hid_id, brb_vid_id, brb_aud_id)
+        };
+
+        rt.source_runtimes.insert(
+            active_vis_id,
+            Box::new(CountingMockSource::new(
+                SourceCaps::VIDEO,
+                Arc::clone(&active_vis_ticks),
+            )),
+        );
+        rt.source_runtimes.insert(
+            active_hid_id,
+            Box::new(CountingMockSource::new(
+                SourceCaps::VIDEO,
+                Arc::clone(&active_hid_ticks),
+            )),
+        );
+        rt.source_runtimes.insert(
+            inactive_vid_id,
+            Box::new(CountingMockSource::new(
+                SourceCaps::VIDEO,
+                Arc::clone(&inactive_vid_ticks),
+            )),
+        );
+        rt.source_runtimes.insert(
+            inactive_aud_id,
+            Box::new(CountingMockSource::new(
+                SourceCaps::VIDEO | SourceCaps::AUDIO,
+                Arc::clone(&inactive_aud_ticks),
+            )),
+        );
+
+        // 1. Standard mode (Studio Mode off): only Program visible video + audio sources tick.
+        for _ in 0..5 {
+            rt.tick_and_render(1.0 / 60.0, None);
+        }
+        assert_eq!(active_vis_ticks.load(Ordering::Relaxed), 5);
+        assert_eq!(active_hid_ticks.load(Ordering::Relaxed), 0);
+        assert_eq!(inactive_vid_ticks.load(Ordering::Relaxed), 0);
+        assert_eq!(inactive_aud_ticks.load(Ordering::Relaxed), 5);
+
+        // 2. Studio Mode on with BRB in Preview: BRB video source now ticks alongside Program.
+        {
+            let mut eng = rt.engine.write();
+            eng.set_studio_mode(true);
+            eng.set_preview_scene(brb_scene_id)
+                .expect("set BRB as preview");
+        }
+        for _ in 0..3 {
+            rt.tick_and_render(1.0 / 60.0, None);
+        }
+        assert_eq!(active_vis_ticks.load(Ordering::Relaxed), 8);
+        assert_eq!(active_hid_ticks.load(Ordering::Relaxed), 0);
+        assert_eq!(inactive_vid_ticks.load(Ordering::Relaxed), 3);
+        assert_eq!(inactive_aud_ticks.load(Ordering::Relaxed), 8);
+
+        // 3. Studio Mode off + active Transition from Program -> BRB: both endpoints tick.
+        {
+            let mut eng = rt.engine.write();
+            eng.set_studio_mode(false);
+            let tr_id = eng
+                .collection
+                .current_transition
+                .expect("default transition");
+            eng.active_transition = Some(ActiveTransition::new_auto(
+                tr_id,
+                prog_scene_id,
+                brb_scene_id,
+                500,
+            ));
+        }
+        for _ in 0..2 {
+            rt.tick_and_render(1.0 / 60.0, None);
+        }
+        assert_eq!(active_vis_ticks.load(Ordering::Relaxed), 10);
+        assert_eq!(active_hid_ticks.load(Ordering::Relaxed), 0);
+        assert_eq!(inactive_vid_ticks.load(Ordering::Relaxed), 5);
+        assert_eq!(inactive_aud_ticks.load(Ordering::Relaxed), 10);
 
         rt.shutdown();
         let _ = fs::remove_dir_all(&dir);

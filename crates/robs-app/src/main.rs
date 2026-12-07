@@ -3,6 +3,7 @@
 //! Initializes structured logging via `tracing_subscriber`, configures the native `eframe`
 //! window with the `wgpu` rendering backend, and launches [`robs_app::RobsApp`].
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![warn(missing_docs)]
 
 use tracing_subscriber::EnvFilter;
@@ -22,6 +23,21 @@ const MIN_WINDOW_HEIGHT: f32 = 600.0;
 /// Application window title displayed in the OS title bar.
 const APP_TITLE: &str = "ROBS Studio";
 
+/// Embedded 256×256 transparent RGBA PNG bytes for the ROBS application icon.
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../docs/robs-logo-icon.png");
+
+/// Decodes the embedded ROBS application icon PNG into an [`egui::IconData`] buffer
+/// for the native window title bar and OS taskbar.
+fn load_app_icon() -> Option<egui::IconData> {
+    let rgba_image = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = rgba_image.dimensions();
+    Some(egui::IconData {
+        rgba: rgba_image.into_raw(),
+        width,
+        height,
+    })
+}
+
 /// Initializes structured tracing logs and runs the native `eframe` desktop event loop.
 fn main() -> eframe::Result {
     let env_filter = EnvFilter::try_from_default_env()
@@ -31,11 +47,16 @@ fn main() -> eframe::Result {
         .with_target(true)
         .try_init();
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_TITLE)
+        .with_inner_size([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT])
+        .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_TITLE)
-            .with_inner_size([DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT])
-            .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT]),
+        viewport,
         renderer: eframe::Renderer::Wgpu,
         ..eframe::NativeOptions::default()
     };
@@ -45,4 +66,28 @@ fn main() -> eframe::Result {
         native_options,
         Box::new(|cc| Ok(Box::new(robs_app::RobsApp::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_icon_decodes_cleanly_with_transparent_corners() {
+        let icon = load_app_icon().expect("embedded ROBS icon PNG must decode");
+        assert_eq!(icon.width, 256);
+        assert_eq!(icon.height, 256);
+        assert_eq!(icon.rgba.len(), (256 * 256 * 4) as usize);
+
+        // Top-left corner must be fully transparent.
+        assert_eq!(icon.rgba[3], 0, "corner pixel (0, 0) must be transparent");
+
+        // Center pixel (128, 128) must be fully opaque and bright orange core.
+        let center_idx = ((128 * 256 + 128) * 4) as usize;
+        assert_eq!(
+            icon.rgba[center_idx + 3],
+            255,
+            "center pixel (128, 128) must be opaque"
+        );
+    }
 }
