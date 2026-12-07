@@ -11,6 +11,8 @@ use glam::Vec2;
 use robs_core::{HandleKind, SceneId, SceneItemId, SnapGuide, SourceId, Transform2D};
 use robs_migrate::MigrationReport;
 
+use crate::updater::{DEFAULT_UPDATE_REPO, UpdateManager};
+
 /// Lifetime of transient status bar messages before they automatically expire (matching OBS Studio).
 const STATUS_MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -183,6 +185,10 @@ pub struct UiState {
     pub show_obs_import: bool,
     /// Whether the About ROBS Studio dialog is open.
     pub show_about: bool,
+    /// Whether the ROBS Studio Updates dialog is open.
+    pub show_updater: bool,
+    /// Non-blocking GitHub Releases auto-updater controller and live status.
+    pub updater: UpdateManager,
     /// Active "Create/Select Source" modal storing the pending source `type_id`.
     pub add_source_modal: Option<String>,
     /// Editable name buffer used inside the Add Source modal.
@@ -231,6 +237,8 @@ impl UiState {
             show_transform_dialog: false,
             show_obs_import: false,
             show_about: false,
+            show_updater: false,
+            updater: UpdateManager::new(DEFAULT_UPDATE_REPO),
             add_source_modal: None,
             add_source_name_buf: String::new(),
             rename_scene_target: None,

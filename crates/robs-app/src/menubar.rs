@@ -8,10 +8,11 @@ use glam::Vec2;
 use robs_core::{OrderMove, SceneId, SceneItemId, StudioEngine};
 
 use crate::docks::default_dock_state;
+use crate::icons::{Icon, paint_icon};
 use crate::preview::{MAX_ZOOM_LEVEL, MIN_ZOOM_LEVEL};
 use crate::runtime::StudioRuntime;
 use crate::state::{DockKind, PreviewScaleMode, SettingsTab, UiState};
-use crate::theme::TEXT_MUTED;
+use crate::theme::{PRIMARY, PRIMARY_LIGHTER, TEXT, TEXT_MUTED};
 
 /// Discrete zoom exponent step applied by `Edit -> Preview Scaling -> Zoom In / Out`.
 const MENU_ZOOM_STEP: i32 = 4;
@@ -89,6 +90,45 @@ pub fn render_menu_bar(
         render_scene_collection_menu(ui, runtime, ui_state);
         render_tools_menu(ui, runtime, ui_state);
         render_help_menu(ui, ui_state);
+
+        // Non-intrusive right-aligned update pill whenever a newer release or hotfix is available.
+        if let Some(tag) = ui_state
+            .updater
+            .available_release()
+            .map(|rel| rel.tag_name.clone())
+        {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let pill_resp = egui::Frame::new()
+                    .fill(PRIMARY)
+                    .stroke(egui::Stroke::new(1.0, PRIMARY_LIGHTER))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let (icon_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(12.0, 12.0),
+                                egui::Sense::hover(),
+                            );
+                            paint_icon(ui.painter(), icon_rect, Icon::Import, TEXT);
+                            ui.label(
+                                egui::RichText::new(format!("Update available ({tag})"))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(TEXT),
+                            );
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click to review and install the latest ROBS Studio update");
+
+                if pill_resp.clicked() {
+                    ui_state.show_updater = true;
+                }
+            });
+        }
     });
 }
 
@@ -719,6 +759,12 @@ fn render_tools_menu(
 /// Renders the **Help** menu.
 fn render_help_menu(ui: &mut egui::Ui, ui_state: &mut UiState) {
     ui.menu_button("Help", |ui| {
+        if ui.button("Check for Updates...").clicked() {
+            ui_state.show_updater = true;
+            ui_state.updater.check_for_updates(false);
+            ui.close();
+        }
+        ui.separator();
         if ui.button("About ROBS").clicked() {
             ui_state.show_about = true;
             ui.close();

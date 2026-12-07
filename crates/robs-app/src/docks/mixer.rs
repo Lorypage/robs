@@ -68,6 +68,18 @@ const MAX_DISPLAY_CHANNELS: usize = 8;
 /// Major scale tick positions in decibels displayed alongside the volume meter.
 const METER_SCALE_TICKS_DB: [f32; 7] = [-60.0, -48.0, -36.0, -24.0, -12.0, -6.0, 0.0];
 
+/// Minimum vertical meter height in logical pixels required to render all 7 OBS dB scale labels
+/// without adjacent label collisions (`0`/`-6` and `-48`/`-60`).
+const VERTICAL_FULL_SCALE_MIN_HEIGHT: f32 = 115.0;
+
+/// Full 7-label OBS vertical dB scale (`0` down to `-60 dB`) rendered when the vertical meter
+/// height is at least [`VERTICAL_FULL_SCALE_MIN_HEIGHT`].
+const VERTICAL_METER_SCALE_FULL_DB: [f32; 7] = [0.0, -6.0, -12.0, -24.0, -36.0, -48.0, -60.0];
+
+/// Sparse 5-label vertical dB scale (`0` down to `-60 dB`) rendered when the vertical meter
+/// height is below [`VERTICAL_FULL_SCALE_MIN_HEIGHT`] to keep generous spacing between labels.
+const VERTICAL_METER_SCALE_SPARSE_DB: [f32; 5] = [0.0, -12.0, -24.0, -36.0, -60.0];
+
 /// Silent fallback channel reading used when a source has not yet produced audio frames.
 const SILENT_CHANNEL: ChannelMeter = ChannelMeter {
     magnitude_db: f32::NEG_INFINITY,
@@ -122,6 +134,22 @@ pub fn format_db_readout(volume_mul: f32) -> String {
         "0.0 dB".to_owned()
     } else {
         format!("{db:.1} dB")
+    }
+}
+
+/// Selects the vertical volume meter dB scale labels that fit cleanly within `meter_height`
+/// logical pixels without adjacent label overlap.
+///
+/// - When `meter_height < 115.0` (or non-finite), returns the 5-label sparse scale
+///   `[0.0, -12.0, -24.0, -36.0, -60.0]`.
+/// - When `meter_height >= 115.0`, returns all 7 OBS scale labels
+///   `[0.0, -6.0, -12.0, -24.0, -36.0, -48.0, -60.0]`.
+#[must_use]
+fn vertical_meter_scale_labels(meter_height: f32) -> &'static [f32] {
+    if meter_height >= VERTICAL_FULL_SCALE_MIN_HEIGHT {
+        &VERTICAL_METER_SCALE_FULL_DB
+    } else {
+        &VERTICAL_METER_SCALE_SPARSE_DB
     }
 }
 
@@ -1209,24 +1237,21 @@ fn paint_volume_meter_sized(
             );
         }
 
-        // Right-hand dB scale ticks and labels (-60, -48, -36, -24, -12, -6, 0).
+        // Right-hand dB scale ticks and labels (sparse 5-label scale when compact, full 7-label
+        // OBS scale when height >= 115px).
         let tick_x0 = rect.left() + bars_cross_span + 2.0;
         let tick_x1 = tick_x0 + 3.0;
         let label_x = tick_x1 + 2.0;
         let font = FontId::proportional(8.5);
-        for &db in &METER_SCALE_TICKS_DB {
+        let label_min_y = rect.top() + 4.0;
+        let label_max_y = (rect.bottom() - 4.0).max(label_min_y);
+        for &db in vertical_meter_scale_labels(rect.height()) {
             let y = y_for_frac(db_to_meter_fraction(db));
             painter.line_segment([pos2(tick_x0, y), pos2(tick_x1, y)], Stroke::new(1.0, GREY5));
-            let align = if (db - METER_MAX_DB).abs() < f32::EPSILON {
-                Align2::LEFT_TOP
-            } else if (db - METER_MIN_DB).abs() < f32::EPSILON {
-                Align2::LEFT_BOTTOM
-            } else {
-                Align2::LEFT_CENTER
-            };
+            let label_y = y.clamp(label_min_y, label_max_y);
             painter.text(
-                pos2(label_x, y),
-                align,
+                pos2(label_x, label_y),
+                Align2::LEFT_CENTER,
                 format!("{}", db as i32),
                 font.clone(),
                 TEXT_MUTED,
@@ -1568,5 +1593,19 @@ mod tests {
         assert_eq!(hidden_count_all, 2);
         let all_names: Vec<&str> = all.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(all_names, vec!["Desktop Audio", "Alerts", "Mic", "BGM"]);
+    }
+
+    #[test]
+    fn vertical_meter_scale_labels_switches_between_sparse_and_full_at_threshold() {
+        let sparse = [0.0, -12.0, -24.0, -36.0, -60.0];
+        let full = [0.0, -6.0, -12.0, -24.0, -36.0, -48.0, -60.0];
+
+        assert_eq!(vertical_meter_scale_labels(64.0), &sparse);
+        assert_eq!(vertical_meter_scale_labels(90.0), &sparse);
+        assert_eq!(vertical_meter_scale_labels(114.99), &sparse);
+        assert_eq!(vertical_meter_scale_labels(f32::NAN), &sparse);
+
+        assert_eq!(vertical_meter_scale_labels(115.0), &full);
+        assert_eq!(vertical_meter_scale_labels(160.0), &full);
     }
 }

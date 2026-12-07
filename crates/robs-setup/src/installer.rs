@@ -6,6 +6,7 @@
 //! are strictly non-destructive: the source OBS Studio configuration directory is never
 //! modified or deleted.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -46,7 +47,7 @@ const WINDOWS_UNINSTALL_REG_KEY_HKCU: &str =
 /// Creates a [`Command`] configured to suppress console window creation on Windows
 /// (`CREATE_NO_WINDOW`, `0x0800_0000`), ensuring no CMD console window ever flashes
 /// while running helper tools (`curl.exe`, `gh`, `powershell.exe`, `reg.exe`).
-fn hidden_command(program: &str) -> Command {
+fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -55,6 +56,37 @@ fn hidden_command(program: &str) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// Notifies the Windows Shell (Explorer and Start Menu) that file/icon associations have
+/// changed so newly installed executables and `.lnk` shortcuts immediately display their
+/// embedded ROBS logo instead of a stale cached generic icon.
+#[cfg(target_os = "windows")]
+fn notify_windows_shell_icon_change() {
+    use std::ffi::c_void;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHChangeNotify(
+            wEventId: i32,
+            uFlags: u32,
+            dwItem1: *const c_void,
+            dwItem2: *const c_void,
+        );
+    }
+
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    const SHCNF_IDLIST: u32 = 0x0000;
+
+    // SAFETY: Standard Win32 shell notification with null PIDLs refreshing Explorer/Start Menu icon caches.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
 }
 
 /// Hardware-tuned video, audio, and recording settings recommended for the host machine.
@@ -527,13 +559,7 @@ where
                     target_binary.display()
                 ));
             } else {
-                fs::copy(src, &target_binary).map_err(|e| {
-                    format!(
-                        "failed to copy ROBS binary '{}' to '{}': {e}",
-                        src.display(),
-                        target_binary.display()
-                    )
-                })?;
+                install_binary_file(src, &target_binary)?;
                 ensure_executable(&target_binary);
                 report.installed_binary = Some(target_binary.clone());
                 report.steps_log.push(format!(
@@ -606,6 +632,11 @@ where
         .clone()
         .unwrap_or_else(|| target_binary.clone());
     setup_platform_integrations(opts, &shortcut_target, &mut report);
+
+    #[cfg(target_os = "windows")]
+    if !opts.dry_run {
+        notify_windows_shell_icon_change();
+    }
 
     // 4. Non-destructive legacy OBS Studio migration.
     if opts.migrate_legacy_obs {
@@ -769,7 +800,7 @@ pub fn execute_uninstall(install_dir: &Path) -> Result<Vec<String>, String> {
     let mut log = Vec::new();
     let current_exe = std::env::current_exe().ok();
 
-    // 1. Remove installed binary.
+    // 1. Remove installed binary (plus any leftover `.old` backup from prior upgrades).
     let bin_path = install_dir.join(ROBS_BINARY_NAME);
     if bin_path.exists() {
         fs::remove_file(&bin_path)
@@ -780,6 +811,10 @@ pub fn execute_uninstall(install_dir: &Path) -> Result<Vec<String>, String> {
             "ROBS binary not present at '{}' (already removed).",
             bin_path.display()
         ));
+    }
+    let old_bin_path = backup_old_binary_path(&bin_path);
+    if old_bin_path.exists() {
+        let _ = fs::remove_file(&old_bin_path);
     }
 
     // 2. Remove native uninstaller executable and any legacy uninstaller script(s).
@@ -1121,6 +1156,29 @@ fn format_windows_uninstall_string(uninstall_exe: &Path) -> String {
     format!("\"{}\" --uninstall", uninstall_exe.to_string_lossy())
 }
 
+/// Builds the PowerShell `WScript.Shell` script that creates a Windows `.lnk` shortcut
+/// with its `IconLocation` explicitly pointing to resource index `0` of `target_binary`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn format_windows_shortcut_script(
+    link_path: &Path,
+    target_binary: &Path,
+    working_dir: &Path,
+) -> String {
+    let link_s = escape_powershell_single_quoted(&link_path.to_string_lossy());
+    let target_s = escape_powershell_single_quoted(&target_binary.to_string_lossy());
+    let work_s = escape_powershell_single_quoted(&working_dir.to_string_lossy());
+
+    format!(
+        "$ws = New-Object -ComObject WScript.Shell; \
+         $sc = $ws.CreateShortcut('{link_s}'); \
+         $sc.TargetPath = '{target_s}'; \
+         $sc.WorkingDirectory = '{work_s}'; \
+         $sc.IconLocation = '{target_s},0'; \
+         $sc.Description = 'ROBS Studio - Clean-Room Rust Broadcast Suite'; \
+         $sc.Save()"
+    )
+}
+
 /// Creates a `.lnk` shortcut on Windows via hidden PowerShell `WScript.Shell` COM automation.
 #[cfg(windows)]
 fn create_platform_shortcut(
@@ -1133,18 +1191,7 @@ fn create_platform_shortcut(
             .map_err(|e| format!("failed to create shortcut parent dir: {e}"))?;
     }
 
-    let link_s = escape_powershell_single_quoted(&link_path.to_string_lossy());
-    let target_s = escape_powershell_single_quoted(&target_binary.to_string_lossy());
-    let work_s = escape_powershell_single_quoted(&working_dir.to_string_lossy());
-
-    let script = format!(
-        "$ws = New-Object -ComObject WScript.Shell; \
-         $sc = $ws.CreateShortcut('{link_s}'); \
-         $sc.TargetPath = '{target_s}'; \
-         $sc.WorkingDirectory = '{work_s}'; \
-         $sc.Description = 'ROBS Studio - Clean-Room Rust Broadcast Suite'; \
-         $sc.Save()"
-    );
+    let script = format_windows_shortcut_script(link_path, target_binary, working_dir);
 
     let output = hidden_command("powershell.exe")
         .args([
@@ -1205,17 +1252,7 @@ fn create_platform_shortcut(
 fn install_windows_uninstaller_exe(uninstall_exe: &Path) -> Result<(), String> {
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("failed to locate current setup executable: {e}"))?;
-    if same_filesystem_path(&current_exe, uninstall_exe) {
-        return Ok(());
-    }
-    fs::copy(&current_exe, uninstall_exe).map_err(|e| {
-        format!(
-            "failed to copy '{}' to '{}': {e}",
-            current_exe.display(),
-            uninstall_exe.display()
-        )
-    })?;
-    Ok(())
+    install_binary_file(&current_exe, uninstall_exe)
 }
 
 /// Writes `uninstall.sh` inside `install_dir` for Unix platforms.
@@ -1247,7 +1284,7 @@ fn write_windows_uninstall_reg_key(
     let version = env!("CARGO_PKG_VERSION");
     let install_loc = install_dir.to_string_lossy().into_owned();
     let uninstall_str = format_windows_uninstall_string(uninstall_exe);
-    let icon_str = display_icon.to_string_lossy().into_owned();
+    let icon_str = format!("{},0", display_icon.to_string_lossy());
 
     let entries: &[(&str, &str, &str)] = &[
         ("DisplayName", "REG_SZ", "ROBS Studio"),
@@ -1364,6 +1401,98 @@ fn validate_downloaded_binary(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns ordered candidate executables for invoking GitHub CLI (`gh`).
+///
+/// Under UAC elevation on Windows, the elevated process `PATH` can omit user-installed CLI
+/// directories, so standard `Program Files` locations for `gh.exe` are checked as fallbacks.
+fn gh_cli_candidates() -> Vec<PathBuf> {
+    let mut candidates = vec![PathBuf::from("gh")];
+
+    #[cfg(windows)]
+    {
+        let mut push_unique = |path: PathBuf| {
+            if !candidates.iter().any(|existing| {
+                existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&path.to_string_lossy())
+            }) {
+                candidates.push(path);
+            }
+        };
+
+        for env_var in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
+                push_unique(PathBuf::from(base).join("GitHub CLI").join("gh.exe"));
+            }
+        }
+        push_unique(PathBuf::from(r"C:\Program Files\GitHub CLI\gh.exe"));
+        push_unique(PathBuf::from(r"C:\Program Files (x86)\GitHub CLI\gh.exe"));
+    }
+
+    candidates
+}
+
+/// Returns the backup path (`<target>.old`) used when replacing an existing or currently
+/// running binary.
+fn backup_old_binary_path(target: &Path) -> PathBuf {
+    let mut os = target.as_os_str().to_os_string();
+    os.push(".old");
+    PathBuf::from(os)
+}
+
+/// Copies `src` into `target`, gracefully handling an existing or currently running
+/// executable on Windows by renaming `target` to `<target>.old` before copying.
+///
+/// On Windows, a running `.exe` cannot be overwritten in-place (`Access Denied`), but it
+/// can be renamed to `robs.exe.old`, allowing the new binary to be copied cleanly into
+/// `target`. Any stale `<target>.old` is cleaned up beforehand, and the newly moved backup
+/// is deleted immediately after a successful copy when it is not locked by a running process.
+fn install_binary_file(src: &Path, target: &Path) -> Result<(), String> {
+    if same_filesystem_path(src, target) {
+        return Ok(());
+    }
+
+    let old_path = backup_old_binary_path(target);
+    if old_path.exists() {
+        let _ = fs::remove_file(&old_path);
+    }
+
+    let mut moved_aside: Option<PathBuf> = None;
+    if target.exists() {
+        if fs::rename(target, &old_path).is_ok() {
+            moved_aside = Some(old_path.clone());
+        } else {
+            let pid_backup = {
+                let mut os = old_path.as_os_str().to_os_string();
+                os.push(format!(".{}", std::process::id()));
+                PathBuf::from(os)
+            };
+            if fs::rename(target, &pid_backup).is_ok() {
+                moved_aside = Some(pid_backup);
+            } else {
+                let _ = fs::remove_file(target);
+            }
+        }
+    }
+
+    if let Err(err) = fs::copy(src, target) {
+        if let Some(backup) = &moved_aside {
+            let _ = fs::rename(backup, target);
+        }
+        return Err(format!(
+            "failed to copy ROBS binary '{}' to '{}': {err}",
+            src.display(),
+            target.display()
+        ));
+    }
+
+    if let Some(backup) = moved_aside {
+        let _ = fs::remove_file(backup);
+    }
+
+    Ok(())
+}
+
 /// Downloads the latest ROBS release binary for the current OS from GitHub Releases into
 /// `target_binary`.
 ///
@@ -1412,31 +1541,46 @@ fn download_latest_robs_binary(repo: &str, target_binary: &Path) -> Result<Strin
 
     // 2. Fallback to `gh release download` (handles private repositories when signed in).
     if downloaded_from.is_none() {
-        let _ = fs::remove_file(&download_path);
-        match hidden_command("gh")
-            .args([
-                "release",
-                "download",
-                "--repo",
-                repo,
-                "--pattern",
-                asset,
-                "--dir",
-            ])
-            .arg(&staging_dir)
-            .arg("--clobber")
-            .output()
-        {
-            Ok(out) if out.status.success() && download_path.is_file() => {
-                downloaded_from = Some(format!("GitHub CLI ({repo} latest release)"));
+        let mut attempted_gh = false;
+        for gh_bin in gh_cli_candidates() {
+            if gh_bin.is_absolute() && !gh_bin.is_file() {
+                continue;
             }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                errors.push(format!("gh release download failed: {stderr}"));
+            attempted_gh = true;
+            let _ = fs::remove_file(&download_path);
+            match hidden_command(&gh_bin)
+                .args([
+                    "release",
+                    "download",
+                    "--repo",
+                    repo,
+                    "--pattern",
+                    asset,
+                    "--dir",
+                ])
+                .arg(&staging_dir)
+                .arg("--clobber")
+                .output()
+            {
+                Ok(out) if out.status.success() && download_path.is_file() => {
+                    downloaded_from = Some(format!("GitHub CLI ({repo} latest release)"));
+                    break;
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                    errors.push(format!(
+                        "gh release download ({}) failed: {stderr}",
+                        gh_bin.display()
+                    ));
+                    break;
+                }
+                Err(err) => {
+                    errors.push(format!("gh CLI ({}) unavailable: {err}", gh_bin.display()));
+                }
             }
-            Err(err) => {
-                errors.push(format!("gh CLI unavailable: {err}"));
-            }
+        }
+        if !attempted_gh {
+            errors.push("gh CLI unavailable".to_owned());
         }
     }
 
@@ -1508,13 +1652,10 @@ fn download_latest_robs_binary(repo: &str, target_binary: &Path) -> Result<Strin
         return Err(err);
     }
 
-    fs::copy(&extracted_bin, target_binary).map_err(|e| {
+    if let Err(err) = install_binary_file(&extracted_bin, target_binary) {
         let _ = fs::remove_dir_all(&staging_dir);
-        format!(
-            "failed to install downloaded binary to '{}': {e}",
-            target_binary.display()
-        )
-    })?;
+        return Err(err);
+    }
     let _ = fs::remove_dir_all(&staging_dir);
     Ok(source_desc)
 }
@@ -2125,5 +2266,87 @@ mod tests {
             escape_powershell_single_quoted(r"C:\Users\O'Brien\ROBS Studio.lnk"),
             r"C:\Users\O''Brien\ROBS Studio.lnk"
         );
+    }
+
+    #[test]
+    fn windows_shortcut_script_binds_embedded_executable_icon() {
+        let link = PathBuf::from(r"C:\Users\O'Brien\Desktop\ROBS Studio.lnk");
+        let target = PathBuf::from(r"C:\Program Files\ROBS\robs.exe");
+        let work = PathBuf::from(r"C:\Program Files\ROBS");
+
+        let script = format_windows_shortcut_script(&link, &target, &work);
+        assert!(script.contains(r"$sc.TargetPath = 'C:\Program Files\ROBS\robs.exe';"));
+        assert!(script.contains(r"$sc.IconLocation = 'C:\Program Files\ROBS\robs.exe,0';"));
+        assert!(script.contains(r"O''Brien"));
+    }
+
+    #[test]
+    fn gh_cli_candidates_include_path_and_windows_standard_locations() {
+        let candidates = gh_cli_candidates();
+        assert_eq!(candidates.first(), Some(&PathBuf::from("gh")));
+        #[cfg(windows)]
+        {
+            assert!(
+                candidates.iter().any(|p| p
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(r"C:\Program Files\GitHub CLI\gh.exe")),
+                "expected 64-bit Program Files gh.exe fallback in {candidates:?}"
+            );
+            assert!(
+                candidates.iter().any(|p| p
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(r"C:\Program Files (x86)\GitHub CLI\gh.exe")),
+                "expected 32-bit Program Files (x86) gh.exe fallback in {candidates:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_binary_overwrites_existing_target() {
+        let sandbox = unique_temp_dir("overwrite_bin");
+        let src_v1 = sandbox.join("src_v1.bin");
+        let src_v2 = sandbox.join("src_v2.bin");
+        let target = sandbox.join(ROBS_BINARY_NAME);
+        let stale_old = backup_old_binary_path(&target);
+
+        assert!(
+            stale_old
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == format!("{ROBS_BINARY_NAME}.old")),
+            "backup path should append .old to full binary name"
+        );
+
+        fs::write(&src_v1, b"ROBS_BINARY_V1").unwrap();
+        fs::write(&src_v2, b"ROBS_BINARY_V2_UPDATED").unwrap();
+
+        // 1. Fresh install into non-existent destination.
+        install_binary_file(&src_v1, &target).expect("fresh install succeeds");
+        assert_eq!(fs::read(&target).unwrap(), b"ROBS_BINARY_V1");
+        assert!(!stale_old.exists());
+
+        // 2. Overwrite existing target while cleaning up a pre-existing stale `.old` file.
+        fs::write(&stale_old, b"STALE_V0_LEFTOVER").unwrap();
+        install_binary_file(&src_v2, &target).expect("overwrite succeeds");
+        assert_eq!(fs::read(&target).unwrap(), b"ROBS_BINARY_V2_UPDATED");
+        assert!(
+            !stale_old.exists(),
+            "unlocked .old backup should be cleaned up after successful overwrite"
+        );
+
+        // 3. Copying onto the exact same path is a safe no-op.
+        install_binary_file(&target, &target).expect("same-path install is a no-op");
+        assert_eq!(fs::read(&target).unwrap(), b"ROBS_BINARY_V2_UPDATED");
+
+        // 4. Failed copy restores the previously installed binary via rollback.
+        let missing_src = sandbox.join("does_not_exist.bin");
+        assert!(install_binary_file(&missing_src, &target).is_err());
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"ROBS_BINARY_V2_UPDATED",
+            "existing binary must be restored if replacement copy fails"
+        );
+
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }

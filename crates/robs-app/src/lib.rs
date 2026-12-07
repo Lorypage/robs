@@ -14,6 +14,7 @@
 //!   `Edit Transform`, legacy OBS `Importer`, and `About`) ([`dialogs`])
 //! - Full 8-menu OBS top menu bar and global shortcuts ([`menubar`])
 //! - Fixed-height live telemetry status bar ([`statusbar`])
+//! - Clean-room GitHub Releases auto-updater ([`updater`])
 //! - Root [`RobsApp`] implementing [`eframe::App`] ([`app`])
 
 #![warn(missing_docs)]
@@ -28,7 +29,9 @@ pub mod runtime;
 pub mod state;
 pub mod statusbar;
 pub mod theme;
+pub mod updater;
 
 pub use crate::app::RobsApp;
 pub use crate::runtime::StudioRuntime;
 pub use crate::state::UiState;
+pub use crate::updater::UpdateManager;

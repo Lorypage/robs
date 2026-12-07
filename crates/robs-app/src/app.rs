@@ -5,7 +5,7 @@
 //! docks, central interactive Preview/Studio Mode viewport, modal dialogs, bottom status bar,
 //! and clean RAII shutdown.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use robs_migrate::MigrationReport;
 
@@ -17,6 +17,7 @@ use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 use crate::statusbar::{STATUS_BAR_HEIGHT, render_status_bar};
 use crate::theme::{BG_BASE, BG_WINDOW, apply_yami_theme, yami_dock_style};
+use crate::updater::{cleanup_old_executable, render_updater_dialog};
 
 /// Minimum allowed UI font scale multiplier.
 const MIN_FONT_SCALE: f32 = 0.75;
@@ -39,6 +40,102 @@ const DOCKS_PANEL_MAX_HEIGHT: f32 = 480.0;
 /// Initial height (in logical pixels) of the resizable bottom dock area.
 const DOCKS_PANEL_DEFAULT_HEIGHT: f32 = 260.0;
 
+/// Coarse sleep margin before the final sub-millisecond spin-wait in [`FramePacer`].
+const PACER_SPIN_MARGIN: Duration = Duration::from_micros(1_500);
+
+/// RAII guard enabling 1 ms OS timer resolution on Windows (`winmm!timeBeginPeriod(1)`).
+struct HighResTimerGuard {
+    #[cfg(target_os = "windows")]
+    active: bool,
+}
+
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeBeginPeriod(u_period: u32) -> u32;
+            }
+            // SAFETY: Standard Win32 multimedia timer call requesting 1 ms sleep granularity.
+            let ok = unsafe { timeBeginPeriod(1) } == 0;
+            Self { active: ok }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.active {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeEndPeriod(u_period: u32) -> u32;
+            }
+            // SAFETY: Pairs with the successful `timeBeginPeriod(1)` call in `acquire()`.
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
+/// Precision hybrid sleep-plus-spin frame pacer locking frame rate to the configured target FPS.
+struct FramePacer {
+    _timer_guard: HighResTimerGuard,
+    next_deadline: Option<Instant>,
+}
+
+impl FramePacer {
+    fn new() -> Self {
+        Self {
+            _timer_guard: HighResTimerGuard::acquire(),
+            next_deadline: None,
+        }
+    }
+
+    /// Computes the frame interval for `target_fps`, clamped to a safe `[1.0, 1000.0]` Hz range.
+    fn target_period(target_fps: f64) -> Duration {
+        let fps = if target_fps.is_finite() && target_fps > 0.0 {
+            target_fps.clamp(1.0, 1000.0)
+        } else {
+            60.0
+        };
+        Duration::from_secs_f64(1.0 / fps)
+    }
+
+    /// Waits until the next frame deadline for `target_fps` so frame pacing never exceeds the cap.
+    fn wait_for_next_frame(&mut self, target_fps: f64) {
+        let period = Self::target_period(target_fps);
+        let now = Instant::now();
+
+        let Some(deadline) = self.next_deadline else {
+            self.next_deadline = Some(now + period);
+            return;
+        };
+
+        if now < deadline {
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining > PACER_SPIN_MARGIN {
+                std::thread::sleep(remaining - PACER_SPIN_MARGIN);
+            }
+            while Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+        }
+
+        let after = Instant::now();
+        // Advance deadline steadily, snapping forward if we fell more than one full frame behind
+        // (e.g., during window drag or OS sleep) to prevent catch-up bursts above the FPS cap.
+        let next = deadline + period;
+        self.next_deadline = Some(if after > next { after + period } else { next });
+    }
+}
+
 /// Root ROBS desktop Studio application owned by `eframe`.
 pub struct RobsApp {
     /// Backend runtime coordinating `StudioEngine`, GPU compositor, audio, outputs, and WebSocket.
@@ -47,6 +144,8 @@ pub struct RobsApp {
     pub ui_state: UiState,
     /// Timestamp of the previous frame used to compute real `dt_sec`.
     last_frame: Instant,
+    /// Precision frame pacer enforcing the configured `profile.video.fps()` ceiling.
+    frame_pacer: FramePacer,
     /// Tracks whether `runtime.init_gpu` has succeeded against the active `wgpu` render state.
     gpu_initialized: bool,
     /// Most recently applied UI font scale multiplier to avoid redundant theme rebuilds.
@@ -59,6 +158,7 @@ impl RobsApp {
     /// OBS auto-migration banner.
     #[must_use]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cleanup_old_executable();
         let mut runtime = StudioRuntime::new();
 
         let initial_font_scale = clamp_font_scale(runtime.engine.read().global.ui.font_scale);
@@ -74,11 +174,13 @@ impl RobsApp {
         let mut ui_state = UiState::new(default_dock_state());
         let banner = format_startup_banner(runtime.auto_migrated_report.as_ref());
         ui_state.set_status(banner);
+        ui_state.updater.check_for_updates(true);
 
         Self {
             runtime,
             ui_state,
             last_frame: Instant::now(),
+            frame_pacer: FramePacer::new(),
             gpu_initialized,
             last_font_scale: initial_font_scale,
         }
@@ -97,15 +199,21 @@ impl eframe::App for RobsApp {
             }
         }
 
-        // Snapshot UI layout preferences under a short read lock.
-        let (font_scale, show_status_bar, docks_locked) = {
-            let ui_cfg = &self.runtime.engine.read().global.ui;
+        // Snapshot UI layout preferences and target FPS cap under a short read lock.
+        let (font_scale, show_status_bar, docks_locked, target_fps) = {
+            let eng = self.runtime.engine.read();
+            let ui_cfg = &eng.global.ui;
             (
                 clamp_font_scale(ui_cfg.font_scale),
                 ui_cfg.show_status_bar,
                 ui_cfg.docks_locked,
+                eng.profile.video.fps(),
             )
         };
+
+        // Enforce the configured target FPS ceiling (e.g., 60 or 240 FPS) so rendering stays
+        // rock-steady at the configured cap without overshooting or wasting CPU/GPU power.
+        self.frame_pacer.wait_for_next_frame(target_fps);
 
         // Reapply Yami theme only when the user updates font scaling.
         if should_reapply_font_scale(self.last_font_scale, font_scale) {
@@ -118,6 +226,18 @@ impl eframe::App for RobsApp {
         let dt_sec = clamp_dt_sec(now.saturating_duration_since(self.last_frame).as_secs_f32());
         self.last_frame = now;
         self.runtime.tick_and_render(dt_sec, frame.wgpu_render_state());
+
+        // Poll background GitHub Releases auto-updater without blocking the UI thread.
+        let update_poll = self.ui_state.updater.poll();
+        if update_poll.open_dialog {
+            self.ui_state.show_updater = true;
+        }
+        if let Some(msg) = update_poll.status_message {
+            self.ui_state.set_status(msg);
+        }
+        if update_poll.close_app_for_restart {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         // Dispatch global Studio shortcuts (automatically suppressed during text entry).
         handle_global_shortcuts(&ctx, &mut self.runtime, &mut self.ui_state);
@@ -207,8 +327,9 @@ impl eframe::App for RobsApp {
                 render_preview_workspace(ui, &mut self.runtime, &mut self.ui_state);
             });
 
-        // 5. Floating Dialogs (Settings, Properties, Filters, Advanced Audio, Transform, Importer, About).
+        // 5. Floating Dialogs (Settings, Properties, Filters, Advanced Audio, Transform, Importer, About, Updates).
         render_dialogs(&ctx, &mut self.runtime, &mut self.ui_state);
+        render_updater_dialog(&ctx, &mut self.ui_state);
 
         // 6. Request immediate vsync-paced repaint for smooth GPU preview and live audio meters.
         ctx.request_repaint();
