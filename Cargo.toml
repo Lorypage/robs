@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/robs-core",
+    "crates/robs-audio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+repository = "https://github.com/LCGaming1/robs"
+authors = ["ROBS Contributors"]
+rust-version = "1.95"
+
+[workspace.dependencies]
+# Internal crates
+robs-core = { path = "crates/robs-core" }
+robs-audio = { path = "crates/robs-audio" }
+
+# Core utilities
+bitflags = { version = "2.9", features = ["serde"] }
+glam = { version = "0.34", features = ["serde"] }
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+toml = "0.8"
+tracing = "0.1"
+uuid = { version = "1.16", features = ["v4", "serde"] }
+crossbeam-channel = "0.5"
+bytemuck = { version = "1.25", features = ["derive"] }

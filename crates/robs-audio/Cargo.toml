@@ -1,0 +1,15 @@
+[package]
+name = "robs-audio"
+description = "Clean-room multi-track planar f32 audio mixer, faders, true-peak volmeter, and DSP filters for ROBS."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+robs-core.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

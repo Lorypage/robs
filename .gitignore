@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target
+Cargo.lock
+
+# Reference repository (strictly architectural/behavioral reference, never tracked)
+/obs-reference
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Runtime outputs / test recordings / local configs
+*.mp4
+*.mkv
+*.flv
+*.ts
+*.wav
+*.log
+*.png
+*.jpg
+!docs/**/*.png
+!docs/**/*.jpg
