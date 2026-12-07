@@ -26,11 +26,11 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            archive_name: robs-windows-x86_64.zip
+            artifact_name: release-windows-x86_64
           - os: ubuntu-latest
-            archive_name: robs-linux-x86_64.tar.gz
+            artifact_name: release-linux-x86_64
           - os: macos-latest
-            archive_name: robs-macos-arm64.tar.gz
+            artifact_name: release-macos-arm64
 
     steps:
       - name: Checkout repository
@@ -42,6 +42,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
+            dpkg-dev \
             libasound2-dev \
             libx11-dev \
             libxcb-render0-dev \
@@ -60,45 +61,126 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --bin robs --bin robs-setup
 
-      - name: Package Windows release archive
+      - name: Package Windows release (.exe & .zip)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path staging | Out-Null
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/robs.exe staging/
-          Copy-Item target/release/robs-setup.exe staging/
+          New-Item -ItemType Directory -Force -Path staging, dist | Out-Null
+          Copy-Item target/release/robs.exe staging/robs.exe
+          Copy-Item target/release/robs-setup.exe staging/robs-setup.exe
+          Copy-Item target/release/robs.exe dist/robs-windows-x86_64.exe
           Copy-Item target/release/robs-setup.exe dist/robs-setup-windows-x86_64.exe
           Copy-Item README.md staging/
           Copy-Item -Recurse docs staging/docs
-          Compress-Archive -Path staging/* -DestinationPath "dist/${{ matrix.archive_name }}" -Force
+          Compress-Archive -Path staging/* -DestinationPath "dist/robs-windows-x86_64.zip" -Force
 
-      - name: Package Unix release archive
-        if: runner.os == 'Linux' || runner.os == 'macOS'
+      - name: Package Linux release (.deb & .tar.gz)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p staging dist
-          cp target/release/robs staging/
-          cp target/release/robs-setup staging/
+          cp target/release/robs staging/robs
+          cp target/release/robs-setup staging/robs-setup
           chmod +x staging/robs staging/robs-setup
           cp README.md staging/
           cp -r docs staging/docs
-          tar -czf "dist/${{ matrix.archive_name }}" -C staging .
+          tar -czf dist/robs-linux-x86_64.tar.gz -C staging .
 
-      - name: Upload release archive artifact
+          # Build Debian/Ubuntu .deb package
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${VERSION:-1.0.0}"
+          DEB_ROOT="deb-pkg"
+          mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/applications" "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps"
+          cp target/release/robs "$DEB_ROOT/usr/bin/robs"
+          cp target/release/robs-setup "$DEB_ROOT/usr/bin/robs-setup"
+          chmod 755 "$DEB_ROOT/usr/bin/robs" "$DEB_ROOT/usr/bin/robs-setup"
+          cp docs/robs-logo.svg "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/robs.svg"
+          printf '%s\n' \
+            '[Desktop Entry]' \
+            'Name=ROBS Studio' \
+            'Comment=Clean-room OBS Studio rewrite in Rust (wgpu + egui)' \
+            'Exec=/usr/bin/robs' \
+            'Icon=robs' \
+            'Terminal=false' \
+            'Type=Application' \
+            'Categories=AudioVideo;Recorder;Video;' \
+            > "$DEB_ROOT/usr/share/applications/robs.desktop"
+          printf '%s\n' \
+            'Package: robs' \
+            "Version: ${VERSION}" \
+            'Section: video' \
+            'Priority: optional' \
+            'Architecture: amd64' \
+            'Maintainer: ROBS Foundation <noreply@github.com>' \
+            'Description: Clean-room OBS Studio rewrite in Rust using egui and wgpu' \
+            > "$DEB_ROOT/DEBIAN/control"
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" dist/robs-linux-x86_64.deb
+
+      - name: Package macOS release (.dmg & .tar.gz)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p staging dist dmg-root
+          cp target/release/robs staging/robs
+          cp target/release/robs-setup staging/robs-setup
+          chmod +x staging/robs staging/robs-setup
+          cp README.md staging/
+          cp -r docs staging/docs
+          tar -czf dist/robs-macos-arm64.tar.gz -C staging .
+
+          # Create ROBS.app bundle and macOS .dmg disk image
+          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${VERSION:-1.0.0}"
+          APP_DIR="dmg-root/ROBS.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          cp target/release/robs "$APP_DIR/Contents/MacOS/robs"
+          cp target/release/robs-setup "$APP_DIR/Contents/MacOS/robs-setup"
+          chmod +x "$APP_DIR/Contents/MacOS/robs" "$APP_DIR/Contents/MacOS/robs-setup"
+          cp docs/robs-logo.svg "$APP_DIR/Contents/Resources/robs-logo.svg"
+          printf '%s\n' \
+            '<?xml version="1.0" encoding="UTF-8"?>' \
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+            '<plist version="1.0">' \
+            '<dict>' \
+            '  <key>CFBundleName</key>' \
+            '  <string>ROBS Studio</string>' \
+            '  <key>CFBundleDisplayName</key>' \
+            '  <string>ROBS Studio</string>' \
+            '  <key>CFBundleIdentifier</key>' \
+            '  <string>org.robs-foundation.robs</string>' \
+            '  <key>CFBundleVersion</key>' \
+            "  <string>${VERSION}</string>" \
+            '  <key>CFBundleShortVersionString</key>' \
+            "  <string>${VERSION}</string>" \
+            '  <key>CFBundleExecutable</key>' \
+            '  <string>robs</string>' \
+            '  <key>CFBundlePackageType</key>' \
+            '  <string>APPL</string>' \
+            '  <key>NSHighResolutionCapable</key>' \
+            '  <true/>' \
+            '</dict>' \
+            '</plist>' \
+            > "$APP_DIR/Contents/Info.plist"
+          ln -s /Applications dmg-root/Applications
+          hdiutil create -volname "ROBS Studio" -srcfolder dmg-root -ov -format UDZO dist/ROBS-macos-arm64.dmg
+
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.archive_name }}
+          name: ${{ matrix.artifact_name }}
           path: dist/*
           if-no-files-found: error
 
   publish:
     name: Publish GitHub Release
     needs: build
+    if: always()
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download built release archives
+      - name: Download built release artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
@@ -107,7 +189,8 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: |
-          sha256sum robs-windows-x86_64.zip robs-setup-windows-x86_64.exe robs-linux-x86_64.tar.gz robs-macos-arm64.tar.gz > SHA256SUMS.txt
+          ls -la
+          sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create and publish GitHub Release
@@ -117,9 +200,4 @@ jobs:
           name: "ROBS ${{ inputs.tag || github.ref_name }}"
           generate_release_notes: true
           make_latest: true
-          files: |
-            dist/robs-windows-x86_64.zip
-            dist/robs-setup-windows-x86_64.exe
-            dist/robs-linux-x86_64.tar.gz
-            dist/robs-macos-arm64.tar.gz
-            dist/SHA256SUMS.txt
+          files: dist/*

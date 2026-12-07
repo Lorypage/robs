@@ -1,5 +1,6 @@
 # Rust build artifacts
 /target
+/dist
 Cargo.lock
 
 # Reference repository (strictly architectural/behavioral reference, never tracked)
