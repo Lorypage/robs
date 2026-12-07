@@ -6,9 +6,9 @@ ROBS targets **1:1 behavioral compatibility** with OBS Studio (v31/v32) while el
 
 | Upstream Issue / Area | OBS Studio Symptom | ROBS Clean-Room Solution |
 | :--- | :--- | :--- |
-| **#14217 — Studio Mode State Desync** | Rapid/refused transitions could mutate stored Program scene out of sync with Preview and WebSocket state. | Transactional `ActiveTransition`: `program_scene` is only mutated on explicit commit (completion or T-bar `>= 0.90` release), with atomic swap and ordered `EventBus` emission. |
-| **#14268 — Recording / Stream Timer Drift** | Accumulated timer drift over long recordings/pauses. | Monotonic `std::time::Instant` tracking with exact pause-interval subtraction (zero float accumulation drift). |
-| **#13446 / #13803 — Start/Stop Recording Leaks** | Repeatedly starting and stopping outputs leaks buffers/handles over time. | Pure Rust RAII ownership of encoder sessions, muxer files, and GPU `ReadbackRing` buffers—verified across repeated start/stop cycles in tests. |
+| **#14217 - Studio Mode State Desync** | Rapid/refused transitions could mutate stored Program scene out of sync with Preview and WebSocket state. | Transactional `ActiveTransition`: `program_scene` is only mutated on explicit commit (completion or T-bar `>= 0.90` release), with atomic swap and ordered `EventBus` emission. |
+| **#14268 - Recording / Stream Timer Drift** | Accumulated timer drift over long recordings/pauses. | Monotonic `std::time::Instant` tracking with exact pause-interval subtraction (zero float accumulation drift). |
+| **#13446 / #13803 - Start/Stop Recording Leaks** | Repeatedly starting and stopping outputs leaks buffers/handles over time. | Pure Rust RAII ownership of encoder sessions, muxer files, and GPU `ReadbackRing` buffers - verified across repeated start/stop cycles in tests. |
 | **Encoder Stall Latency Spikes (v32 fix)** | Temporary encoder stalls caused unbounded queue latency. | Bounded packet queues with OBS NAL drop-priority (`Disposable` → `Low` → `High` → `Highest`) and Dynamic Bitrate (DBR) congestion controller. |
 | **Chapter Timestamps on File Split (v32 fix)** | Chapter markers had incorrect timestamps after GOP-aligned file splits. | Per-segment PTS/DTS rebasing in `HybridMp4Muxer` resets chapter offsets cleanly on every split boundary. |
 | **Audio Duplication in Studio Mode** | Sources present in both Preview and Program or nested scenes could double-mix. | Deduplicated `SourceId`-keyed `AudioMixer` channels guarantee each source is mixed once per tick regardless of scene references. |

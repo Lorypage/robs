@@ -1,0 +1,25 @@
+[package]
+name = "robs-setup"
+description = "Native egui installer, first-run setup wizard, and 1-click legacy OBS Studio migrator (robs-setup)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "robs-setup"
+path = "src/main.rs"
+
+[dependencies]
+robs-core.workspace = true
+robs-migrate.workspace = true
+
+dirs.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+serde.workspace = true
+sysinfo.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

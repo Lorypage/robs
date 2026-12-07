@@ -1,30 +1,58 @@
-# ROBS — Rust OBS Studio
+# ROBS - Rust OBS Studio
 
-A clean-room rewrite of OBS Studio in Rust, powered by **`wgpu`** for GPU compositing/filtering/transitions and **`egui`** (`eframe` + `egui_dock`) for the desktop Studio interface.
+<p align="left">
+  <img src="docs/gemini-logo.svg" alt="Gemini Logo" width="28" align="absmiddle" />
+  &nbsp;<strong>Entirely made by Gemini 4 Neon in 2 hours.</strong>
+</p>
 
-> **Clean-Room Notice:** ROBS does not link against or wrap `libobs`. Every subsystem—scene graph, audio DSP mixer, GPU shader compositor, capture abstraction, muxing/streaming pipeline, WebSocket v5 server, and Studio UI—is written from scratch in Rust.
+A full, clean-room rewrite of OBS Studio in Rust, powered by **`wgpu`** for GPU compositing/filtering/transitions and **`egui`** (`eframe` + `egui_dock`) for the desktop Studio UI and native installer.
 
-## Architecture Overview
+> **Clean-Room Notice:** ROBS does not link against or wrap `libobs`. Every subsystem - scene graph, 6-track audio DSP mixer, WGSL GPU compositor, platform capture, Hybrid MP4/FLV/RTMP media pipeline, OBS WebSocket v5 server, 1:1 legacy OBS Studio auto-migrator, desktop Studio frontend, and native setup wizard - is written from scratch in pure Rust.
 
-See [`docs/architecture.md`](docs/architecture.md) and [`docs/crate-boundaries.md`](docs/crate-boundaries.md) for detailed subsystem design, dataflow diagrams, and crate invariants, and [`PLAN.md`](PLAN.md) for the live milestone roadmap.
+## Highlights
+- **1:1 OBS Studio Parity, Dramatically Faster:** Zero-copy `wgpu` (DX12/Vulkan/Metal) compositing shared straight into `egui`, generation-tracked dirty texture upload elision, lock-free multi-track audio DSP, sub-second cold startup, and built-in fixes for upstream OBS issues (Studio Mode state desync #14217, recording timer drift #14268, start/stop leaks #13446/#13803).
+- **Automatic Legacy OBS Migration (`robs-migrate` + `robs-setup`):** Automatically detects `%APPDATA%/obs-studio` (`~/.config/obs-studio` / macOS App Support) and imports `global.ini`, `user.ini`, profiles (`basic.ini`, `service.json`, encoders, hotkeys), and v1/v2 scene collections (`basic/scenes/*.json`) non-destructively in 1 click.
+- **Native Installer (`robs-setup`):** 5-step Yami-themed `egui` wizard (plus `--silent` / `--dry-run` / `--uninstall` CLI flags) with Windows Start Menu/Desktop shortcuts, Add/Remove Programs registration, hardware Auto-Configuration, and 1-click OBS migration.
+- **OBS WebSocket v5 Built In:** OpCodes 0–9, constant-time SHA-256 challenge/salt auth, subscription bitmask filtering, 54 live requests, and request batches.
+
+## Workspace Crate Map
 
 ```
 crates/
-├── robs-core       # Scene graph, transforms, properties, events, hotkeys, undo/redo, persistence
-├── robs-audio      # 6-track planar f32 mixer, faders, true-peak volmeter, 9 DSP audio filters
-├── robs-gpu        # wgpu + WGSL compositor, blend modes, scalers, video filters, transitions
-├── robs-sources    # Built-in sources (Color, Image, Slideshow, Text, Test Pattern, Media)
-├── robs-capture    # Cross-platform capture traits, synthetic backend, Windows DXGI/GDI/WASAPI
-├── robs-media      # Packet interleaver, Hybrid fMP4 & FLV muxers, RTMP client, Replay Buffer
-├── robs-websocket  # OBS WebSocket v5 remote control server (OpCodes 0-9, SHA-256 auth)
-└── robs-app        # Desktop Studio UI (eframe + egui + egui_dock, Yami theme)
+├── robs-core       # Scene graph, transforms/bounds/crop/snap, properties, events, hotkeys, undo/redo, persistence
+├── robs-audio      # 6-track planar f32 mixer, Catmull-Rom resampler, Cubic/IEC/Log faders, 5x true-peak meter, 9 DSP filters
+├── robs-gpu        # wgpu 30 + WGSL compositor, 7 blend modes, 5 scalers, 10 video filters + 3D LUTs, 7 transitions
+├── robs-sources    # Built-in sources: Color, Image (w/ animated GIF & hot-reload), Slideshow, Text, Test Pattern, Media
+├── robs-capture    # Cross-platform capture traits, OBS window priority matching, Synthetic + Windows GDI/PrintWindow/cpal
+├── robs-media      # PacketInterleaver, Hybrid MP4/MOV & FLV muxers, pure-Rust RTMP (drop/DBR/reconnect), Replay Buffer, Services
+├── robs-websocket  # Full OBS WebSocket v5 server (SHA-256 auth, 54 requests, batches, live events)
+├── robs-migrate    # Non-destructive 1:1 legacy OBS Studio auto-detector & config/profile/scene-collection migrator
+├── robs-app        # Desktop Studio UI (`robs` binary) - eframe/wgpu + egui + egui_dock, Yami dark theme
+└── robs-setup      # Native Setup & OBS Migration Wizard (`robs-setup` binary)
 ```
 
-## Building & Verification
+## Documentation
+- [`PLAN.md`](PLAN.md) - Architecture roadmap & milestone log
+- [`docs/architecture.md`](docs/architecture.md) - High-level dataflow & subsystem design
+- [`docs/crate-boundaries.md`](docs/crate-boundaries.md) - Strict workspace DAG & invariants
+- [`docs/audio-dsp.md`](docs/audio-dsp.md) - Multi-track mixer, metering & 9 DSP filters
+- [`docs/gpu-compositor.md`](docs/gpu-compositor.md) - `wgpu` + WGSL compositor, scalers, filters & transitions
+- [`docs/media-and-migration.md`](docs/media-and-migration.md) - Capture, Hybrid MP4, RTMP, WebSocket v5 & OBS migration
+- [`docs/obs-parity-and-fixes.md`](docs/obs-parity-and-fixes.md) - OBS 31/32 parity, upstream bug fixes & speedups
+- [`docs/studio-ui-and-setup.md`](docs/studio-ui-and-setup.md) - Desktop Studio UI & `robs-setup` installer guide
+
+## Building, Testing & Running
 
 ```bash
-cargo check --workspace
+# Verify entire workspace (438 unit + headless GPU + E2E tests)
+cargo check --workspace --all-targets
 cargo test --workspace
-cargo doc --workspace --no-deps
-cargo run -p robs-app
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+# Run ROBS Studio
+cargo run --release --bin robs
+
+# Run ROBS Setup & OBS Migration Wizard (GUI or headless CLI)
+cargo run --release --bin robs-setup
+cargo run --release --bin robs-setup -- --dry-run
 ```

@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v1.0.0) when triggered manually"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build Release (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            archive_name: robs-windows-x86_64.zip
+          - os: ubuntu-latest
+            archive_name: robs-linux-x86_64.tar.gz
+          - os: macos-latest
+            archive_name: robs-macos-arm64.tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio and GUI system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libx11-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgtk-3-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --bin robs --bin robs-setup
+
+      - name: Package Windows release archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path staging | Out-Null
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/robs.exe staging/
+          Copy-Item target/release/robs-setup.exe staging/
+          Copy-Item target/release/robs-setup.exe dist/robs-setup-windows-x86_64.exe
+          Copy-Item README.md staging/
+          Copy-Item -Recurse docs staging/docs
+          Compress-Archive -Path staging/* -DestinationPath "dist/${{ matrix.archive_name }}" -Force
+
+      - name: Package Unix release archive
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p staging dist
+          cp target/release/robs staging/
+          cp target/release/robs-setup staging/
+          chmod +x staging/robs staging/robs-setup
+          cp README.md staging/
+          cp -r docs staging/docs
+          tar -czf "dist/${{ matrix.archive_name }}" -C staging .
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive_name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download built release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum robs-windows-x86_64.zip robs-setup-windows-x86_64.exe robs-linux-x86_64.tar.gz robs-macos-arm64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create and publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "ROBS ${{ inputs.tag || github.ref_name }}"
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            dist/robs-windows-x86_64.zip
+            dist/robs-setup-windows-x86_64.exe
+            dist/robs-linux-x86_64.tar.gz
+            dist/robs-macos-arm64.tar.gz
+            dist/SHA256SUMS.txt

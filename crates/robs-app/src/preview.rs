@@ -1,0 +1,2671 @@
+//! Interactive OBS Preview Canvas, Studio Mode dual viewport + T-Bar, direct scene-item
+//! manipulation, OBS overlay rendering, right-click context menu, and Source Context Bar.
+//!
+//! This module implements:
+//! - [`render_preview_workspace`]: switches seamlessly between single-canvas Normal Mode and
+//!   dual-viewport Studio Mode (Preview + Transition Controls / T-Bar + Program, in either
+//!   side-by-side or portrait layout), complete with the bottom zoom/scale bar and
+//!   [`render_context_bar`].
+//! - [`render_interactive_canvas`]: bidirectional canvas/screen projection ([`CanvasViewport`]),
+//!   safe-area overlays, hover & selection bounds, green dashed crop edges, 8 resize handles +
+//!   rotation stem/handle, cyan snapping guides, pixel spacing helpers, marquee multi-selection,
+//!   aspect-locked/unlocked scaling, `Alt`-edge cropping, center rotation with angle snapping,
+//!   `Space`-drag panning, scroll zooming, keyboard arrow nudging, and the full OBS context menu.
+//! - [`render_context_bar`]: quick source action bar displaying source icon/name, Properties,
+//!   Filters, Edit Transform, and type-specific inline controls (`color_source`, `text_source`,
+//!   and `media_source`).
+
+use glam::{Mat4, Vec2, Vec3};
+use robs_core::{
+    Aabb, BlendMethod, BlendMode, BoundsType, HandleKind, OrderMove, ScaleType, SceneId,
+    SceneItemId, SnapGuide, SourceId, StudioEngine, TBarReleaseOutcome, Transform2D, compute_snap,
+};
+
+use crate::runtime::StudioRuntime;
+use crate::state::{PreviewDrag, PreviewScaleMode, PreviewState, UiState};
+use crate::theme::{
+    BG_BASE, BG_PREVIEW, CROP_GREEN, GREY5, HOVER_BLUE, INPUT_BG, PRIMARY, SELECT_RED, SNAP_CYAN,
+    TEXT, TEXT_MUTED,
+};
+
+/// Minimum discrete preview zoom step (`8^(-32/32) = 0.125×`, i.e. 12.5%).
+pub const MIN_ZOOM_LEVEL: i32 = -32;
+
+/// Maximum discrete preview zoom step (`8^(+32/32) = 8.0×`, i.e. 800%).
+pub const MAX_ZOOM_LEVEL: i32 = 32;
+
+/// Default screen-space length of the rotation handle stem above `TopCenter`, in logical pixels.
+const ROTATE_STEM_SCREEN_PX: f32 = 24.0;
+
+/// Square side length of the 8 resize handles, in logical screen pixels.
+const HANDLE_SIZE_SCREEN_PX: f32 = 8.0;
+
+/// Radius of the circular rotation handle, in logical screen pixels.
+const ROTATE_HANDLE_RADIUS_PX: f32 = 5.0;
+
+/// Hit-test capture radius around manipulation handles, in logical screen pixels.
+const HANDLE_HIT_RADIUS_SCREEN_PX: f32 = 10.0;
+
+/// Broadcast safe-area overlay color (`0xFFD0D0D0` in OBS).
+const SAFE_AREA_COLOR: egui::Color32 = egui::Color32::from_rgb(0xD0, 0xD0, 0xD0);
+
+/// Letterbox margin inside the preview viewport when fitting to window.
+const FIT_WINDOW_MARGIN_PX: f32 = 12.0;
+
+/// Computes the exponential OBS preview zoom multiplier `8^(level / 32)` clamped to
+/// [`MIN_ZOOM_LEVEL`]..=[`MAX_ZOOM_LEVEL`].
+///
+/// - `level = 0` yields `1.0` (100%).
+/// - `level = 32` yields `8.0` (800%).
+/// - `level = -32` yields `0.125` (12.5%).
+#[must_use]
+pub fn zoom_factor(zoom_level: i32) -> f32 {
+    let clamped = zoom_level.clamp(MIN_ZOOM_LEVEL, MAX_ZOOM_LEVEL);
+    8.0_f32.powf(clamped as f32 / 32.0)
+}
+
+/// Bidirectional coordinate projection between logical OBS canvas pixels and screen-space
+/// `egui` logical points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasViewport {
+    /// Screen-space rectangle occupied by the rendered canvas surface.
+    pub canvas_rect: egui::Rect,
+    /// Logical base canvas dimensions `(width, height)` in pixels.
+    pub canvas_size: Vec2,
+    /// Uniform scale factor mapping canvas pixels to screen points (`screen_pt / canvas_px`).
+    pub scale: f32,
+}
+
+impl CanvasViewport {
+    /// Computes the screen-space canvas placement inside `viewport_rect` for the given
+    /// `canvas_size`, `output_size`, [`PreviewScaleMode`], discrete `zoom_level`, and
+    /// screen-space `pan_offset`.
+    #[must_use]
+    pub fn compute(
+        viewport_rect: egui::Rect,
+        canvas_size: Vec2,
+        output_size: Vec2,
+        scale_mode: PreviewScaleMode,
+        zoom_level: i32,
+        pan_offset: egui::Vec2,
+    ) -> Self {
+        let safe_canvas = Vec2::new(
+            if canvas_size.x.is_finite() {
+                canvas_size.x.max(1.0)
+            } else {
+                1920.0
+            },
+            if canvas_size.y.is_finite() {
+                canvas_size.y.max(1.0)
+            } else {
+                1080.0
+            },
+        );
+        let safe_output = Vec2::new(
+            if output_size.x.is_finite() {
+                output_size.x.max(1.0)
+            } else {
+                safe_canvas.x
+            },
+            if output_size.y.is_finite() {
+                output_size.y.max(1.0)
+            } else {
+                safe_canvas.y
+            },
+        );
+
+        let zoom = zoom_factor(zoom_level);
+        let base_scale = match scale_mode {
+            PreviewScaleMode::ScaleToWindow => {
+                let margin = if viewport_rect.width() > 64.0 && viewport_rect.height() > 64.0 {
+                    FIT_WINDOW_MARGIN_PX
+                } else {
+                    0.0
+                };
+                let avail_w = (viewport_rect.width() - margin * 2.0).max(1.0);
+                let avail_h = (viewport_rect.height() - margin * 2.0).max(1.0);
+                (avail_w / safe_canvas.x).min(avail_h / safe_canvas.y)
+            }
+            PreviewScaleMode::Canvas => 1.0,
+            PreviewScaleMode::Output => {
+                (safe_output.x / safe_canvas.x).min(safe_output.y / safe_canvas.y)
+            }
+        };
+
+        let scale = (base_scale * zoom).max(1e-4);
+        let screen_size = egui::vec2(safe_canvas.x * scale, safe_canvas.y * scale);
+        let center = viewport_rect.center() + pan_offset;
+        let canvas_rect = egui::Rect::from_center_size(center, screen_size);
+
+        Self {
+            canvas_rect,
+            canvas_size: safe_canvas,
+            scale,
+        }
+    }
+
+    /// Maps a point in canvas pixel coordinates to screen-space `egui` coordinates.
+    #[must_use]
+    pub fn canvas_to_screen(&self, canvas_pt: Vec2) -> egui::Pos2 {
+        egui::pos2(
+            self.canvas_rect.min.x + canvas_pt.x * self.scale,
+            self.canvas_rect.min.y + canvas_pt.y * self.scale,
+        )
+    }
+
+    /// Maps a screen-space `egui` point back into logical canvas pixel coordinates.
+    #[must_use]
+    pub fn screen_to_canvas(&self, screen_pt: egui::Pos2) -> Vec2 {
+        let inv = 1.0 / self.scale.max(1e-6);
+        Vec2::new(
+            (screen_pt.x - self.canvas_rect.min.x) * inv,
+            (screen_pt.y - self.canvas_rect.min.y) * inv,
+        )
+    }
+
+    /// Maps a canvas-space [`Aabb`] into a screen-space [`egui::Rect`].
+    #[must_use]
+    pub fn aabb_to_screen(&self, aabb: Aabb) -> egui::Rect {
+        egui::Rect::from_min_max(
+            self.canvas_to_screen(aabb.min),
+            self.canvas_to_screen(aabb.max),
+        )
+    }
+}
+
+/// Maps a point from canvas pixel space to screen space using `viewport`.
+#[must_use]
+pub fn canvas_to_screen(viewport: &CanvasViewport, canvas_pt: Vec2) -> egui::Pos2 {
+    viewport.canvas_to_screen(canvas_pt)
+}
+
+/// Maps a point from screen space to canvas pixel space using `viewport`.
+#[must_use]
+pub fn screen_to_canvas(viewport: &CanvasViewport, screen_pt: egui::Pos2) -> Vec2 {
+    viewport.screen_to_canvas(screen_pt)
+}
+
+/// Normalizes an angle in degrees into `[0.0, 360.0)`.
+#[must_use]
+pub fn normalize_angle_deg(deg: f32) -> f32 {
+    let mut a = deg % 360.0;
+    if a < 0.0 {
+        a += 360.0;
+    }
+    if (a - 360.0).abs() < 1e-4 || a.abs() < 1e-6 {
+        0.0
+    } else {
+        a
+    }
+}
+
+/// Applies OBS-compatible rotation snapping to `raw_deg`.
+///
+/// - When `shift` is held, snaps unconditionally to the nearest `15°` increment.
+/// - Otherwise, when `snap_enabled` is `true`, snaps within `5°` of any `45°` multiple.
+#[must_use]
+pub fn snap_rotation_deg(raw_deg: f32, shift: bool, snap_enabled: bool) -> f32 {
+    let norm = normalize_angle_deg(raw_deg);
+    if shift {
+        return normalize_angle_deg((norm / 15.0).round() * 15.0);
+    }
+    if snap_enabled {
+        let nearest_45 = (norm / 45.0).round() * 45.0;
+        if (norm - nearest_45).abs() <= 5.0 {
+            return normalize_angle_deg(nearest_45);
+        }
+    }
+    norm
+}
+
+/// Unpacks an OBS `0xAABBGGRR` packed color integer into an [`egui::Color32`].
+#[must_use]
+pub fn unpack_abgr_to_color32(packed_abgr: u32) -> egui::Color32 {
+    let r = (packed_abgr & 0xFF) as u8;
+    let g = ((packed_abgr >> 8) & 0xFF) as u8;
+    let b = ((packed_abgr >> 16) & 0xFF) as u8;
+    let a = ((packed_abgr >> 24) & 0xFF) as u8;
+    egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+/// Packs an [`egui::Color32`] into OBS's `0xAABBGGRR` color format (used by `color_source`).
+#[must_use]
+pub fn pack_color32_to_abgr(color: egui::Color32) -> u32 {
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16) | (u32::from(a) << 24)
+}
+
+/// Renders the complete preview workspace (Normal Mode or Studio Mode dual viewport + T-Bar),
+/// the bottom zoom/scale toolbar, and the optional Source Context Bar.
+pub fn render_preview_workspace(
+    ui: &mut egui::Ui,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+) {
+    let (studio_mode, portrait, show_context_bar) = {
+        let eng = runtime.engine.read();
+        (
+            eng.global.ui.studio_mode,
+            eng.global.ui.studio_portrait_layout,
+            eng.global.ui.show_context_bar,
+        )
+    };
+
+    let spacing_y = ui.spacing().item_spacing.y;
+    let zoom_bar_h = 28.0;
+    let context_bar_h = if show_context_bar { 34.0 } else { 0.0 };
+    let reserved_bottom = zoom_bar_h
+        + spacing_y
+        + if show_context_bar {
+            context_bar_h + spacing_y
+        } else {
+            0.0
+        };
+    let main_h = (ui.available_height() - reserved_bottom).max(120.0);
+    let main_w = ui.available_width().max(160.0);
+
+    ui.vertical(|ui| {
+        ui.allocate_ui(egui::vec2(main_w, main_h), |ui| {
+            if studio_mode {
+                render_studio_mode_viewports(ui, runtime, ui_state, portrait);
+            } else {
+                let scene_id = runtime.engine.read().active_edit_scene_id();
+                let tex_id = runtime.program_tex_id.or(runtime.preview_tex_id);
+                render_interactive_canvas(
+                    ui,
+                    runtime,
+                    ui_state,
+                    scene_id,
+                    tex_id,
+                    egui::Id::unique("normal_preview_canvas"),
+                );
+            }
+        });
+
+        render_zoom_scale_bar(ui, runtime, ui_state);
+
+        if show_context_bar {
+            render_context_bar(ui, runtime, ui_state);
+        }
+    });
+}
+
+/// Renders the Studio Mode dual-viewport layout (Preview Pane, Center Transition Controls +
+/// T-Bar, and read-only Program Pane) in either side-by-side or portrait orientation.
+fn render_studio_mode_viewports(
+    ui: &mut egui::Ui,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+    portrait: bool,
+) {
+    let (preview_scene_id, program_scene_id, preview_name, program_name, is_live) = {
+        let eng = runtime.engine.read();
+        let prev_id = eng
+            .collection
+            .current_preview_scene
+            .or(eng.collection.current_scene);
+        let prog_id = eng.collection.current_scene;
+        let prev_name = prev_id
+            .and_then(|id| eng.get_scene(id))
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "None".to_owned());
+        let prog_name = prog_id
+            .and_then(|id| eng.get_scene(id))
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "None".to_owned());
+        let live = eng.streaming || eng.recording;
+        (prev_id, prog_id, prev_name, prog_name, live)
+    };
+
+    let preview_tex = runtime.preview_tex_id;
+    let program_tex = runtime.program_tex_id;
+
+    let avail = ui.available_size();
+    let header_h = 22.0;
+
+    if portrait {
+        let controls_h = 64.0_f32.min((avail.y * 0.22).max(48.0));
+        let pane_h = ((avail.y - controls_h - 12.0) * 0.5).max(80.0);
+
+        ui.vertical(|ui| {
+            // Top: Preview Pane.
+            ui.allocate_ui(egui::vec2(avail.x, pane_h), |ui| {
+                render_pane_header(ui, &format!("Preview: {preview_name}"), false, header_h);
+                render_interactive_canvas(
+                    ui,
+                    runtime,
+                    ui_state,
+                    preview_scene_id,
+                    preview_tex,
+                    egui::Id::unique("studio_preview_canvas"),
+                );
+            });
+
+            // Middle: Transition Controls + T-Bar (horizontal).
+            ui.allocate_ui(egui::vec2(avail.x, controls_h), |ui| {
+                render_studio_transition_controls(ui, runtime, ui_state, true);
+            });
+
+            // Bottom: Program Pane (read-only).
+            ui.allocate_ui(egui::vec2(avail.x, pane_h), |ui| {
+                render_pane_header(ui, &format!("Program: {program_name}"), is_live, header_h);
+                render_readonly_program_canvas(ui, runtime, program_scene_id, program_tex);
+            });
+        });
+    } else {
+        let controls_w = 152.0_f32.min((avail.x * 0.24).max(110.0));
+        let pane_w = ((avail.x - controls_w - 16.0) * 0.5).max(120.0);
+        let pane_h = avail.y.max(100.0);
+
+        ui.horizontal_top(|ui| {
+            // Left: Preview Pane.
+            ui.allocate_ui(egui::vec2(pane_w, pane_h), |ui| {
+                ui.vertical(|ui| {
+                    render_pane_header(ui, &format!("Preview: {preview_name}"), false, header_h);
+                    render_interactive_canvas(
+                        ui,
+                        runtime,
+                        ui_state,
+                        preview_scene_id,
+                        preview_tex,
+                        egui::Id::unique("studio_preview_canvas"),
+                    );
+                });
+            });
+
+            // Center: Transition Controls + T-Bar.
+            ui.allocate_ui(egui::vec2(controls_w, pane_h), |ui| {
+                render_studio_transition_controls(ui, runtime, ui_state, false);
+            });
+
+            // Right: Program Pane (read-only).
+            ui.allocate_ui(egui::vec2(pane_w, pane_h), |ui| {
+                ui.vertical(|ui| {
+                    render_pane_header(ui, &format!("Program: {program_name}"), is_live, header_h);
+                    render_readonly_program_canvas(ui, runtime, program_scene_id, program_tex);
+                });
+            });
+        });
+    }
+}
+
+/// Renders a compact OBS Studio Mode viewport header strip (`Preview: ...` or `Program: ...`).
+fn render_pane_header(ui: &mut egui::Ui, title: &str, live_dot: bool, height: f32) {
+    egui::Frame::new()
+        .fill(BG_BASE)
+        .stroke(egui::Stroke::new(1.0, GREY5))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.set_min_height((height - 4.0).max(16.0));
+            ui.horizontal_centered(|ui| {
+                if live_dot {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 4.0, SELECT_RED);
+                }
+                ui.label(
+                    egui::RichText::new(title)
+                        .color(TEXT)
+                        .strong()
+                        .size(12.0),
+                );
+            });
+        });
+}
+
+/// Renders the Studio Mode center Transition Controls panel: `Transition` button,
+/// `Swap Scenes` checkbox, `Quick Transitions` buttons, and interactive T-Bar slider.
+fn render_studio_transition_controls(
+    ui: &mut egui::Ui,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+    horizontal_strip: bool,
+) {
+    let tbar_mem_id = egui::Id::unique("robs_studio_tbar_value");
+    let (active_progress, has_manual_tbar) = {
+        let eng = runtime.engine.read();
+        match eng.active_transition.as_ref().filter(|t| t.manual) {
+            Some(t) => (t.tbar.progress, true),
+            None => (0.0, false),
+        }
+    };
+    let mut tbar_value = if has_manual_tbar {
+        ui.ctx()
+            .data(|d| d.get_temp::<f32>(tbar_mem_id))
+            .unwrap_or(active_progress)
+    } else {
+        ui.ctx().data_mut(|d| d.insert_temp(tbar_mem_id, 0.0_f32));
+        0.0
+    };
+
+    egui::Frame::new()
+        .fill(BG_BASE)
+        .stroke(egui::Stroke::new(1.0, GREY5))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::same(6))
+        .show(ui, |ui| {
+            if horizontal_strip {
+                ui.horizontal_centered(|ui| {
+                    let tr_btn = egui::Button::new(
+                        egui::RichText::new("Transition").color(TEXT).strong(),
+                    )
+                    .fill(PRIMARY);
+                    if ui.add(tr_btn).clicked() {
+                        trigger_transition_with_swap(runtime, ui_state.studio_swap_scenes);
+                    }
+
+                    ui.checkbox(&mut ui_state.studio_swap_scenes, "Swap Scenes");
+
+                    let quick_list = ui_state.quick_transitions.clone();
+                    for (name, type_id, duration_ms) in &quick_list {
+                        if ui.button(name).clicked() {
+                            trigger_quick_transition(
+                                runtime,
+                                type_id,
+                                *duration_ms,
+                                ui_state.studio_swap_scenes,
+                            );
+                        }
+                    }
+
+                    ui.separator();
+                    ui.label(egui::RichText::new("T-Bar").color(TEXT_MUTED).size(11.0));
+                    render_tbar_slider(ui, runtime, ui_state, &mut tbar_value, tbar_mem_id, false);
+                });
+            } else {
+                ui.vertical_centered_justified(|ui| {
+                    ui.add_space(4.0);
+                    let tr_btn = egui::Button::new(
+                        egui::RichText::new("Transition").color(TEXT).strong(),
+                    )
+                    .fill(PRIMARY)
+                    .min_size(egui::vec2(ui.available_width(), 28.0));
+                    if ui.add(tr_btn).clicked() {
+                        trigger_transition_with_swap(runtime, ui_state.studio_swap_scenes);
+                    }
+
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut ui_state.studio_swap_scenes, "Swap Scenes");
+
+                    if !ui_state.quick_transitions.is_empty() {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Quick Transitions")
+                                .color(TEXT_MUTED)
+                                .size(11.0),
+                        );
+                        let quick_list = ui_state.quick_transitions.clone();
+                        for (name, type_id, duration_ms) in &quick_list {
+                            let label = if *duration_ms > 0 {
+                                format!("{name} ({duration_ms}ms)")
+                            } else {
+                                name.clone()
+                            };
+                            if ui.button(label).clicked() {
+                                trigger_quick_transition(
+                                    runtime,
+                                    type_id,
+                                    *duration_ms,
+                                    ui_state.studio_swap_scenes,
+                                );
+                            }
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    let display_progress = if has_manual_tbar {
+                        active_progress
+                    } else {
+                        tbar_value
+                    };
+                    let pct = (display_progress * 100.0).round() as i32;
+                    ui.label(
+                        egui::RichText::new(format!("T-Bar ({pct}%)"))
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                    );
+                    render_tbar_slider(ui, runtime, ui_state, &mut tbar_value, tbar_mem_id, false);
+                });
+            }
+        });
+}
+
+/// Renders the interactive Studio Mode T-Bar slider (`0.0..=1.0`) wired to
+/// `StudioEngine::set_tbar_position` during drag and `StudioEngine::release_tbar` on release.
+fn render_tbar_slider(
+    ui: &mut egui::Ui,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+    tbar_value: &mut f32,
+    tbar_mem_id: egui::Id,
+    vertical: bool,
+) {
+    let mut slider = egui::Slider::new(tbar_value, 0.0..=1.0)
+        .show_value(false)
+        .trailing_fill(true);
+    if vertical {
+        slider = slider.vertical();
+    }
+
+    let resp = ui.add(slider);
+    if resp.dragged() || resp.changed() {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(tbar_mem_id, *tbar_value));
+        let _ = runtime.engine.write().set_tbar_position(*tbar_value);
+    }
+    if resp.drag_stopped() {
+        let next_value = {
+            let mut eng = runtime.engine.write();
+            let prev_program = eng.active_transition.as_ref().map(|t| t.from_scene);
+            match eng.release_tbar() {
+                Some(TBarReleaseOutcome::Commit) => {
+                    if ui_state.studio_swap_scenes {
+                        if let Some(old_prog) = prev_program {
+                            let _ = eng.set_preview_scene(old_prog);
+                        }
+                    }
+                    0.0
+                }
+                Some(TBarReleaseOutcome::Cancel) | None => 0.0,
+                Some(TBarReleaseOutcome::Hold) => eng
+                    .active_transition
+                    .as_ref()
+                    .map_or(0.0, |active| active.tbar.target),
+            }
+        };
+        *tbar_value = next_value;
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(tbar_mem_id, next_value));
+    }
+}
+
+/// Triggers the active Studio Mode transition on an already-locked [`StudioEngine`] and
+/// optionally swaps Preview to the outgoing Program scene.
+fn trigger_transition_with_swap_locked(eng: &mut StudioEngine, swap_scenes: bool) {
+    let prev_program = eng.collection.current_scene;
+    if eng.trigger_studio_transition().is_ok() && swap_scenes {
+        if let Some(old_prog) = prev_program {
+            let _ = eng.set_preview_scene(old_prog);
+        }
+    }
+}
+
+/// Triggers the active Studio Mode transition and optionally swaps Preview to the outgoing
+/// Program scene.
+fn trigger_transition_with_swap(runtime: &mut StudioRuntime, swap_scenes: bool) {
+    let mut eng = runtime.engine.write();
+    trigger_transition_with_swap_locked(&mut eng, swap_scenes);
+}
+
+/// Temporarily applies a Quick Transition preset + duration, triggers the Studio Mode
+/// transition, restores the default transition selection, and optionally swaps scenes.
+fn trigger_quick_transition(
+    runtime: &mut StudioRuntime,
+    transition_type_id: &str,
+    duration_ms: u32,
+    swap_scenes: bool,
+) {
+    let mut eng = runtime.engine.write();
+    let target_tr_id = eng
+        .collection
+        .transitions
+        .iter()
+        .find(|t| t.type_id == transition_type_id)
+        .or_else(|| {
+            eng.collection
+                .transitions
+                .iter()
+                .find(|t| t.name.eq_ignore_ascii_case(transition_type_id))
+        })
+        .map(|t| t.id);
+
+    let prev_tr = eng.collection.current_transition;
+    let prev_dur = eng.collection.transition_duration_ms;
+
+    if let Some(tr_id) = target_tr_id {
+        let _ = eng.set_current_transition(tr_id);
+    }
+    eng.set_transition_duration(duration_ms);
+    trigger_transition_with_swap_locked(&mut eng, swap_scenes);
+
+    if let Some(orig_id) = prev_tr {
+        let _ = eng.set_current_transition(orig_id);
+    }
+    eng.set_transition_duration(prev_dur);
+}
+
+/// Renders the read-only live Program viewport used on the right/bottom side of Studio Mode.
+fn render_readonly_program_canvas(
+    ui: &mut egui::Ui,
+    runtime: &StudioRuntime,
+    program_scene_id: Option<SceneId>,
+    tex_id: Option<egui::TextureId>,
+) {
+    let avail = ui.available_size();
+    let (viewport_rect, _resp) = ui.allocate_exact_size(
+        egui::vec2(avail.x.max(16.0), avail.y.max(16.0)),
+        egui::Sense::hover(),
+    );
+
+    let eng = runtime.engine.read();
+    let canvas_size = Vec2::new(
+        eng.profile.video.base_width.max(1) as f32,
+        eng.profile.video.base_height.max(1) as f32,
+    );
+    let output_size = Vec2::new(
+        eng.profile.video.output_width.max(1) as f32,
+        eng.profile.video.output_height.max(1) as f32,
+    );
+    let vp = CanvasViewport::compute(
+        viewport_rect,
+        canvas_size,
+        output_size,
+        PreviewScaleMode::ScaleToWindow,
+        0,
+        egui::Vec2::ZERO,
+    );
+
+    let painter = ui.painter().with_clip_rect(viewport_rect);
+    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, BG_PREVIEW);
+    draw_canvas_surface(&painter, &eng, program_scene_id, &vp, tex_id);
+
+    if eng.global.ui.show_safe_areas {
+        draw_safe_areas(&painter, &vp);
+    }
+}
+
+/// Temp-memory key storing multi-item initial transforms during a canvas body drag.
+fn multi_move_mem_id(canvas_id: egui::Id) -> egui::Id {
+    canvas_id.with("robs_multi_move_snapshot")
+}
+
+/// Persists initial `(item_id, transform, source_size)` snapshots for a multi-item drag.
+fn store_multi_move_snapshot(
+    ctx: &egui::Context,
+    canvas_id: egui::Id,
+    items: Vec<(SceneItemId, Transform2D, Vec2)>,
+) {
+    ctx.data_mut(|d| d.insert_temp(multi_move_mem_id(canvas_id), items));
+}
+
+/// Loads stored multi-item drag snapshots, if present.
+fn load_multi_move_snapshot(
+    ctx: &egui::Context,
+    canvas_id: egui::Id,
+) -> Option<Vec<(SceneItemId, Transform2D, Vec2)>> {
+    ctx.data(|d| d.get_temp(multi_move_mem_id(canvas_id)))
+}
+
+/// Clears any stored multi-item drag snapshots.
+fn clear_multi_move_snapshot(ctx: &egui::Context, canvas_id: egui::Id) {
+    ctx.data_mut(|d| {
+        d.remove_temp::<Vec<(SceneItemId, Transform2D, Vec2)>>(multi_move_mem_id(canvas_id));
+    });
+}
+
+/// Renders the interactive OBS Preview Canvas with full direct manipulation, overlays,
+/// keyboard arrow nudging, pan/zoom controls, and right-click OBS context menu.
+pub fn render_interactive_canvas(
+    ui: &mut egui::Ui,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+    scene_id: Option<SceneId>,
+    tex_id: Option<egui::TextureId>,
+    canvas_id: egui::Id,
+) {
+    let avail = ui.available_size();
+    let (viewport_rect, _) = ui.allocate_exact_size(
+        egui::vec2(avail.x.max(16.0), avail.y.max(16.0)),
+        egui::Sense::hover(),
+    );
+    let response = ui.interact(viewport_rect, canvas_id, egui::Sense::click_and_drag());
+
+    let (canvas_size, output_size, preview_locked) = {
+        let eng = runtime.engine.read();
+        (
+            Vec2::new(
+                eng.profile.video.base_width.max(1) as f32,
+                eng.profile.video.base_height.max(1) as f32,
+            ),
+            Vec2::new(
+                eng.profile.video.output_width.max(1) as f32,
+                eng.profile.video.output_height.max(1) as f32,
+            ),
+            eng.global.ui.preview_locked,
+        )
+    };
+
+    let vp = CanvasViewport::compute(
+        viewport_rect,
+        canvas_size,
+        output_size,
+        ui_state.preview.scale_mode,
+        ui_state.preview.zoom_level,
+        ui_state.preview.pan_offset,
+    );
+    ui_state.preview.last_canvas_rect = Some(vp.canvas_rect);
+
+    // Handle scroll zoom and Space/Middle-button panning before item interactions.
+    let (shift, ctrl, alt, space_down, scroll_y) = ui.input(|i| {
+        (
+            i.modifiers.shift,
+            i.modifiers.ctrl || i.modifiers.command,
+            i.modifiers.alt,
+            i.key_down(egui::Key::Space),
+            i.smooth_scroll_delta.y,
+        )
+    });
+
+    if response.hovered()
+        && scroll_y.abs() > 0.0
+        && (ctrl || ui_state.preview.scale_mode != PreviewScaleMode::ScaleToWindow)
+    {
+        let step = if scroll_y > 0.0 { 2 } else { -2 };
+        ui_state.preview.zoom_level = (ui_state.preview.zoom_level + step)
+            .clamp(MIN_ZOOM_LEVEL, MAX_ZOOM_LEVEL);
+    }
+
+    let is_panning = response.dragged_by(egui::PointerButton::Middle)
+        || (space_down && response.dragged_by(egui::PointerButton::Primary));
+    if is_panning {
+        ui_state.preview.pan_offset += response.drag_delta();
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if space_down && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+
+    // Handle direct scene-item manipulation when unlocked and not panning.
+    if let Some(sid) = scene_id {
+        if !preview_locked && !is_panning && !space_down {
+            handle_canvas_interaction(
+                ui,
+                &response,
+                runtime,
+                &mut ui_state.preview,
+                sid,
+                canvas_id,
+                &vp,
+                canvas_size,
+                shift,
+                ctrl,
+                alt,
+            );
+        } else if preview_locked {
+            ui_state.preview.hovered_item = None;
+            ui_state.preview.drag = None;
+            ui_state.preview.marquee_start = None;
+            ui_state.preview.marquee_current = None;
+            ui_state.preview.active_guides.clear();
+            clear_multi_move_snapshot(ui.ctx(), canvas_id);
+        }
+
+        // Right-click selection: if secondary-clicking an unselected item, select it before
+        // opening the context menu (matches OBS Studio).
+        if response.secondary_clicked() && !preview_locked {
+            if let Some(pos_screen) = response.interact_pointer_pos() {
+                let pos_canvas = vp.screen_to_canvas(pos_screen);
+                let mut eng = runtime.engine.write();
+                if let Some(hit_id) = hit_test_top_item(&eng, sid, pos_canvas, canvas_size) {
+                    let already_selected = eng
+                        .get_scene(sid)
+                        .and_then(|s| s.get_item(hit_id))
+                        .is_some_and(|it| it.selected);
+                    if !already_selected {
+                        if let Some(scene) = eng.get_scene_mut(sid) {
+                            scene.select_item(hit_id, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Attach the OBS right-click context menu.
+        response.context_menu(|ui| {
+            render_canvas_context_menu(ui, runtime, ui_state, sid, canvas_size);
+        });
+    }
+
+    // Recompute viewport in case scroll/pan changed during this frame.
+    let vp = CanvasViewport::compute(
+        viewport_rect,
+        canvas_size,
+        output_size,
+        ui_state.preview.scale_mode,
+        ui_state.preview.zoom_level,
+        ui_state.preview.pan_offset,
+    );
+    ui_state.preview.last_canvas_rect = Some(vp.canvas_rect);
+
+    // Draw backdrop, GPU surface (or checkerboard), and all OBS overlays.
+    let painter = ui.painter().with_clip_rect(viewport_rect);
+    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, BG_PREVIEW);
+    {
+        let eng = runtime.engine.read();
+        draw_canvas_surface(&painter, &eng, scene_id, &vp, tex_id);
+
+        if eng.global.ui.show_safe_areas {
+            draw_safe_areas(&painter, &vp);
+        }
+
+        if let Some(sid) = scene_id {
+            draw_item_overlays(&painter, &eng, &ui_state.preview, sid, &vp, canvas_size);
+        }
+    }
+
+    draw_snap_guides(&painter, &ui_state.preview.active_guides, &vp);
+
+    if let (Some(start), Some(current)) = (
+        ui_state.preview.marquee_start,
+        ui_state.preview.marquee_current,
+    ) {
+        let marquee_rect = egui::Rect::from_two_pos(start, current);
+        let fill = egui::Color32::from_rgba_unmultiplied(
+            HOVER_BLUE.r(),
+            HOVER_BLUE.g(),
+            HOVER_BLUE.b(),
+            44,
+        );
+        painter.rect_filled(marquee_rect, egui::CornerRadius::ZERO, fill);
+        painter.rect_stroke(
+            marquee_rect,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(1.5, HOVER_BLUE),
+            egui::StrokeKind::Inside,
+        );
+    }
+}
+
+/// Processes hover, click selection, drag move/resize/crop/rotate/marquee, and keyboard
+/// arrow nudging on the interactive preview canvas.
+#[allow(clippy::too_many_arguments)]
+fn handle_canvas_interaction(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    runtime: &mut StudioRuntime,
+    preview: &mut PreviewState,
+    scene_id: SceneId,
+    canvas_id: egui::Id,
+    vp: &CanvasViewport,
+    canvas_size: Vec2,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+) {
+    let handle_radius_canvas = HANDLE_HIT_RADIUS_SCREEN_PX / vp.scale.max(1e-4);
+    let rotate_stem_canvas = ROTATE_STEM_SCREEN_PX / vp.scale.max(1e-4);
+
+    // 1. Hover feedback and cursor icon when idle.
+    if preview.drag.is_none() && preview.marquee_start.is_none() {
+        if let Some(hover_screen) = response.hover_pos() {
+            let hover_canvas = vp.screen_to_canvas(hover_screen);
+            let eng = runtime.engine.read();
+            if let Some((_, handle)) = hit_test_selected_handles(
+                &eng,
+                scene_id,
+                hover_canvas,
+                canvas_size,
+                handle_radius_canvas,
+                rotate_stem_canvas,
+            ) {
+                preview.hovered_item = None;
+                ui.ctx().set_cursor_icon(cursor_for_handle(handle));
+            } else {
+                preview.hovered_item =
+                    hit_test_top_item(&eng, scene_id, hover_canvas, canvas_size);
+            }
+        } else {
+            preview.hovered_item = None;
+        }
+    }
+
+    // 2. Primary click (without drag): single or additive toggle selection.
+    if response.clicked_by(egui::PointerButton::Primary) {
+        response.request_focus();
+        if let Some(click_screen) = response.interact_pointer_pos() {
+            let click_canvas = vp.screen_to_canvas(click_screen);
+            let mut eng = runtime.engine.write();
+            let hit = hit_test_top_item(&eng, scene_id, click_canvas, canvas_size);
+            if let Some(scene) = eng.get_scene_mut(scene_id) {
+                if let Some(hit_id) = hit {
+                    if shift {
+                        if let Some(item) = scene.get_item_mut(hit_id) {
+                            item.selected = !item.selected;
+                        }
+                    } else {
+                        scene.select_item(hit_id, false);
+                    }
+                } else if !shift {
+                    scene.clear_selection();
+                }
+            }
+        }
+    }
+
+    // 3. Drag start: handles -> item body -> marquee box.
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        response.request_focus();
+        if let Some(start_screen) = response
+            .interact_pointer_pos()
+            .or_else(|| response.hover_pos())
+        {
+            let start_canvas = vp.screen_to_canvas(start_screen);
+            let mut eng = runtime.engine.write();
+            if let Some((item_id, handle)) = hit_test_selected_handles(
+                &eng,
+                scene_id,
+                start_canvas,
+                canvas_size,
+                handle_radius_canvas,
+                rotate_stem_canvas,
+            ) {
+                let item_info = eng.get_scene(scene_id).and_then(|s| {
+                    let it = s.get_item(item_id)?;
+                    let src_size = resolve_source_size(&eng, it.source_id, canvas_size);
+                    Some((it.transform.clone(), src_size))
+                });
+                if let Some((initial_transform, source_size)) = item_info {
+                    let undo_label = if handle == HandleKind::Rotate {
+                        "Rotate Scene Item"
+                    } else if alt {
+                        "Crop Scene Item"
+                    } else {
+                        "Resize Scene Item"
+                    };
+                    eng.push_undo(undo_label);
+                    preview.drag = Some(PreviewDrag {
+                        item_id,
+                        handle: Some(handle),
+                        start_pointer_canvas: start_canvas,
+                        initial_transform,
+                        source_size,
+                    });
+                    preview.marquee_start = None;
+                    preview.marquee_current = None;
+                    clear_multi_move_snapshot(ui.ctx(), canvas_id);
+                }
+            } else if let Some(hit_id) =
+                hit_test_top_item(&eng, scene_id, start_canvas, canvas_size)
+            {
+                let already_selected = eng
+                    .get_scene(scene_id)
+                    .and_then(|s| s.get_item(hit_id))
+                    .is_some_and(|it| it.selected);
+                if !already_selected {
+                    if let Some(scene) = eng.get_scene_mut(scene_id) {
+                        scene.select_item(hit_id, shift);
+                    }
+                }
+
+                let initial_items: Vec<(SceneItemId, Transform2D, Vec2)> = eng
+                    .get_scene(scene_id)
+                    .map(|s| {
+                        s.items
+                            .iter()
+                            .filter(|it| it.selected && it.visible && !it.locked)
+                            .map(|it| {
+                                let sz = resolve_source_size(&eng, it.source_id, canvas_size);
+                                (it.id, it.transform.clone(), sz)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if !initial_items.is_empty() {
+                    eng.push_undo("Move Scene Item");
+                    let (primary_id, primary_tf, primary_sz) = initial_items
+                        .iter()
+                        .find(|(id, _, _)| *id == hit_id)
+                        .cloned()
+                        .unwrap_or_else(|| initial_items[0].clone());
+                    preview.drag = Some(PreviewDrag {
+                        item_id: primary_id,
+                        handle: None,
+                        start_pointer_canvas: start_canvas,
+                        initial_transform: primary_tf,
+                        source_size: primary_sz,
+                    });
+                    store_multi_move_snapshot(ui.ctx(), canvas_id, initial_items);
+                    preview.marquee_start = None;
+                    preview.marquee_current = None;
+                }
+            } else {
+                if !shift {
+                    if let Some(scene) = eng.get_scene_mut(scene_id) {
+                        scene.clear_selection();
+                    }
+                }
+                preview.drag = None;
+                clear_multi_move_snapshot(ui.ctx(), canvas_id);
+                preview.marquee_start = Some(start_screen);
+                preview.marquee_current = Some(start_screen);
+            }
+        }
+    }
+
+    // 4. Active drag update.
+    if response.dragged_by(egui::PointerButton::Primary) {
+        if let Some(cur_screen) = ui.input(|i| i.pointer.interact_pos()) {
+            let cur_canvas = vp.screen_to_canvas(cur_screen);
+            if let Some(drag) = preview.drag.clone() {
+                match drag.handle {
+                    None => {
+                        let initial_items = load_multi_move_snapshot(ui.ctx(), canvas_id)
+                            .unwrap_or_else(|| {
+                                vec![(
+                                    drag.item_id,
+                                    drag.initial_transform.clone(),
+                                    drag.source_size,
+                                )]
+                            });
+                        let raw_delta = cur_canvas - drag.start_pointer_canvas;
+
+                        // Compute union AABB of all dragged items at the tentative position.
+                        let mut corners_acc = Vec::with_capacity(initial_items.len() * 2);
+                        for (_, init_tf, src_sz) in &initial_items {
+                            let mut tf = init_tf.clone();
+                            tf.pos += raw_delta;
+                            let comp = tf.compute(*src_sz);
+                            corners_acc.push(comp.aabb.min);
+                            corners_acc.push(comp.aabb.max);
+                        }
+                        let tentative_aabb = Aabb::from_points(&corners_acc);
+
+                        let dragged_ids: Vec<SceneItemId> =
+                            initial_items.iter().map(|(id, _, _)| *id).collect();
+                        let mut eng = runtime.engine.write();
+                        let other_aabbs: Vec<Aabb> = eng
+                            .get_scene(scene_id)
+                            .map(|s| {
+                                s.items
+                                    .iter()
+                                    .filter(|it| it.visible && !dragged_ids.contains(&it.id))
+                                    .map(|it| {
+                                        let sz =
+                                            resolve_source_size(&eng, it.source_id, canvas_size);
+                                        it.transform.compute(sz).aabb
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        let mut snap_cfg = eng.global.ui.snap.clone();
+                        if ctrl {
+                            snap_cfg.enabled = false;
+                        }
+                        let snap =
+                            compute_snap(tentative_aabb, canvas_size, &other_aabbs, &snap_cfg);
+                        preview.active_guides = snap.guides;
+                        let final_delta = raw_delta + snap.delta;
+
+                        if let Some(scene) = eng.get_scene_mut(scene_id) {
+                            for (item_id, init_tf, _) in &initial_items {
+                                if let Some(item) = scene.get_item_mut(*item_id) {
+                                    item.transform.pos = init_tf.pos + final_delta;
+                                }
+                            }
+                        }
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+                    }
+                    Some(HandleKind::Rotate) => {
+                        preview.active_guides.clear();
+                        let center = drag.initial_transform.compute(drag.source_size).aabb.center();
+                        let start_angle_rad = (drag.start_pointer_canvas.y - center.y)
+                            .atan2(drag.start_pointer_canvas.x - center.x);
+                        let cur_angle = (cur_canvas.y - center.y).atan2(cur_canvas.x - center.x);
+                        let delta_deg = (cur_angle - start_angle_rad).to_degrees();
+
+                        let mut eng = runtime.engine.write();
+                        let snap_enabled = eng.global.ui.snap.enabled && !ctrl;
+                        let snapped_deg = snap_rotation_deg(
+                            drag.initial_transform.rot_deg + delta_deg,
+                            shift,
+                            snap_enabled,
+                        );
+
+                        let mut updated = drag.initial_transform.clone();
+                        updated.rot_deg = snapped_deg;
+                        let after = updated.compute(drag.source_size);
+                        updated.pos += center - after.aabb.center();
+
+                        if let Some(scene) = eng.get_scene_mut(scene_id) {
+                            if let Some(item) = scene.get_item_mut(drag.item_id) {
+                                item.transform = updated;
+                            }
+                        }
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
+                    Some(handle) => {
+                        preview.active_guides.clear();
+                        let updated = if alt {
+                            apply_handle_crop(
+                                &drag.initial_transform,
+                                drag.source_size,
+                                handle,
+                                drag.start_pointer_canvas,
+                                cur_canvas,
+                            )
+                        } else {
+                            apply_handle_resize(
+                                &drag.initial_transform,
+                                drag.source_size,
+                                handle,
+                                cur_canvas,
+                                shift,
+                            )
+                        };
+                        let mut eng = runtime.engine.write();
+                        if let Some(scene) = eng.get_scene_mut(scene_id) {
+                            if let Some(item) = scene.get_item_mut(drag.item_id) {
+                                item.transform = updated;
+                            }
+                        }
+                        ui.ctx().set_cursor_icon(cursor_for_handle(handle));
+                    }
+                }
+            } else if let Some(start_screen) = preview.marquee_start {
+                preview.marquee_current = Some(cur_screen);
+                preview.active_guides.clear();
+                let start_canvas = vp.screen_to_canvas(start_screen);
+                let marquee_aabb = Aabb::from_points(&[start_canvas, cur_canvas]);
+
+                let mut eng = runtime.engine.write();
+                let item_aabbs: Vec<(SceneItemId, bool)> = eng
+                    .get_scene(scene_id)
+                    .map(|s| {
+                        s.items
+                            .iter()
+                            .map(|it| {
+                                if !it.visible || it.locked {
+                                    return (it.id, false);
+                                }
+                                let sz = resolve_source_size(&eng, it.source_id, canvas_size);
+                                let hit = it.transform.compute(sz).aabb.intersects(&marquee_aabb);
+                                (it.id, hit)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if let Some(scene) = eng.get_scene_mut(scene_id) {
+                    for (id, sel) in item_aabbs {
+                        if let Some(item) = scene.get_item_mut(id) {
+                            item.selected = sel;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Drag stop: clear drag state & guides.
+    if response.drag_stopped() {
+        preview.drag = None;
+        preview.marquee_start = None;
+        preview.marquee_current = None;
+        preview.active_guides.clear();
+        clear_multi_move_snapshot(ui.ctx(), canvas_id);
+    }
+
+    // 6. Keyboard arrow nudging (1px default, 10px with Shift) when preview has focus.
+    if response.has_focus() && !ui.ctx().text_edit_focused() {
+        let step = if shift { 10.0 } else { 1.0 };
+        let nudge = ui.input(|i| {
+            let mut d = Vec2::ZERO;
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                d.x -= step;
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                d.x += step;
+            }
+            if i.key_pressed(egui::Key::ArrowUp) {
+                d.y -= step;
+            }
+            if i.key_pressed(egui::Key::ArrowDown) {
+                d.y += step;
+            }
+            d
+        });
+
+        if nudge != Vec2::ZERO {
+            let mut eng = runtime.engine.write();
+            let has_unlocked_selected = eng.get_scene(scene_id).is_some_and(|s| {
+                s.items
+                    .iter()
+                    .any(|it| it.selected && it.visible && !it.locked)
+            });
+            if has_unlocked_selected {
+                eng.push_undo("Nudge Scene Item");
+                if let Some(scene) = eng.get_scene_mut(scene_id) {
+                    for item in &mut scene.items {
+                        if item.selected && item.visible && !item.locked {
+                            item.transform.pos += nudge;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders the OBS right-click context menu for the interactive preview canvas.
+fn render_canvas_context_menu(
+    ui: &mut egui::Ui,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+    scene_id: SceneId,
+    canvas_size: Vec2,
+) {
+    let (selected_info, src_size, mut preview_locked, base_w, base_h, out_w, out_h) = {
+        let eng = runtime.engine.read();
+        let sel: Option<(SceneItemId, SourceId, ScaleType, BlendMode, BlendMethod)> =
+            eng.get_scene(scene_id).and_then(|s| {
+                let it = s.selected_items().into_iter().last()?;
+                Some((
+                    it.id,
+                    it.source_id,
+                    it.scale_filter,
+                    it.blend_mode,
+                    it.blend_method,
+                ))
+            });
+        let sz = sel
+            .map(|(_, source_id, _, _, _)| resolve_source_size(&eng, source_id, canvas_size))
+            .unwrap_or(canvas_size);
+        (
+            sel,
+            sz,
+            eng.global.ui.preview_locked,
+            eng.profile.video.base_width,
+            eng.profile.video.base_height,
+            eng.profile.video.output_width,
+            eng.profile.video.output_height,
+        )
+    };
+
+    if let Some((item_id, _source_id, cur_scale, cur_blend, cur_method)) = selected_info {
+        ui.menu_button("Transform", |ui| {
+            if ui.button("Edit Transform...").clicked() {
+                ui_state.show_transform_dialog = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Reset Transform").clicked() {
+                apply_transform_action(runtime, scene_id, item_id, "Reset Transform", |tf| {
+                    tf.reset();
+                });
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Rotate 90 degrees CW").clicked() {
+                apply_transform_around_center(
+                    runtime,
+                    scene_id,
+                    item_id,
+                    src_size,
+                    "Rotate 90° CW",
+                    |tf| tf.rotate_by(90.0),
+                );
+                ui.close();
+            }
+            if ui.button("Rotate 90 degrees CCW").clicked() {
+                apply_transform_around_center(
+                    runtime,
+                    scene_id,
+                    item_id,
+                    src_size,
+                    "Rotate 90° CCW",
+                    |tf| tf.rotate_by(-90.0),
+                );
+                ui.close();
+            }
+            if ui.button("Rotate 180 degrees").clicked() {
+                apply_transform_around_center(
+                    runtime,
+                    scene_id,
+                    item_id,
+                    src_size,
+                    "Rotate 180°",
+                    |tf| tf.rotate_by(180.0),
+                );
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Flip Horizontal").clicked() {
+                apply_transform_around_center(
+                    runtime,
+                    scene_id,
+                    item_id,
+                    src_size,
+                    "Flip Horizontal",
+                    |tf| tf.flip_horizontal(),
+                );
+                ui.close();
+            }
+            if ui.button("Flip Vertical").clicked() {
+                apply_transform_around_center(
+                    runtime,
+                    scene_id,
+                    item_id,
+                    src_size,
+                    "Flip Vertical",
+                    |tf| tf.flip_vertical(),
+                );
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Fit to screen").clicked() {
+                apply_transform_action(runtime, scene_id, item_id, "Fit to Screen", |tf| {
+                    tf.fit_to_screen(src_size, canvas_size);
+                });
+                ui.close();
+            }
+            if ui.button("Stretch to screen").clicked() {
+                apply_transform_action(runtime, scene_id, item_id, "Stretch to Screen", |tf| {
+                    tf.stretch_to_screen(src_size, canvas_size);
+                });
+                ui.close();
+            }
+            if ui.button("Center to screen").clicked() {
+                apply_transform_action(runtime, scene_id, item_id, "Center to Screen", |tf| {
+                    tf.center_to_screen(src_size, canvas_size);
+                });
+                ui.close();
+            }
+            if ui.button("Center Horizontally").clicked() {
+                apply_transform_action(
+                    runtime,
+                    scene_id,
+                    item_id,
+                    "Center Horizontally",
+                    |tf| tf.center_horizontally(src_size, canvas_size),
+                );
+                ui.close();
+            }
+            if ui.button("Center Vertically").clicked() {
+                apply_transform_action(runtime, scene_id, item_id, "Center Vertically", |tf| {
+                    tf.center_vertically(src_size, canvas_size);
+                });
+                ui.close();
+            }
+        });
+
+        ui.menu_button("Order", |ui| {
+            if ui.button("Move Up").clicked() {
+                let _ = runtime
+                    .engine
+                    .write()
+                    .reorder_scene_item(scene_id, item_id, OrderMove::Up);
+                ui.close();
+            }
+            if ui.button("Move Down").clicked() {
+                let _ = runtime
+                    .engine
+                    .write()
+                    .reorder_scene_item(scene_id, item_id, OrderMove::Down);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Move to Top").clicked() {
+                let _ = runtime
+                    .engine
+                    .write()
+                    .reorder_scene_item(scene_id, item_id, OrderMove::Top);
+                ui.close();
+            }
+            if ui.button("Move to Bottom").clicked() {
+                let _ = runtime
+                    .engine
+                    .write()
+                    .reorder_scene_item(scene_id, item_id, OrderMove::Bottom);
+                ui.close();
+            }
+        });
+
+        ui.menu_button("Scale Filtering", |ui| {
+            let filters = [
+                ("Disable", ScaleType::Disable),
+                ("Point", ScaleType::Point),
+                ("Bilinear", ScaleType::Bilinear),
+                ("Bicubic", ScaleType::Bicubic),
+                ("Lanczos", ScaleType::Lanczos),
+                ("Area", ScaleType::Area),
+            ];
+            for (label, mode) in filters {
+                if ui.selectable_label(cur_scale == mode, label).clicked() {
+                    let mut eng = runtime.engine.write();
+                    eng.push_undo("Set Scale Filtering");
+                    if let Some(scene) = eng.get_scene_mut(scene_id) {
+                        if let Some(item) = scene.get_item_mut(item_id) {
+                            item.scale_filter = mode;
+                        }
+                    }
+                    ui.close();
+                }
+            }
+        });
+
+        ui.menu_button("Blending Mode", |ui| {
+            let modes = [
+                ("Normal", BlendMode::Normal),
+                ("Additive", BlendMode::Additive),
+                ("Subtract", BlendMode::Subtract),
+                ("Screen", BlendMode::Screen),
+                ("Multiply", BlendMode::Multiply),
+                ("Lighten", BlendMode::Lighten),
+                ("Darken", BlendMode::Darken),
+            ];
+            for (label, mode) in modes {
+                if ui.selectable_label(cur_blend == mode, label).clicked() {
+                    let mut eng = runtime.engine.write();
+                    eng.push_undo("Set Blending Mode");
+                    if let Some(scene) = eng.get_scene_mut(scene_id) {
+                        if let Some(item) = scene.get_item_mut(item_id) {
+                            item.blend_mode = mode;
+                        }
+                    }
+                    ui.close();
+                }
+            }
+            ui.separator();
+            for (label, method) in [
+                ("Method: Default", BlendMethod::Default),
+                ("Method: SRGB Off", BlendMethod::SrgbOff),
+            ] {
+                if ui.selectable_label(cur_method == method, label).clicked() {
+                    let mut eng = runtime.engine.write();
+                    eng.push_undo("Set Blending Method");
+                    if let Some(scene) = eng.get_scene_mut(scene_id) {
+                        if let Some(item) = scene.get_item_mut(item_id) {
+                            item.blend_method = method;
+                        }
+                    }
+                    ui.close();
+                }
+            }
+        });
+
+        ui.separator();
+    }
+
+    // Canvas-wide preview toggles.
+    if ui.checkbox(&mut preview_locked, "Lock Preview").changed() {
+        runtime.engine.write().global.ui.preview_locked = preview_locked;
+    }
+
+    ui.menu_button("Preview Scaling", |ui| {
+        if ui
+            .selectable_label(
+                ui_state.preview.scale_mode == PreviewScaleMode::ScaleToWindow,
+                "Scale to Window",
+            )
+            .clicked()
+        {
+            ui_state.preview.scale_mode = PreviewScaleMode::ScaleToWindow;
+            ui_state.preview.zoom_level = 0;
+            ui_state.preview.pan_offset = egui::Vec2::ZERO;
+            ui.close();
+        }
+        if ui
+            .selectable_label(
+                ui_state.preview.scale_mode == PreviewScaleMode::Canvas,
+                format!("Canvas ({base_w}x{base_h})"),
+            )
+            .clicked()
+        {
+            ui_state.preview.scale_mode = PreviewScaleMode::Canvas;
+            ui.close();
+        }
+        if ui
+            .selectable_label(
+                ui_state.preview.scale_mode == PreviewScaleMode::Output,
+                format!("Output ({out_w}x{out_h})"),
+            )
+            .clicked()
+        {
+            ui_state.preview.scale_mode = PreviewScaleMode::Output;
+            ui.close();
+        }
+    });
+
+    if let Some((item_id, source_id, _, _, _)) = selected_info {
+        ui.separator();
+        if ui.button("Filters").clicked() {
+            ui_state.filters_source = Some(source_id);
+            ui.close();
+        }
+        if ui.button("Properties").clicked() {
+            ui_state.properties_source = Some(source_id);
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button(egui::RichText::new("Remove").color(SELECT_RED))
+            .clicked()
+        {
+            let _ = runtime.engine.write().remove_scene_item(scene_id, item_id);
+            ui.close();
+        }
+    }
+}
+
+/// Renders the OBS 31+ bottom zoom and scaling toolbar (`-`, `100%`, `+`, scale mode
+/// dropdown, `Reset Zoom`, plus canvas telemetry badge).
+fn render_zoom_scale_bar(
+    ui: &mut egui::Ui,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+) {
+    let (base_w, base_h, out_w, out_h, fps, preview_locked) = {
+        let eng = runtime.engine.read();
+        (
+            eng.profile.video.base_width,
+            eng.profile.video.base_height,
+            eng.profile.video.output_width,
+            eng.profile.video.output_height,
+            eng.profile.video.fps(),
+            eng.global.ui.preview_locked,
+        )
+    };
+
+    egui::Frame::new()
+        .fill(BG_BASE)
+        .stroke(egui::Stroke::new(1.0, GREY5))
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.small_button("-").on_hover_text("Zoom Out").clicked() {
+                    ui_state.preview.zoom_level =
+                        (ui_state.preview.zoom_level - 4).max(MIN_ZOOM_LEVEL);
+                }
+
+                let pct_text = format!("{:.0}%", zoom_factor(ui_state.preview.zoom_level) * 100.0);
+                if ui
+                    .small_button(pct_text)
+                    .on_hover_text("Reset Zoom to 100%")
+                    .clicked()
+                {
+                    ui_state.preview.zoom_level = 0;
+                    ui_state.preview.pan_offset = egui::Vec2::ZERO;
+                }
+
+                if ui.small_button("+").on_hover_text("Zoom In").clicked() {
+                    ui_state.preview.zoom_level =
+                        (ui_state.preview.zoom_level + 4).min(MAX_ZOOM_LEVEL);
+                }
+
+                ui.separator();
+
+                let current_label = match ui_state.preview.scale_mode {
+                    PreviewScaleMode::ScaleToWindow => "Scale to Window".to_owned(),
+                    PreviewScaleMode::Canvas => format!("Canvas ({base_w}x{base_h})"),
+                    PreviewScaleMode::Output => format!("Output ({out_w}x{out_h})"),
+                };
+
+                egui::ComboBox::from_id_salt("preview_scale_mode_combo")
+                    .selected_text(current_label)
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_value(
+                                &mut ui_state.preview.scale_mode,
+                                PreviewScaleMode::ScaleToWindow,
+                                "Scale to Window",
+                            )
+                            .clicked()
+                        {
+                            ui_state.preview.zoom_level = 0;
+                            ui_state.preview.pan_offset = egui::Vec2::ZERO;
+                        }
+                        ui.selectable_value(
+                            &mut ui_state.preview.scale_mode,
+                            PreviewScaleMode::Canvas,
+                            format!("Canvas ({base_w}x{base_h})"),
+                        );
+                        ui.selectable_value(
+                            &mut ui_state.preview.scale_mode,
+                            PreviewScaleMode::Output,
+                            format!("Output ({out_w}x{out_h})"),
+                        );
+                    });
+
+                if ui.small_button("Reset Zoom").clicked() {
+                    ui_state.preview.zoom_level = 0;
+                    ui_state.preview.pan_offset = egui::Vec2::ZERO;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{base_w}×{base_h} @ {fps:.2} fps"))
+                            .color(TEXT_MUTED)
+                            .size(11.0),
+                    );
+                    if preview_locked {
+                        ui.label(
+                            egui::RichText::new("LOCKED")
+                                .color(SELECT_RED)
+                                .strong()
+                                .size(11.0),
+                        );
+                    }
+                });
+            });
+        });
+}
+
+/// Renders the OBS Source Context Bar below the preview workspace.
+///
+/// Displays the currently selected source's icon badge and name (or `"No source selected"`),
+/// `Properties`, `Filters`, `Edit Transform`, plus inline quick controls for `color_source`,
+/// `text_source`, and `media_source`.
+pub fn render_context_bar(
+    ui: &mut egui::Ui,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+) {
+    let selected = {
+        let eng = runtime.engine.read();
+        eng.active_edit_scene_id().and_then(|sid| {
+            let scene = eng.get_scene(sid)?;
+            let item = scene.selected_items().into_iter().last()?;
+            let source = eng.get_source(item.source_id)?;
+            Some((source.id, source.type_id.clone(), source.name.clone()))
+        })
+    };
+
+    egui::Frame::new()
+        .fill(BG_BASE)
+        .stroke(egui::Stroke::new(1.0, GREY5))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_min_height(24.0);
+            ui.horizontal(|ui| {
+                let Some((source_id, type_id, source_name)) = selected else {
+                    ui.label(
+                        egui::RichText::new("No source selected")
+                            .color(TEXT_MUTED)
+                            .italics(),
+                    );
+                    return;
+                };
+
+                // Source type badge + display name.
+                ui.label(
+                    egui::RichText::new(source_type_icon(&type_id))
+                        .color(PRIMARY)
+                        .strong(),
+                );
+                ui.label(egui::RichText::new(&source_name).color(TEXT).strong());
+                ui.separator();
+
+                if ui.button("Properties").clicked() {
+                    ui_state.properties_source = Some(source_id);
+                }
+                if ui.button("Filters").clicked() {
+                    ui_state.filters_source = Some(source_id);
+                }
+                if ui.button("Edit Transform").clicked() {
+                    ui_state.show_transform_dialog = true;
+                }
+
+                // Inline source-type-specific quick controls.
+                match type_id.as_str() {
+                    "color_source" => {
+                        ui.separator();
+                        ui.label(egui::RichText::new("Color:").color(TEXT_MUTED));
+                        let packed = {
+                            let eng = runtime.engine.read();
+                            eng.get_source(source_id)
+                                .map(|s| {
+                                    if s.settings.contains_key("color") {
+                                        s.settings.get_color("color")
+                                    } else {
+                                        0xFFD1_D1D1
+                                    }
+                                })
+                                .unwrap_or(0xFFD1_D1D1)
+                        };
+                        let mut color32 = unpack_abgr_to_color32(packed);
+                        if ui.color_edit_button_srgba(&mut color32).changed() {
+                            let new_packed = pack_color32_to_abgr(color32);
+                            {
+                                let mut eng = runtime.engine.write();
+                                if let Some(src) = eng.get_source_mut(source_id) {
+                                    src.settings.set_color("color", new_packed);
+                                }
+                            }
+                            runtime.sync_source_settings(source_id);
+                        }
+                    }
+                    "text_source" => {
+                        ui.separator();
+                        ui.label(egui::RichText::new("Text:").color(TEXT_MUTED));
+                        let mut text = {
+                            let eng = runtime.engine.read();
+                            eng.get_source(source_id)
+                                .map(|s| s.settings.get_string("text"))
+                                .unwrap_or_default()
+                        };
+                        let edit = egui::TextEdit::singleline(&mut text)
+                            .desired_width(220.0)
+                            .hint_text("Enter text...");
+                        if ui.add(edit).changed() {
+                            {
+                                let mut eng = runtime.engine.write();
+                                if let Some(src) = eng.get_source_mut(source_id) {
+                                    src.settings.set_str("text", text);
+                                }
+                            }
+                            runtime.sync_source_settings(source_id);
+                        }
+                    }
+                    "media_source" => {
+                        ui.separator();
+                        if ui.button("Play").clicked() {
+                            {
+                                let mut eng = runtime.engine.write();
+                                if let Some(src) = eng.get_source_mut(source_id) {
+                                    src.settings.set_str("media_action", "play");
+                                }
+                            }
+                            if let Some(rt) = runtime.source_runtimes.get_mut(&source_id) {
+                                rt.set_showing(true);
+                            }
+                            runtime.sync_source_settings(source_id);
+                            ui_state.set_status(format!("Playing '{source_name}'"));
+                        }
+                        if ui.button("Pause").clicked() {
+                            {
+                                let mut eng = runtime.engine.write();
+                                if let Some(src) = eng.get_source_mut(source_id) {
+                                    src.settings.set_str("media_action", "pause");
+                                }
+                            }
+                            runtime.sync_source_settings(source_id);
+                            ui_state.set_status(format!("Paused '{source_name}'"));
+                        }
+                        if ui.button("Restart").clicked() {
+                            {
+                                let mut eng = runtime.engine.write();
+                                if let Some(src) = eng.get_source_mut(source_id) {
+                                    src.settings.set_str("media_action", "restart");
+                                }
+                            }
+                            if let Some(rt) = runtime.source_runtimes.get_mut(&source_id) {
+                                rt.set_showing(false);
+                                rt.set_showing(true);
+                            }
+                            runtime.sync_source_settings(source_id);
+                            ui_state.set_status(format!("Restarted '{source_name}'"));
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        });
+}
+
+// -----------------------------------------------------------------------------
+// Canvas Drawing Helpers
+// -----------------------------------------------------------------------------
+
+/// Draws either the live GPU compositor texture or a fallback checkerboard placeholder
+/// inside `vp.canvas_rect`, framed by a 1px border.
+fn draw_canvas_surface(
+    painter: &egui::Painter,
+    engine: &StudioEngine,
+    scene_id: Option<SceneId>,
+    vp: &CanvasViewport,
+    tex_id: Option<egui::TextureId>,
+) {
+    if let Some(id) = tex_id {
+        painter.image(
+            id,
+            vp.canvas_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        draw_checkerboard(painter, vp.canvas_rect, 16.0);
+
+        // Draw lightweight item preview rectangles when GPU rendering is unavailable.
+        if let Some(sid) = scene_id {
+            if let Some(scene) = engine.get_scene(sid) {
+                for item in &scene.items {
+                    if !item.visible {
+                        continue;
+                    }
+                    let src_sz = resolve_source_size(engine, item.source_id, vp.canvas_size);
+                    let comp = item.transform.compute(src_sz);
+                    let pts: Vec<egui::Pos2> = comp
+                        .corners
+                        .iter()
+                        .map(|&c| vp.canvas_to_screen(c))
+                        .collect();
+                    let fill = engine
+                        .get_source(item.source_id)
+                        .filter(|s| s.type_id == "color_source" && s.settings.contains_key("color"))
+                        .map(|s| unpack_abgr_to_color32(s.settings.get_color("color")))
+                        .unwrap_or(egui::Color32::from_rgba_unmultiplied(64, 72, 92, 180));
+                    painter.add(egui::Shape::convex_polygon(
+                        pts,
+                        fill,
+                        egui::Stroke::new(1.0, GREY5),
+                    ));
+                }
+            }
+        }
+    }
+
+    painter.rect_stroke(
+        vp.canvas_rect,
+        egui::CornerRadius::ZERO,
+        egui::Stroke::new(1.0, GREY5),
+        egui::StrokeKind::Outside,
+    );
+}
+
+/// Draws a dark alpha-transparency checkerboard inside `rect`.
+fn draw_checkerboard(painter: &egui::Painter, rect: egui::Rect, tile_px: f32) {
+    let dark = egui::Color32::from_rgb(0x1B, 0x1D, 0x24);
+    let light = egui::Color32::from_rgb(0x23, 0x26, 0x30);
+    painter.rect_filled(rect, egui::CornerRadius::ZERO, dark);
+
+    let tile = tile_px.max(4.0);
+    let cols = ((rect.width() / tile).ceil() as usize).min(128);
+    let rows = ((rect.height() / tile).ceil() as usize).min(128);
+
+    for row in 0..rows {
+        for col in 0..cols {
+            if (row + col) % 2 == 0 {
+                continue;
+            }
+            let min_x = rect.min.x + col as f32 * tile;
+            let min_y = rect.min.y + row as f32 * tile;
+            let max_x = (min_x + tile).min(rect.max.x);
+            let max_y = (min_y + tile).min(rect.max.y);
+            if max_x > min_x && max_y > min_y {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y)),
+                    egui::CornerRadius::ZERO,
+                    light,
+                );
+            }
+        }
+    }
+}
+
+/// Draws broadcast safe-area guides (Action Safe 3.5%, Graphics Safe 5.0%, 4:3 Safe
+/// 16.25% H / 5.0% V, and center + edge tick marks) in OBS `0xFFD0D0D0`.
+fn draw_safe_areas(painter: &egui::Painter, vp: &CanvasViewport) {
+    let stroke = egui::Stroke::new(1.0, SAFE_AREA_COLOR);
+    let r = vp.canvas_rect;
+    let w = r.width();
+    let h = r.height();
+
+    let inset_rect = |hx: f32, hy: f32| -> egui::Rect {
+        egui::Rect::from_min_max(
+            egui::pos2(r.min.x + w * hx, r.min.y + h * hy),
+            egui::pos2(r.max.x - w * hx, r.max.y - h * hy),
+        )
+    };
+
+    // Action Safe (3.5% margin).
+    painter.rect_stroke(
+        inset_rect(0.035, 0.035),
+        egui::CornerRadius::ZERO,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    // Graphics / Title Safe (5.0% margin).
+    let graphics_rect = inset_rect(0.05, 0.05);
+    painter.rect_stroke(
+        graphics_rect,
+        egui::CornerRadius::ZERO,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    // 4:3 Safe Area (16.25% horizontal, 5.0% vertical).
+    painter.rect_stroke(
+        inset_rect(0.1625, 0.05),
+        egui::CornerRadius::ZERO,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    // Center crosshair ticks.
+    let c = r.center();
+    let cross = (w.min(h) * 0.025).clamp(6.0, 18.0);
+    painter.line_segment(
+        [egui::pos2(c.x - cross, c.y), egui::pos2(c.x + cross, c.y)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(c.x, c.y - cross), egui::pos2(c.x, c.y + cross)],
+        stroke,
+    );
+
+    // Midpoint ticks along the outer action/graphics safe margins.
+    let tick = (w.min(h) * 0.02).clamp(4.0, 14.0);
+    painter.line_segment(
+        [egui::pos2(c.x, r.min.y), egui::pos2(c.x, r.min.y + tick)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(c.x, r.max.y - tick), egui::pos2(c.x, r.max.y)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(r.min.x, c.y), egui::pos2(r.min.x + tick, c.y)],
+        stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(r.max.x - tick, c.y), egui::pos2(r.max.x, c.y)],
+        stroke,
+    );
+}
+
+/// Draws hover outline, selection boxes, green dashed crop edges, 8 square resize handles,
+/// rotation stem + circle handle, and optional spacing helpers.
+fn draw_item_overlays(
+    painter: &egui::Painter,
+    engine: &StudioEngine,
+    preview: &PreviewState,
+    scene_id: SceneId,
+    vp: &CanvasViewport,
+    canvas_size: Vec2,
+) {
+    let Some(scene) = engine.get_scene(scene_id) else {
+        return;
+    };
+    let preview_locked = engine.global.ui.preview_locked;
+
+    // 1. Hover outline on non-selected hovered item.
+    if let Some(hovered_id) = preview.hovered_item {
+        if let Some(item) = scene.get_item(hovered_id) {
+            if item.visible && !item.selected {
+                let src_sz = resolve_source_size(engine, item.source_id, canvas_size);
+                let comp = item.transform.compute(src_sz);
+                let sc: [egui::Pos2; 4] = [
+                    vp.canvas_to_screen(comp.corners[0]),
+                    vp.canvas_to_screen(comp.corners[1]),
+                    vp.canvas_to_screen(comp.corners[2]),
+                    vp.canvas_to_screen(comp.corners[3]),
+                ];
+                let hover_stroke = egui::Stroke::new(1.5, HOVER_BLUE);
+                for i in 0..4 {
+                    painter.line_segment([sc[i], sc[(i + 1) % 4]], hover_stroke);
+                }
+            }
+        }
+    }
+
+    // 2. Selected items: red bounding box, dashed green crop edges, handles, rotation stem.
+    let mut single_selected_aabb: Option<Aabb> = None;
+    let mut selected_visible_count = 0usize;
+
+    let rotate_stem_canvas = ROTATE_STEM_SCREEN_PX / vp.scale.max(1e-4);
+    let sel_stroke = egui::Stroke::new(2.0, SELECT_RED);
+    let crop_stroke = egui::Stroke::new(2.0, CROP_GREEN);
+    let handle_border = egui::Stroke::new(1.5, SELECT_RED);
+
+    for item in &scene.items {
+        if !item.selected || !item.visible {
+            continue;
+        }
+        selected_visible_count += 1;
+
+        let src_sz = resolve_source_size(engine, item.source_id, canvas_size);
+        let comp = item.transform.compute(src_sz);
+        single_selected_aabb = Some(comp.aabb);
+
+        let sc: [egui::Pos2; 4] = [
+            vp.canvas_to_screen(comp.corners[0]),
+            vp.canvas_to_screen(comp.corners[1]),
+            vp.canvas_to_screen(comp.corners[2]),
+            vp.canvas_to_screen(comp.corners[3]),
+        ];
+
+        // Edge order matches ComputedTransform::corners: [TL, TR, BR, BL].
+        let edge_cropped = [
+            comp.effective_crop.top > 0,
+            comp.effective_crop.right > 0,
+            comp.effective_crop.bottom > 0,
+            comp.effective_crop.left > 0,
+        ];
+        for i in 0..4 {
+            let p0 = sc[i];
+            let p1 = sc[(i + 1) % 4];
+            if edge_cropped[i] {
+                draw_dashed_line(painter, p0, p1, 6.0, 4.0, crop_stroke);
+            } else {
+                painter.line_segment([p0, p1], sel_stroke);
+            }
+        }
+
+        if !item.locked && !preview_locked {
+            let handles = comp.handle_positions(rotate_stem_canvas);
+            let tc_screen = vp.canvas_to_screen(handles[1].1);
+            let rot_screen = vp.canvas_to_screen(handles[8].1);
+
+            // Perpendicular stem from TopCenter to Rotation handle.
+            painter.line_segment([tc_screen, rot_screen], egui::Stroke::new(1.5, SELECT_RED));
+
+            // 8 square resize handles (8x8px white fill, red border).
+            let half = HANDLE_SIZE_SCREEN_PX * 0.5;
+            for &(kind, canvas_pos) in &handles[..8] {
+                debug_assert_ne!(kind, HandleKind::Rotate);
+                let sp = vp.canvas_to_screen(canvas_pos);
+                let hrect = egui::Rect::from_center_size(sp, egui::vec2(half * 2.0, half * 2.0));
+                painter.rect_filled(hrect, egui::CornerRadius::ZERO, egui::Color32::WHITE);
+                painter.rect_stroke(
+                    hrect,
+                    egui::CornerRadius::ZERO,
+                    handle_border,
+                    egui::StrokeKind::Inside,
+                );
+            }
+
+            // Circular rotation handle.
+            painter.circle_filled(rot_screen, ROTATE_HANDLE_RADIUS_PX, egui::Color32::WHITE);
+            painter.circle_stroke(rot_screen, ROTATE_HANDLE_RADIUS_PX, handle_border);
+        }
+    }
+
+    // 3. Pixel spacing helpers when enabled and exactly 1 visible item is selected.
+    if engine.global.ui.show_spacing_helpers && selected_visible_count == 1 {
+        if let Some(aabb) = single_selected_aabb {
+            draw_spacing_helpers(painter, aabb, canvas_size, vp);
+        }
+    }
+}
+
+/// Draws red edge-to-canvas distance lines with `"{N} px"` badges for a single selected item.
+fn draw_spacing_helpers(
+    painter: &egui::Painter,
+    aabb: Aabb,
+    canvas_size: Vec2,
+    vp: &CanvasViewport,
+) {
+    let line_stroke = egui::Stroke::new(1.0, SELECT_RED);
+    let mid_x = aabb.center().x.clamp(0.0, canvas_size.x);
+    let mid_y = aabb.center().y.clamp(0.0, canvas_size.y);
+
+    let segments = [
+        // Left margin.
+        (
+            aabb.min.x,
+            Vec2::new(0.0, mid_y),
+            Vec2::new(aabb.min.x, mid_y),
+        ),
+        // Right margin.
+        (
+            canvas_size.x - aabb.max.x,
+            Vec2::new(aabb.max.x, mid_y),
+            Vec2::new(canvas_size.x, mid_y),
+        ),
+        // Top margin.
+        (
+            aabb.min.y,
+            Vec2::new(mid_x, 0.0),
+            Vec2::new(mid_x, aabb.min.y),
+        ),
+        // Bottom margin.
+        (
+            canvas_size.y - aabb.max.y,
+            Vec2::new(mid_x, aabb.max.y),
+            Vec2::new(mid_x, canvas_size.y),
+        ),
+    ];
+
+    for (dist_px, c0, c1) in segments {
+        if dist_px <= 1.0 {
+            continue;
+        }
+        let p0 = vp.canvas_to_screen(c0);
+        let p1 = vp.canvas_to_screen(c1);
+        painter.line_segment([p0, p1], line_stroke);
+
+        let mid = egui::pos2((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+        let label = format!("{} px", dist_px.round() as i32);
+        let font = egui::FontId::proportional(10.5);
+        let galley = painter.layout_no_wrap(label, font, TEXT);
+        let bg_rect = egui::Rect::from_center_size(
+            mid,
+            galley.size() + egui::vec2(8.0, 4.0),
+        );
+        painter.rect_filled(bg_rect, egui::CornerRadius::same(3), INPUT_BG);
+        painter.rect_stroke(
+            bg_rect,
+            egui::CornerRadius::same(3),
+            line_stroke,
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            bg_rect.center() - galley.size() * 0.5,
+            galley,
+            TEXT,
+        );
+    }
+}
+
+/// Draws active cyan snap guides across the canvas.
+fn draw_snap_guides(painter: &egui::Painter, guides: &[SnapGuide], vp: &CanvasViewport) {
+    let stroke = egui::Stroke::new(1.5, SNAP_CYAN);
+    for &guide in guides {
+        match guide {
+            SnapGuide::Vertical(cx) => {
+                let sx = vp.canvas_to_screen(Vec2::new(cx, 0.0)).x;
+                painter.line_segment(
+                    [
+                        egui::pos2(sx, vp.canvas_rect.min.y),
+                        egui::pos2(sx, vp.canvas_rect.max.y),
+                    ],
+                    stroke,
+                );
+            }
+            SnapGuide::Horizontal(cy) => {
+                let sy = vp.canvas_to_screen(Vec2::new(0.0, cy)).y;
+                painter.line_segment(
+                    [
+                        egui::pos2(vp.canvas_rect.min.x, sy),
+                        egui::pos2(vp.canvas_rect.max.x, sy),
+                    ],
+                    stroke,
+                );
+            }
+        }
+    }
+}
+
+/// Draws a dashed line segment between `start` and `end`.
+fn draw_dashed_line(
+    painter: &egui::Painter,
+    start: egui::Pos2,
+    end: egui::Pos2,
+    dash_len: f32,
+    gap_len: f32,
+    stroke: egui::Stroke,
+) {
+    let delta = end - start;
+    let total_len = delta.length();
+    if total_len <= 1e-3 || dash_len <= 0.0 {
+        return;
+    }
+    let dir = delta / total_len;
+    let stride = (dash_len + gap_len).max(1.0);
+    let mut dist = 0.0;
+    while dist < total_len {
+        let seg_end = (dist + dash_len).min(total_len);
+        painter.line_segment([start + dir * dist, start + dir * seg_end], stroke);
+        dist += stride;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Hit-Testing & Direct Manipulation Transform Math
+// -----------------------------------------------------------------------------
+
+/// Resolves the effective intrinsic dimensions `(width, height)` for `source_id`, falling
+/// back to settings dimensions or `canvas_size` when a source has not yet produced a frame.
+fn resolve_source_size(engine: &StudioEngine, source_id: SourceId, canvas_size: Vec2) -> Vec2 {
+    if let Some(src) = engine.get_source(source_id) {
+        if src.width > 0 && src.height > 0 {
+            return Vec2::new(src.width as f32, src.height as f32);
+        }
+        let sw = src.settings.get_i64("width");
+        let sh = src.settings.get_i64("height");
+        if sw > 0 && sh > 0 {
+            return Vec2::new(sw as f32, sh as f32);
+        }
+    }
+    canvas_size
+}
+
+/// Hit-tests manipulation handles of all visible, unlocked selected items top-to-bottom.
+fn hit_test_selected_handles(
+    engine: &StudioEngine,
+    scene_id: SceneId,
+    canvas_pt: Vec2,
+    canvas_size: Vec2,
+    radius_canvas_px: f32,
+    rotate_stem_canvas_px: f32,
+) -> Option<(SceneItemId, HandleKind)> {
+    let scene = engine.get_scene(scene_id)?;
+    for item in scene.items.iter().rev() {
+        if !item.selected || !item.visible || item.locked {
+            continue;
+        }
+        let src_sz = resolve_source_size(engine, item.source_id, canvas_size);
+        let comp = item.transform.compute(src_sz);
+        if let Some(handle) =
+            comp.hit_test_handle(canvas_pt, radius_canvas_px, rotate_stem_canvas_px)
+        {
+            return Some((item.id, handle));
+        }
+    }
+    None
+}
+
+/// Hit-tests visible, unlocked scene items in top-to-bottom z-order.
+fn hit_test_top_item(
+    engine: &StudioEngine,
+    scene_id: SceneId,
+    canvas_pt: Vec2,
+    canvas_size: Vec2,
+) -> Option<SceneItemId> {
+    let scene = engine.get_scene(scene_id)?;
+    for item in scene.items.iter().rev() {
+        if !item.visible || item.locked {
+            continue;
+        }
+        let src_sz = resolve_source_size(engine, item.source_id, canvas_size);
+        let comp = item.transform.compute(src_sz);
+        if comp.contains_point(canvas_pt) {
+            return Some(item.id);
+        }
+    }
+    None
+}
+
+/// Maps a [`HandleKind`] to its opposite unit-box anchor `(u, v)` and drag axis signs
+/// `(sign_x, sign_y)` where `-1` = min edge, `+1` = max edge, `0` = unaffected axis.
+#[inline]
+const fn handle_anchor_and_signs(handle: HandleKind) -> (f32, f32, f32, f32) {
+    match handle {
+        HandleKind::TopLeft => (1.0, 1.0, -1.0, -1.0),
+        HandleKind::TopCenter => (0.5, 1.0, 0.0, -1.0),
+        HandleKind::TopRight => (0.0, 1.0, 1.0, -1.0),
+        HandleKind::CenterLeft => (1.0, 0.5, -1.0, 0.0),
+        HandleKind::CenterRight => (0.0, 0.5, 1.0, 0.0),
+        HandleKind::BottomLeft => (1.0, 0.0, -1.0, 1.0),
+        HandleKind::BottomCenter => (0.5, 0.0, 0.0, 1.0),
+        HandleKind::BottomRight => (0.0, 0.0, 1.0, 1.0),
+        HandleKind::Rotate => (0.5, 0.5, 0.0, 0.0),
+    }
+}
+
+/// Transforms a unit-box coordinate `(u, v)` in `[0, 1]^2` through `box_matrix`.
+#[inline]
+fn map_box_unit(box_matrix: Mat4, u: f32, v: f32) -> Vec2 {
+    box_matrix
+        .transform_point3(Vec3::new(u, v, 0.0))
+        .truncate()
+}
+
+/// Evaluates an interactive handle resize from `initial` to pointer position `cur_canvas`,
+/// keeping the opposite handle anchor pinned in canvas space.
+///
+/// Corner handles preserve aspect ratio by default; pass `unlock_aspect = true` (`Shift`)
+/// to scale width and height independently.
+#[must_use]
+pub fn apply_handle_resize(
+    initial: &Transform2D,
+    source_size: Vec2,
+    handle: HandleKind,
+    cur_canvas: Vec2,
+    unlock_aspect: bool,
+) -> Transform2D {
+    if handle == HandleKind::Rotate {
+        return initial.clone();
+    }
+
+    let init_comp = initial.compute(source_size);
+    let (anchor_u, anchor_v, sign_x, sign_y) = handle_anchor_and_signs(handle);
+    let anchor_canvas = map_box_unit(init_comp.box_matrix, anchor_u, anchor_v);
+
+    let box_origin = map_box_unit(init_comp.box_matrix, 0.0, 0.0);
+    let vec_x = map_box_unit(init_comp.box_matrix, 1.0, 0.0) - box_origin;
+    let vec_y = map_box_unit(init_comp.box_matrix, 0.0, 1.0) - box_origin;
+    let init_w = vec_x.length().max(1.0);
+    let init_h = vec_y.length().max(1.0);
+    let dir_x = vec_x / init_w;
+    let dir_y = vec_y / init_h;
+
+    let rel = cur_canvas - anchor_canvas;
+    let is_corner = sign_x != 0.0 && sign_y != 0.0;
+
+    let (rx, ry) = if is_corner && !unlock_aspect {
+        let drag_u = if sign_x > 0.0 { 1.0 } else { 0.0 };
+        let drag_v = if sign_y > 0.0 { 1.0 } else { 0.0 };
+        let init_handle = map_box_unit(init_comp.box_matrix, drag_u, drag_v);
+        let diag = init_handle - anchor_canvas;
+        let diag_len_sq = diag.length_squared().max(1e-4);
+        let min_ratio = 1.0 / init_w.min(init_h);
+        let uniform = (rel.dot(diag) / diag_len_sq).max(min_ratio);
+        (uniform, uniform)
+    } else {
+        let new_w = if sign_x != 0.0 {
+            (rel.dot(dir_x) * sign_x).max(1.0)
+        } else {
+            init_w
+        };
+        let new_h = if sign_y != 0.0 {
+            (rel.dot(dir_y) * sign_y).max(1.0)
+        } else {
+            init_h
+        };
+        (new_w / init_w, new_h / init_h)
+    };
+
+    let mut out = initial.clone();
+    if out.bounds_type != BoundsType::None {
+        out.bounds.x = (initial.bounds.x.max(1.0) * rx).max(1.0);
+        out.bounds.y = (initial.bounds.y.max(1.0) * ry).max(1.0);
+    } else {
+        let base_sx = if initial.scale.x.abs() < 1e-4 {
+            1e-4_f32.copysign(initial.scale.x)
+        } else {
+            initial.scale.x
+        };
+        let base_sy = if initial.scale.y.abs() < 1e-4 {
+            1e-4_f32.copysign(initial.scale.y)
+        } else {
+            initial.scale.y
+        };
+        out.scale.x = base_sx * rx;
+        out.scale.y = base_sy * ry;
+    }
+
+    let after = out.compute(source_size);
+    let anchor_after = map_box_unit(after.box_matrix, anchor_u, anchor_v);
+    out.pos += anchor_canvas - anchor_after;
+    out
+}
+
+/// Evaluates an interactive `Alt`-drag edge crop on `handle` from `start_canvas` to
+/// `cur_canvas`, clamping crop insets to valid source bounds and pinning the opposite edge
+/// in canvas space.
+#[must_use]
+pub fn apply_handle_crop(
+    initial: &Transform2D,
+    source_size: Vec2,
+    handle: HandleKind,
+    start_canvas: Vec2,
+    cur_canvas: Vec2,
+) -> Transform2D {
+    if handle == HandleKind::Rotate {
+        return initial.clone();
+    }
+
+    let init_comp = initial.compute(source_size);
+    let (anchor_u, anchor_v, sign_x, sign_y) = handle_anchor_and_signs(handle);
+    let anchor_canvas = map_box_unit(init_comp.box_matrix, anchor_u, anchor_v);
+
+    let box_origin = map_box_unit(init_comp.box_matrix, 0.0, 0.0);
+    let vec_x = map_box_unit(init_comp.box_matrix, 1.0, 0.0) - box_origin;
+    let vec_y = map_box_unit(init_comp.box_matrix, 0.0, 1.0) - box_origin;
+    let init_w = vec_x.length().max(1.0);
+    let init_h = vec_y.length().max(1.0);
+    let dir_x = vec_x / init_w;
+    let dir_y = vec_y / init_h;
+
+    let cropped_w =
+        (source_size.x - (initial.crop.left.max(0) + initial.crop.right.max(0)) as f32).max(1.0);
+    let cropped_h =
+        (source_size.y - (initial.crop.top.max(0) + initial.crop.bottom.max(0)) as f32).max(1.0);
+    let px_per_src_x = (init_w / cropped_w).max(1e-4);
+    let px_per_src_y = (init_h / cropped_h).max(1e-4);
+
+    let delta = cur_canvas - start_canvas;
+    let dx_src = (delta.dot(dir_x) / px_per_src_x).round() as i32;
+    let dy_src = (delta.dot(dir_y) / px_per_src_y).round() as i32;
+
+    let src_w = source_size.x.round().max(1.0) as i32;
+    let src_h = source_size.y.round().max(1.0) as i32;
+
+    let mut out = initial.clone();
+    if sign_x < 0.0 {
+        let max_left = (src_w - 1 - initial.crop.right.max(0)).max(0);
+        out.crop.left = (initial.crop.left + dx_src).clamp(0, max_left);
+    } else if sign_x > 0.0 {
+        let max_right = (src_w - 1 - initial.crop.left.max(0)).max(0);
+        out.crop.right = (initial.crop.right - dx_src).clamp(0, max_right);
+    }
+
+    if sign_y < 0.0 {
+        let max_top = (src_h - 1 - initial.crop.bottom.max(0)).max(0);
+        out.crop.top = (initial.crop.top + dy_src).clamp(0, max_top);
+    } else if sign_y > 0.0 {
+        let max_bottom = (src_h - 1 - initial.crop.top.max(0)).max(0);
+        out.crop.bottom = (initial.crop.bottom - dy_src).clamp(0, max_bottom);
+    }
+
+    let after = out.compute(source_size);
+    let anchor_after = map_box_unit(after.box_matrix, anchor_u, anchor_v);
+    out.pos += anchor_canvas - anchor_after;
+    out
+}
+
+/// Applies an undoable transform mutation directly to `item_id` inside `scene_id`.
+fn apply_transform_action(
+    runtime: &mut StudioRuntime,
+    scene_id: SceneId,
+    item_id: SceneItemId,
+    undo_label: &str,
+    mutate: impl FnOnce(&mut Transform2D),
+) {
+    let mut eng = runtime.engine.write();
+    eng.push_undo(undo_label);
+    if let Some(scene) = eng.get_scene_mut(scene_id) {
+        if let Some(item) = scene.get_item_mut(item_id) {
+            mutate(&mut item.transform);
+        }
+    }
+}
+
+/// Applies an undoable transform mutation while keeping the item's AABB center fixed.
+fn apply_transform_around_center(
+    runtime: &mut StudioRuntime,
+    scene_id: SceneId,
+    item_id: SceneItemId,
+    source_size: Vec2,
+    undo_label: &str,
+    mutate: impl FnOnce(&mut Transform2D),
+) {
+    let mut eng = runtime.engine.write();
+    eng.push_undo(undo_label);
+    if let Some(scene) = eng.get_scene_mut(scene_id) {
+        if let Some(item) = scene.get_item_mut(item_id) {
+            let center_before = item.transform.compute(source_size).aabb.center();
+            mutate(&mut item.transform);
+            let center_after = item.transform.compute(source_size).aabb.center();
+            item.transform.pos += center_before - center_after;
+        }
+    }
+}
+
+/// Returns the appropriate mouse cursor icon for hovering or dragging `handle`.
+const fn cursor_for_handle(handle: HandleKind) -> egui::CursorIcon {
+    match handle {
+        HandleKind::TopLeft | HandleKind::BottomRight => egui::CursorIcon::ResizeNwSe,
+        HandleKind::TopRight | HandleKind::BottomLeft => egui::CursorIcon::ResizeNeSw,
+        HandleKind::TopCenter | HandleKind::BottomCenter => egui::CursorIcon::ResizeVertical,
+        HandleKind::CenterLeft | HandleKind::CenterRight => egui::CursorIcon::ResizeHorizontal,
+        HandleKind::Rotate => egui::CursorIcon::Grab,
+    }
+}
+
+/// Returns a concise icon badge representing a built-in ROBS source `type_id`.
+fn source_type_icon(type_id: &str) -> &'static str {
+    match type_id {
+        "color_source" => "[CLR]",
+        "text_source" => "[TXT]",
+        "image_source" => "[IMG]",
+        "slideshow_source" | "slideshow" => "[SLD]",
+        "media_source" | "ffmpeg_source" => "[MED]",
+        "test_pattern" | "test_pattern_source" => "[TST]",
+        "display_capture" | "monitor_capture" => "[DSP]",
+        "window_capture" => "[WIN]",
+        "audio_input_capture" | "wasapi_input_capture" => "[MIC]",
+        "audio_output_capture" | "wasapi_output_capture" => "[SPK]",
+        "group" => "[GRP]",
+        "scene" => "[SCN]",
+        _ => "[SRC]",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPS: f32 = 1e-3;
+
+    #[test]
+    fn zoom_factor_curve_and_clamping() {
+        assert!((zoom_factor(0) - 1.0).abs() < 1e-6);
+        assert!((zoom_factor(32) - 8.0).abs() < 1e-5);
+        assert!((zoom_factor(-32) - 0.125).abs() < 1e-6);
+
+        // Out-of-range levels clamp cleanly.
+        assert!((zoom_factor(100) - 8.0).abs() < 1e-5);
+        assert!((zoom_factor(-100) - 0.125).abs() < 1e-6);
+
+        // Strictly monotonic increasing and multiplicative inverse symmetry.
+        let mut prev = 0.0;
+        for lvl in MIN_ZOOM_LEVEL..=MAX_ZOOM_LEVEL {
+            let z = zoom_factor(lvl);
+            assert!(z > prev, "zoom_factor must increase monotonically at {lvl}");
+            let inv = zoom_factor(-lvl);
+            assert!(
+                (z * inv - 1.0).abs() < 1e-5,
+                "zoom_factor({lvl}) * zoom_factor({}) should be 1.0",
+                -lvl
+            );
+            prev = z;
+        }
+    }
+
+    #[test]
+    fn canvas_screen_coordinate_round_trip_all_modes() {
+        let viewport = egui::Rect::from_min_max(egui::pos2(120.0, 80.0), egui::pos2(1120.0, 680.0));
+        let canvas = Vec2::new(1920.0, 1080.0);
+        let output = Vec2::new(1280.0, 720.0);
+
+        let modes = [
+            PreviewScaleMode::ScaleToWindow,
+            PreviewScaleMode::Canvas,
+            PreviewScaleMode::Output,
+        ];
+        let zooms = [-16, 0, 12, 32];
+        let pans = [egui::vec2(0.0, 0.0), egui::vec2(45.5, -32.25)];
+        let sample_points = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(960.0, 540.0),
+            Vec2::new(1920.0, 1080.0),
+            Vec2::new(-120.0, 1234.5),
+        ];
+
+        for mode in modes {
+            for zoom in zooms {
+                for pan in pans {
+                    let vp = CanvasViewport::compute(viewport, canvas, output, mode, zoom, pan);
+                    assert!(vp.scale > 0.0);
+
+                    for pt in sample_points {
+                        let screen = canvas_to_screen(&vp, pt);
+                        let back = screen_to_canvas(&vp, screen);
+                        assert!(
+                            (back - pt).length() < EPS,
+                            "round-trip failed for mode={mode:?}, zoom={zoom}, pan={pan:?}, pt={pt:?}, got={back:?}"
+                        );
+                    }
+
+                    // Canvas center maps to viewport center + pan_offset.
+                    let center_screen = vp.canvas_to_screen(canvas * 0.5);
+                    let expected_center = viewport.center() + pan;
+                    assert!((center_screen - expected_center).length() < EPS);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_snapping_shift_and_45_degree_detents() {
+        // Shift snaps unconditionally to nearest 15 deg.
+        assert!((snap_rotation_deg(22.0, true, false) - 15.0).abs() < EPS);
+        assert!((snap_rotation_deg(23.0, true, false) - 30.0).abs() < EPS);
+        assert!((snap_rotation_deg(355.0, true, false) - 0.0).abs() < EPS);
+
+        // Default snaps within 5 deg of 45 deg multiples.
+        assert!((snap_rotation_deg(42.0, false, true) - 45.0).abs() < EPS);
+        assert!((snap_rotation_deg(49.5, false, true) - 45.0).abs() < EPS);
+        assert!((snap_rotation_deg(51.0, false, true) - 51.0).abs() < EPS);
+        assert!((snap_rotation_deg(357.0, false, true) - 0.0).abs() < EPS);
+        assert!((snap_rotation_deg(-3.0, false, true) - 0.0).abs() < EPS);
+
+        // Disabled snap preserves angle normalized to [0, 360).
+        assert!((snap_rotation_deg(44.0, false, false) - 44.0).abs() < EPS);
+    }
+
+    #[test]
+    fn handle_resize_preserves_aspect_and_pins_opposite_corner() {
+        let src_size = Vec2::new(400.0, 200.0);
+        let initial = Transform2D {
+            pos: Vec2::new(100.0, 50.0),
+            ..Transform2D::default()
+        };
+
+        // Drag TopLeft outward by (-200, -100) -> 1.5x uniform scale; BottomRight stays at (500, 250).
+        let resized = apply_handle_resize(
+            &initial,
+            src_size,
+            HandleKind::TopLeft,
+            Vec2::new(-100.0, -50.0),
+            false,
+        );
+        let comp = resized.compute(src_size);
+        assert!((comp.corners[2] - Vec2::new(500.0, 250.0)).length() < 1e-2);
+        assert!((resized.scale.x - 1.5).abs() < 1e-2);
+        assert!((resized.scale.y - 1.5).abs() < 1e-2);
+
+        // Shift unlocks aspect ratio on BottomRight handle.
+        let unlocked = apply_handle_resize(
+            &initial,
+            src_size,
+            HandleKind::BottomRight,
+            Vec2::new(900.0, 350.0),
+            true,
+        );
+        let comp_u = unlocked.compute(src_size);
+        assert!((comp_u.corners[0] - Vec2::new(100.0, 50.0)).length() < 1e-2);
+        assert!((unlocked.scale.x - 2.0).abs() < 1e-2);
+        assert!((unlocked.scale.y - 1.5).abs() < 1e-2);
+    }
+
+    #[test]
+    fn handle_alt_crop_crops_edge_and_pins_opposite_edge() {
+        let src_size = Vec2::new(1000.0, 500.0);
+        let initial = Transform2D {
+            pos: Vec2::new(100.0, 100.0),
+            ..Transform2D::default()
+        };
+
+        // Alt-drag CenterLeft right by +60px -> crop.left = 60, right edge stays pinned at x = 1100.
+        let cropped = apply_handle_crop(
+            &initial,
+            src_size,
+            HandleKind::CenterLeft,
+            Vec2::new(100.0, 350.0),
+            Vec2::new(160.0, 350.0),
+        );
+        assert_eq!(cropped.crop.left, 60);
+        assert_eq!(cropped.crop.right, 0);
+        let comp = cropped.compute(src_size);
+        assert!((comp.aabb.min.x - 160.0).abs() < 1e-2);
+        assert!((comp.aabb.max.x - 1100.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn abgr_color_pack_unpack_round_trip() {
+        let original = egui::Color32::from_rgba_unmultiplied(0x12, 0x34, 0x56, 0xAB);
+        let packed = pack_color32_to_abgr(original);
+        assert_eq!(packed, 0xAB56_3412);
+        let unpacked = unpack_abgr_to_color32(packed);
+        assert_eq!(unpacked, original);
+    }
+}
