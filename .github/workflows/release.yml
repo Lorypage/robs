@@ -73,8 +73,9 @@ jobs:
           tar -czf dist/robs-linux-x86_64.tar.gz -C staging .
 
           # Build Debian/Ubuntu .deb package
-          VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION:-1.0.0}"
+          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${RAW_TAG#v}"
+          [[ "$VERSION" =~ ^[0-9] ]] || VERSION="1.0.0"
           DEB_ROOT="deb-pkg"
           mkdir -p "$DEB_ROOT/DEBIAN" "$DEB_ROOT/usr/bin" "$DEB_ROOT/usr/share/applications" "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps"
           cp target/release/robs "$DEB_ROOT/usr/bin/robs"
@@ -116,8 +117,9 @@ jobs:
           tar -czf dist/robs-macos-arm64.tar.gz -C staging .
 
           # Create ROBS.app bundle and macOS .dmg disk image
-          VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION:-1.0.0}"
+          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${RAW_TAG#v}"
+          [[ "$VERSION" =~ ^[0-9] ]] || VERSION="1.0.0"
           APP_DIR="dmg-root/ROBS.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
           cp target/release/robs "$APP_DIR/Contents/MacOS/robs"
