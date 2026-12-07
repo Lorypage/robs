@@ -1,6 +1,6 @@
 //! OBS Studio modal and non-modal dialog windows for `robs-app`.
 //!
-//! This module organizes all Studio dialogs cleanly across six submodules:
+//! This module organizes all Studio dialogs cleanly across seven submodules:
 //! - [`settings`]: Full 9-tab Settings window (General, Appearance, Stream, Output,
 //!   Audio, Video, Hotkeys, Accessibility, Advanced + embedded WebSocket v5 server).
 //! - [`properties`]: Dynamic Source Properties dialog rendered from
@@ -13,19 +13,28 @@
 //!   bounding-box controls, and crop editors.
 //! - [`obs_import`]: Non-destructive Legacy OBS Studio Importer, Add Source name
 //!   prompt modal, and About ROBS dialog.
+//! - [`tools`]: Built-in OBS 32.0.2 tools (Remux Recordings, Output Timer,
+//!   Auto-Configuration Wizard, Automatic Scene Switcher, Missing Files,
+//!   Multiview Window, Log Viewer, and Profile/Scene Collection name prompts).
 
 pub mod adv_audio;
 pub mod filters;
 pub mod obs_import;
 pub mod properties;
 pub mod settings;
+pub mod tools;
 pub mod transform;
+
+use std::time::Instant;
 
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 
 /// Minimum exact height in logical points for pinned modal dialog footer bars.
 pub(crate) const DIALOG_FOOTER_MIN_HEIGHT: f32 = 38.0;
+
+/// Maximum per-frame delta clamped when advancing background OBS tools.
+const MAX_TOOL_TICK_DT_SEC: f32 = 0.25;
 
 /// Computes a deterministic, exact footer bar height for resizable modal dialogs.
 ///
@@ -41,6 +50,32 @@ pub(crate) fn dialog_footer_height(ui: &egui::Ui) -> f32 {
         .max(DIALOG_FOOTER_MIN_HEIGHT)
 }
 
+/// Safely advances live background OBS tools (`Output Timer` and `Automatic Scene Switcher`)
+/// once per UI frame using a monotonic wall-clock delta stored in `ctx`.
+fn tick_background_tools(
+    ctx: &egui::Context,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+) {
+    let key = egui::Id::unique("robs_tools_last_tick_instant");
+    let now = Instant::now();
+    let prev = ctx.data_mut(|d| {
+        let last = d.get_temp::<Instant>(key);
+        d.insert_temp(key, now);
+        last
+    });
+
+    if let Some(last) = prev {
+        let dt = now
+            .saturating_duration_since(last)
+            .as_secs_f32()
+            .min(MAX_TOOL_TICK_DT_SEC);
+        if dt > 0.0 {
+            runtime.tick_tools(dt, ui_state);
+        }
+    }
+}
+
 /// Renders all currently open Studio dialog windows onto `ctx`.
 ///
 /// Each dialog reads its open flag or target identifier from `ui_state`, mutates
@@ -51,6 +86,8 @@ pub fn render_dialogs(
     runtime: &mut StudioRuntime,
     ui_state: &mut UiState,
 ) {
+    tick_background_tools(ctx, runtime, ui_state);
+
     if ui_state.show_settings {
         settings::render_settings_dialog(ctx, runtime, ui_state);
     }
@@ -81,6 +118,37 @@ pub fn render_dialogs(
 
     if ui_state.show_about {
         obs_import::render_about_dialog(ctx, ui_state);
+    }
+
+    // Inline Profile / Scene Collection New / Duplicate / Rename modal.
+    tools::render_name_prompt_modal(ctx, runtime, ui_state);
+
+    if ui_state.show_remux {
+        tools::render_remux_dialog(ctx, runtime, ui_state);
+    }
+
+    if ui_state.show_output_timer {
+        tools::render_output_timer_dialog(ctx, runtime, ui_state);
+    }
+
+    if ui_state.show_auto_config {
+        tools::render_auto_config_dialog(ctx, runtime, ui_state);
+    }
+
+    if ui_state.show_scene_switcher {
+        tools::render_scene_switcher_dialog(ctx, runtime, ui_state);
+    }
+
+    if ui_state.show_missing_files {
+        tools::render_missing_files_dialog(ctx, runtime, ui_state);
+    }
+
+    if ui_state.show_multiview {
+        tools::render_multiview_dialog(ctx, runtime, ui_state);
+    }
+
+    if ui_state.show_log_viewer {
+        tools::render_log_viewer_dialog(ctx, runtime, ui_state);
     }
 }
 

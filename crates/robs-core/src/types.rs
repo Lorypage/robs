@@ -109,6 +109,132 @@ pub enum ColorFormat {
     P010,
     /// 10-bit 4:2:0 planar YUV stored in 16-bit words.
     I010,
+    /// 16-bit 4:2:2 semi-planar YUV (Y plane followed by interleaved UV plane).
+    P216,
+    /// 16-bit 4:4:4 semi-planar YUV (Y plane followed by interleaved UV plane).
+    P416,
+}
+
+/// Frame rate entry mode used in Video settings.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FpsType {
+    /// Common preset frame rate (e.g. `60`, `59.94`, `30`, `29.97`, `24 NTSC`).
+    #[default]
+    Common,
+    /// Arbitrary positive integer frame rate (`fps_num / 1`).
+    Integer,
+    /// Explicit rational frame rate (`fps_num / fps_den`).
+    Fractional,
+}
+
+/// Decay speed for audio peak/magnitude meters in the Audio Mixer dock.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MeterDecayRate {
+    /// Fast ballistics (`23.53 dB/s`, OBS Studio default).
+    #[default]
+    Fast,
+    /// Medium ballistics (`11.76 dB/s`, PPM Type I).
+    Medium,
+    /// Slow ballistics (`8.57 dB/s`, PPM Type II).
+    Slow,
+}
+
+/// Peak detection algorithm used by audio meters.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PeakMeterType {
+    /// Standard per-sample peak detection (lower CPU cost).
+    #[default]
+    SamplePeak,
+    /// Oversampled ITU-R BS.1770 true-peak detection (detects inter-sample peaks).
+    TruePeak,
+}
+
+/// Operating-system scheduling priority class for the Studio process.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProcessPriority {
+    /// High priority class (above normal user processes).
+    High,
+    /// Above-normal priority class.
+    AboveNormal,
+    /// Standard OS default priority class.
+    #[default]
+    Normal,
+    /// Below-normal priority class.
+    BelowNormal,
+    /// Background / idle priority class.
+    Idle,
+}
+
+/// Focus policy governing when global hotkeys are active.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HotkeyFocusType {
+    /// Never disable hotkeys regardless of window focus.
+    #[default]
+    NeverDisable,
+    /// Disable hotkeys while the main Studio window has focus.
+    DisableInFocus,
+    /// Disable hotkeys while the main Studio window does not have focus.
+    DisableOutOfFocus,
+}
+
+/// IP address family preference for outbound streaming sockets.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum IpFamily {
+    /// Allow both IPv4 and IPv6 connections.
+    #[default]
+    Both,
+    /// Restrict streaming sockets to IPv4 addresses only.
+    Ipv4Only,
+    /// Restrict streaming sockets to IPv6 addresses only.
+    Ipv6Only,
+}
+
+/// Visual spacing and padding density for the Studio user interface.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UiDensity {
+    /// Legacy OBS compact spacing without modern Yami padding.
+    Classic,
+    /// Tighter control heights and margins for dense layouts.
+    Compact,
+    /// Standard OBS Studio Yami spacing and control heights.
+    #[default]
+    Normal,
+    /// Generous padding for high-DPI or touch-friendly workflows.
+    Comfortable,
+}
+
+/// Trigger condition for automatic recording file splitting in Advanced output mode.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SplitFileMode {
+    /// Split recording files automatically after a fixed elapsed duration.
+    #[default]
+    Time,
+    /// Split recording files automatically after reaching a target file size.
+    Size,
+    /// Split recording files only when manually triggered via hotkey or UI action.
+    Manual,
+}
+
+/// Recording pipeline backend selected in Advanced output mode.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AdvancedRecType {
+    /// Standard OBS muxer + video/audio encoder pipeline.
+    #[default]
+    Standard,
+    /// Custom FFmpeg container/URL output pipeline.
+    CustomFfmpeg,
+}
+
+/// Color accessibility preset for selection outlines and audio mixer meters.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AccessibilityPreset {
+    /// Standard OBS Studio Yami color palette.
+    #[default]
+    Default,
+    /// High-contrast color-blind-friendly palette (deuteranopia/protanopia safe).
+    ColorBlind,
+    /// User-customized RGB overrides for individual UI and meter colors.
+    Custom,
 }
 
 /// Color primaries and transfer characteristics for video pipelines.
@@ -403,6 +529,11 @@ impl Crop {
     }
 }
 
+/// Returns the default GPU renderer backend label for [`VideoInfo::renderer`].
+fn default_renderer_name() -> String {
+    "wgpu (Auto)".to_owned()
+}
+
 /// Global video canvas, scaling, timing, and color configuration.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VideoInfo {
@@ -418,6 +549,9 @@ pub struct VideoInfo {
     pub fps_num: u32,
     /// Frame rate denominator (seconds).
     pub fps_den: u32,
+    /// Frame rate selection mode (`Common`, `Integer`, or `Fractional`).
+    #[serde(default)]
+    pub fps_type: FpsType,
     /// Resampling filter used when downscaling/upscaling base to output.
     pub scale_type: ScaleType,
     /// Output pixel format sent to encoders.
@@ -430,6 +564,9 @@ pub struct VideoInfo {
     pub sdr_white_level: f32,
     /// Nominal HDR peak luminance in nits (`cd/m²`).
     pub hdr_nominal_peak_level: f32,
+    /// Selected graphics renderer backend label (e.g. `"wgpu (Auto)"`).
+    #[serde(default = "default_renderer_name")]
+    pub renderer: String,
 }
 
 impl Default for VideoInfo {
@@ -441,12 +578,14 @@ impl Default for VideoInfo {
             output_height: 1080,
             fps_num: 60,
             fps_den: 1,
+            fps_type: FpsType::Common,
             scale_type: ScaleType::Bicubic,
             color_format: ColorFormat::Nv12,
             color_space: ColorSpace::Bt709,
             color_range: ColorRange::Partial,
             sdr_white_level: 300.0,
             hdr_nominal_peak_level: 1000.0,
+            renderer: default_renderer_name(),
         }
     }
 }
@@ -568,6 +707,16 @@ mod tests {
         assert_eq!(BoundsType::default(), BoundsType::None);
         assert_eq!(Alignment::default(), Alignment::TOP_LEFT);
         assert_eq!(SourceCaps::default(), SourceCaps::empty());
+        assert_eq!(FpsType::default(), FpsType::Common);
+        assert_eq!(MeterDecayRate::default(), MeterDecayRate::Fast);
+        assert_eq!(PeakMeterType::default(), PeakMeterType::SamplePeak);
+        assert_eq!(ProcessPriority::default(), ProcessPriority::Normal);
+        assert_eq!(HotkeyFocusType::default(), HotkeyFocusType::NeverDisable);
+        assert_eq!(IpFamily::default(), IpFamily::Both);
+        assert_eq!(UiDensity::default(), UiDensity::Normal);
+        assert_eq!(SplitFileMode::default(), SplitFileMode::Time);
+        assert_eq!(AdvancedRecType::default(), AdvancedRecType::Standard);
+        assert_eq!(AccessibilityPreset::default(), AccessibilityPreset::Default);
     }
 
     #[test]
@@ -634,12 +783,14 @@ mod tests {
         assert_eq!(v.output_height, 1080);
         assert_eq!(v.fps_num, 60);
         assert_eq!(v.fps_den, 1);
+        assert_eq!(v.fps_type, FpsType::Common);
         assert_eq!(v.scale_type, ScaleType::Bicubic);
         assert_eq!(v.color_format, ColorFormat::Nv12);
         assert_eq!(v.color_space, ColorSpace::Bt709);
         assert_eq!(v.color_range, ColorRange::Partial);
         assert_eq!(v.sdr_white_level, 300.0);
         assert_eq!(v.hdr_nominal_peak_level, 1000.0);
+        assert_eq!(v.renderer, "wgpu (Auto)");
 
         assert!(v.validate().is_ok());
         assert!((v.fps() - 60.0).abs() < 1e-12);
@@ -698,15 +849,71 @@ mod tests {
             output_height: 1080,
             fps_num: 120,
             fps_den: 1,
+            fps_type: FpsType::Integer,
             scale_type: ScaleType::Lanczos,
-            color_format: ColorFormat::P010,
+            color_format: ColorFormat::P416,
             color_space: ColorSpace::Bt2100Pq,
             color_range: ColorRange::Full,
             sdr_white_level: 203.0,
             hdr_nominal_peak_level: 4000.0,
+            renderer: "wgpu (Vulkan)".to_owned(),
         };
         let json = serde_json::to_string(&info).expect("serialize");
         let back: VideoInfo = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, info);
+
+        // Verify legacy VideoInfo payloads missing `fps_type` and `renderer` deserialize cleanly.
+        let legacy_json = r#"{
+            "base_width": 1920,
+            "base_height": 1080,
+            "output_width": 1280,
+            "output_height": 720,
+            "fps_num": 60,
+            "fps_den": 1,
+            "scale_type": "Bicubic",
+            "color_format": "P216",
+            "color_space": "Bt709",
+            "color_range": "Partial",
+            "sdr_white_level": 300.0,
+            "hdr_nominal_peak_level": 1000.0
+        }"#;
+        let legacy: VideoInfo = serde_json::from_str(legacy_json).expect("deserialize legacy");
+        assert_eq!(legacy.fps_type, FpsType::Common);
+        assert_eq!(legacy.renderer, "wgpu (Auto)");
+        assert_eq!(legacy.color_format, ColorFormat::P216);
+    }
+
+    #[test]
+    fn settings_enums_serde_roundtrip() {
+        let payload = (
+            FpsType::Fractional,
+            ColorFormat::P216,
+            ColorFormat::P416,
+            MeterDecayRate::Slow,
+            PeakMeterType::TruePeak,
+            ProcessPriority::AboveNormal,
+            HotkeyFocusType::DisableOutOfFocus,
+            IpFamily::Ipv4Only,
+            UiDensity::Compact,
+            SplitFileMode::Manual,
+            AdvancedRecType::CustomFfmpeg,
+            AccessibilityPreset::ColorBlind,
+        );
+        let json = serde_json::to_string(&payload).expect("serialize enums");
+        let decoded: (
+            FpsType,
+            ColorFormat,
+            ColorFormat,
+            MeterDecayRate,
+            PeakMeterType,
+            ProcessPriority,
+            HotkeyFocusType,
+            IpFamily,
+            UiDensity,
+            SplitFileMode,
+            AdvancedRecType,
+            AccessibilityPreset,
+        ) = serde_json::from_str(&json).expect("deserialize enums");
+        assert_eq!(decoded, payload);
     }
 }

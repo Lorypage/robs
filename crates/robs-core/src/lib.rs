@@ -28,10 +28,10 @@ pub use crate::ids::{
     CanvasId, EncoderId, FilterId, OutputId, SceneId, SceneItemId, SourceId, TransitionId,
 };
 pub use crate::persistence::{
-    AdvancedOutputConfig, DockAreaPosition, DockLayoutConfig, DockPlacement, GlobalConfig,
-    NetworkConfig, OutputMode, ProfileConfig, SCENE_COLLECTION_VERSION, SceneCollection,
-    SimpleOutputConfig, StreamConfig, UiConfig, WebSocketConfig, load_json, load_toml,
-    save_json_atomic, save_toml_atomic,
+    AccessibilityConfig, AdvancedOutputConfig, AudioDeviceConfig, DockAreaPosition,
+    DockLayoutConfig, DockPlacement, GlobalConfig, NetworkConfig, OutputMode, ProfileConfig,
+    SCENE_COLLECTION_VERSION, SceneCollection, SimpleOutputConfig, StreamConfig, UiConfig,
+    WebSocketConfig, load_json, load_toml, save_json_atomic, save_toml_atomic,
 };
 pub use crate::properties::{
     EditableListStyle, GroupStyle, ListOption, ListStyle, NumberStyle, PathStyle, Property,
@@ -51,7 +51,9 @@ pub use crate::transform::{
     compute_snap,
 };
 pub use crate::types::{
-    Alignment, AudioInfo, BlendMethod, BlendMode, BoundsType, ColorFormat, ColorRange, ColorSpace,
-    Crop, DeinterlaceMode, MediaState, MonitoringType, ScaleType, SourceCaps, SourceKind,
-    SpeakerLayout, TransitionScaleType, VideoInfo,
+    AccessibilityPreset, AdvancedRecType, Alignment, AudioInfo, BlendMethod, BlendMode, BoundsType,
+    ColorFormat, ColorRange, ColorSpace, Crop, DeinterlaceMode, FpsType, HotkeyFocusType, IpFamily,
+    MediaState, MeterDecayRate, MonitoringType, PeakMeterType, ProcessPriority, ScaleType,
+    SourceCaps, SourceKind, SpeakerLayout, SplitFileMode, TransitionScaleType, UiDensity,
+    VideoInfo,
 };

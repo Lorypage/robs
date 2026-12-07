@@ -1,14 +1,17 @@
-//! OBS Studio 28+ Yami Scenes dock supporting List Mode, Grid Mode, inline rename,
-//! right-click context menu actions, and scene reordering.
+//! OBS Studio 32.0.2 Yami Scenes dock supporting List Mode, Grid Mode, inline rename,
+//! per-scene Filters, Copy/Paste Filters, Transition Override, full Order submenus,
+//! blank-area right-click menus, and an optional fixed `28px` flat bottom toolbar
+//! (`Plus`, `Trash`, `Filters`, `ArrowUp`, `ArrowDown`).
 
 use egui::{
-    Button, Color32, CornerRadius, FontId, Frame, Key, Margin, RichText, ScrollArea, Sense, Stroke,
+    Button, Color32, CornerRadius, FontId, Frame, Key, Margin, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, Vec2,
     text::{LayoutJob, TextFormat, TextWrapping},
 };
-use robs_core::SceneId;
+use robs_core::{SceneId, SourceCaps, SourceId, SourceKind, SourceRecord, StudioEngine, TransitionId};
 
 use crate::icons::{Icon, flat_icon_button};
+use crate::menubar::{copy_source_filters, paste_source_filters};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 use crate::theme;
@@ -55,36 +58,89 @@ pub fn grid_column_count(available_width: f32) -> usize {
     cols.clamp(2, 4)
 }
 
+/// Finds or creates the backing [`SourceRecord`] (`SourceKind::Scene`, video-only so it never
+/// pollutes the Audio Mixer) that stores GPU/video filters for `scene_id`.
+#[must_use]
+pub fn ensure_scene_filter_source(
+    engine: &mut StudioEngine,
+    scene_id: SceneId,
+) -> Option<SourceId> {
+    let scene_name = engine.get_scene(scene_id)?.name.clone();
+    let canonical_id = SourceId::from_uuid(scene_id.as_uuid());
+
+    if let Some(existing) = engine
+        .collection
+        .sources
+        .iter()
+        .find(|s| s.id == canonical_id || (s.kind == SourceKind::Scene && s.name == scene_name))
+    {
+        return Some(existing.id);
+    }
+
+    let unique_name = if engine
+        .collection
+        .sources
+        .iter()
+        .any(|s| s.name == scene_name)
+    {
+        let existing: Vec<String> = engine
+            .collection
+            .sources
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        next_unique_scene_name(&existing, &format!("{scene_name} (Scene)"))
+    } else {
+        scene_name
+    };
+
+    let mut rec = SourceRecord::new("scene", unique_name, SourceKind::Scene, SourceCaps::VIDEO);
+    rec.id = canonical_id;
+    engine.collection.sources.push(rec);
+    Some(canonical_id)
+}
+
 /// Snapshot of scene list metadata captured under a short read lock.
 struct ScenesSnapshot {
-    scenes: Vec<(SceneId, String)>,
+    scenes: Vec<(SceneId, String, Option<(TransitionId, u32)>)>,
+    transitions: Vec<(TransitionId, String, Option<u32>)>,
+    default_transition_duration_ms: u32,
     program_scene: Option<SceneId>,
     preview_scene: Option<SceneId>,
     studio_mode: bool,
     grid_mode: bool,
+    show_dock_toolbars: bool,
 }
 
 /// Deferred user mutation collected during UI rendering and applied outside the read lock.
 enum SceneAction {
     Select(SceneId),
     Create,
+    OpenFilters(SceneId),
+    CopyFilters(SceneId),
+    PasteFilters(SceneId),
     StartRename(SceneId, String),
     CommitRename(SceneId, String),
     CancelRename,
     Duplicate(SceneId),
     MoveUp(SceneId),
     MoveDown(SceneId),
+    MoveTop(SceneId),
+    MoveBottom(SceneId),
+    SetTransitionOverride(SceneId, Option<(TransitionId, u32)>),
     Remove(SceneId),
     ToggleGridMode,
 }
 
-/// Renders the OBS Studio Yami Scenes dock.
+/// Renders the OBS Studio 32.0.2 Yami Scenes dock.
 ///
 /// Supports both **List Mode** and **Grid Mode** (`engine.global.ui.scenes_grid_mode`,
 /// toggled via right-click context menu or View menu), single-click scene switching
 /// (`set_preview_scene` in Studio Mode, `set_program_scene` otherwise), inline renaming
-/// via `ui_state.rename_scene_target`, and a fixed `28px` flat bottom toolbar
-/// (`Plus`, `Trash`, `ArrowUp`, `ArrowDown`).
+/// via `ui_state.rename_scene_target`, per-scene Filters / Copy & Paste Filters / Transition
+/// Override / Order menus, blank-area right-click menu, and an optional fixed `28px` flat
+/// bottom toolbar (`Plus`, `Trash`, `Filters`, `ArrowUp`, `ArrowDown`) governed by
+/// `engine.global.ui.show_dock_toolbars`.
 pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiState) {
     let snap = {
         let engine = runtime.engine.read();
@@ -93,12 +149,20 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                 .collection
                 .scenes
                 .iter()
-                .map(|s| (s.id, s.name.clone()))
+                .map(|s| (s.id, s.name.clone(), s.transition_override))
                 .collect(),
+            transitions: engine
+                .collection
+                .transitions
+                .iter()
+                .map(|t| (t.id, t.name.clone(), t.fixed_duration_ms))
+                .collect(),
+            default_transition_duration_ms: engine.collection.transition_duration_ms,
             program_scene: engine.collection.current_scene,
             preview_scene: engine.collection.current_preview_scene,
             studio_mode: engine.global.ui.studio_mode,
             grid_mode: engine.global.ui.scenes_grid_mode,
+            show_dock_toolbars: engine.global.ui.show_dock_toolbars,
         }
     };
 
@@ -111,97 +175,123 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
     let rename_focus_id = ui.scope_id().with("scene_inline_rename_needs_focus");
     let mut action: Option<SceneAction> = None;
 
-    // Pinned 28px flat bottom toolbar: Plus, Trash, ArrowUp, ArrowDown.
-    egui::Panel::bottom("robs_scenes_toolbar")
-        .exact_size(TOOLBAR_HEIGHT)
-        .resizable(false)
-        .show_separator_line(true)
-        .frame(
-            Frame::new()
-                .fill(theme::BG_BASE)
-                .inner_margin(Margin::symmetric(4, 2)),
-        )
-        .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let btn_size = Vec2::new(24.0, 22.0);
+    // Pinned 28px flat bottom toolbar: Plus, Trash, Filters, ArrowUp, ArrowDown (exact 5 OBS icons).
+    if snap.show_dock_toolbars {
+        egui::Panel::bottom("robs_scenes_toolbar")
+            .exact_size(TOOLBAR_HEIGHT)
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(
+                Frame::new()
+                    .fill(theme::BG_BASE)
+                    .inner_margin(Margin::symmetric(4, 2)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let btn_size = Vec2::new(24.0, 22.0);
 
-                if flat_icon_button(ui, btn_size, Icon::Plus, TEXT_UNSELECTED, "Add Scene")
-                    .clicked()
-                {
-                    action = Some(SceneAction::Create);
-                }
-
-                let can_remove = active_scene_id.is_some() && snap.scenes.len() > 1;
-                let remove_tint = if can_remove {
-                    TEXT_UNSELECTED
-                } else {
-                    theme::TEXT_MUTED
-                };
-                if ui
-                    .add_enabled_ui(can_remove, |ui| {
-                        flat_icon_button(
-                            ui,
-                            btn_size,
-                            Icon::Trash,
-                            remove_tint,
-                            "Remove Selected Scene",
-                        )
-                    })
-                    .inner
-                    .clicked()
-                {
-                    if let Some(id) = active_scene_id {
-                        action = Some(SceneAction::Remove(id));
+                    if flat_icon_button(ui, btn_size, Icon::Plus, TEXT_UNSELECTED, "Add Scene")
+                        .clicked()
+                    {
+                        action = Some(SceneAction::Create);
                     }
-                }
 
-                let active_idx = active_scene_id
-                    .and_then(|id| snap.scenes.iter().position(|(sid, _)| *sid == id));
-
-                let can_up = active_idx.is_some_and(|idx| idx > 0);
-                let up_tint = if can_up {
-                    TEXT_UNSELECTED
-                } else {
-                    theme::TEXT_MUTED
-                };
-                if ui
-                    .add_enabled_ui(can_up, |ui| {
-                        flat_icon_button(ui, btn_size, Icon::ArrowUp, up_tint, "Move Scene Up")
-                    })
-                    .inner
-                    .clicked()
-                {
-                    if let Some(id) = active_scene_id {
-                        action = Some(SceneAction::MoveUp(id));
+                    let can_remove = active_scene_id.is_some() && snap.scenes.len() > 1;
+                    let remove_tint = if can_remove {
+                        TEXT_UNSELECTED
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    if ui
+                        .add_enabled_ui(can_remove, |ui| {
+                            flat_icon_button(
+                                ui,
+                                btn_size,
+                                Icon::Trash,
+                                remove_tint,
+                                "Remove Selected Scene",
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        if let Some(id) = active_scene_id {
+                            action = Some(SceneAction::Remove(id));
+                        }
                     }
-                }
 
-                let can_down = active_idx.is_some_and(|idx| idx + 1 < snap.scenes.len());
-                let down_tint = if can_down {
-                    TEXT_UNSELECTED
-                } else {
-                    theme::TEXT_MUTED
-                };
-                if ui
-                    .add_enabled_ui(can_down, |ui| {
-                        flat_icon_button(
-                            ui,
-                            btn_size,
-                            Icon::ArrowDown,
-                            down_tint,
-                            "Move Scene Down",
-                        )
-                    })
-                    .inner
-                    .clicked()
-                {
-                    if let Some(id) = active_scene_id {
-                        action = Some(SceneAction::MoveDown(id));
+                    let has_active = active_scene_id.is_some();
+                    let filters_tint = if has_active {
+                        TEXT_UNSELECTED
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    if ui
+                        .add_enabled_ui(has_active, |ui| {
+                            flat_icon_button(
+                                ui,
+                                btn_size,
+                                Icon::Filters,
+                                filters_tint,
+                                "Scene Filters",
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        if let Some(id) = active_scene_id {
+                            action = Some(SceneAction::OpenFilters(id));
+                        }
                     }
-                }
+
+                    let active_idx = active_scene_id
+                        .and_then(|id| snap.scenes.iter().position(|(sid, _, _)| *sid == id));
+
+                    let can_up = active_idx.is_some_and(|idx| idx > 0);
+                    let up_tint = if can_up {
+                        TEXT_UNSELECTED
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    if ui
+                        .add_enabled_ui(can_up, |ui| {
+                            flat_icon_button(ui, btn_size, Icon::ArrowUp, up_tint, "Move Scene Up")
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        if let Some(id) = active_scene_id {
+                            action = Some(SceneAction::MoveUp(id));
+                        }
+                    }
+
+                    let can_down = active_idx.is_some_and(|idx| idx + 1 < snap.scenes.len());
+                    let down_tint = if can_down {
+                        TEXT_UNSELECTED
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    if ui
+                        .add_enabled_ui(can_down, |ui| {
+                            flat_icon_button(
+                                ui,
+                                btn_size,
+                                Icon::ArrowDown,
+                                down_tint,
+                                "Move Scene Down",
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        if let Some(id) = active_scene_id {
+                            action = Some(SceneAction::MoveDown(id));
+                        }
+                    }
+                });
             });
-        });
+    }
 
     // Main scrollable scene list/grid filling the exact remaining height without expanding the dock.
     egui::CentralPanel::default()
@@ -230,6 +320,13 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                             &mut action,
                         );
                     }
+
+                    // Blank-area filler for empty-space right-click context menu.
+                    let rem_w = ui.available_width().max(40.0);
+                    let rem_h = ui.available_height().max(24.0);
+                    let (_, blank_resp) =
+                        ui.allocate_exact_size(Vec2::new(rem_w, rem_h), Sense::click());
+                    attach_blank_context_menu(&blank_resp, snap.grid_mode, &mut action);
                 });
         });
 
@@ -250,7 +347,7 @@ fn render_list_mode(
     ui.spacing_mut().item_spacing.y = 2.0;
     let scene_count = snap.scenes.len();
 
-    for (idx, (scene_id, name)) in snap.scenes.iter().enumerate() {
+    for (idx, (scene_id, name, transition_override)) in snap.scenes.iter().enumerate() {
         let is_active = active_scene_id == Some(*scene_id);
         let is_program_in_studio = snap.studio_mode && snap.program_scene == Some(*scene_id);
 
@@ -310,13 +407,16 @@ fn render_list_mode(
             *action = Some(SceneAction::Select(*scene_id));
         }
 
+        let has_copied_filters = !ui_state.copied_filters.is_empty();
         attach_scene_context_menu(
             &response,
             *scene_id,
             name,
             idx,
             scene_count,
-            snap.grid_mode,
+            *transition_override,
+            has_copied_filters,
+            snap,
             action,
         );
     }
@@ -342,7 +442,7 @@ fn render_grid_mode(
     for row_start in (0..scene_count).step_by(cols) {
         ui.horizontal(|ui| {
             for idx in row_start..(row_start + cols).min(scene_count) {
-                let (scene_id, name) = &snap.scenes[idx];
+                let (scene_id, name, transition_override) = &snap.scenes[idx];
                 let is_active = active_scene_id == Some(*scene_id);
                 let is_program_in_studio =
                     snap.studio_mode && snap.program_scene == Some(*scene_id);
@@ -364,7 +464,7 @@ fn render_grid_mode(
                     continue;
                 }
 
-                let mut label = RichText::new(name).size(12.5);
+                let mut label = egui::RichText::new(name).size(12.5);
                 if is_active {
                     label = label.color(theme::TEXT).strong();
                 } else {
@@ -396,13 +496,16 @@ fn render_grid_mode(
                     *action = Some(SceneAction::Select(*scene_id));
                 }
 
+                let has_copied_filters = !ui_state.copied_filters.is_empty();
                 attach_scene_context_menu(
                     &response,
                     *scene_id,
                     name,
                     idx,
                     scene_count,
-                    snap.grid_mode,
+                    *transition_override,
+                    has_copied_filters,
+                    snap,
                     action,
                 );
             }
@@ -465,37 +568,15 @@ fn render_inline_rename_editor(
     }
 }
 
-/// Attaches the right-click context menu (`Rename`, `Duplicate`, `Move Up`, `Move Down`,
-/// `Grid Mode` / `List Mode`, `Remove`) to a scene row or tile.
-fn attach_scene_context_menu(
+/// Attaches the empty-area right-click context menu (`Add...`, `List Mode` / `Grid Mode`).
+fn attach_blank_context_menu(
     response: &egui::Response,
-    scene_id: SceneId,
-    name: &str,
-    idx: usize,
-    scene_count: usize,
     grid_mode: bool,
     action: &mut Option<SceneAction>,
 ) {
-    let scene_name = name.to_owned();
     response.context_menu(|ui| {
-        if ui.button("Rename").clicked() {
-            *action = Some(SceneAction::StartRename(scene_id, scene_name.clone()));
-            ui.close();
-        }
-        if ui.button("Duplicate").clicked() {
-            *action = Some(SceneAction::Duplicate(scene_id));
-            ui.close();
-        }
-        ui.separator();
-        if ui.add_enabled(idx > 0, Button::new("Move Up")).clicked() {
-            *action = Some(SceneAction::MoveUp(scene_id));
-            ui.close();
-        }
-        if ui
-            .add_enabled(idx + 1 < scene_count, Button::new("Move Down"))
-            .clicked()
-        {
-            *action = Some(SceneAction::MoveDown(scene_id));
+        if ui.button("Add...").clicked() {
+            *action = Some(SceneAction::Create);
             ui.close();
         }
         ui.separator();
@@ -504,12 +585,117 @@ fn attach_scene_context_menu(
             *action = Some(SceneAction::ToggleGridMode);
             ui.close();
         }
+    });
+}
+
+/// Attaches the OBS Studio 32.0.2 right-click context menu to a scene row or grid tile.
+#[allow(clippy::too_many_arguments)]
+fn attach_scene_context_menu(
+    response: &egui::Response,
+    scene_id: SceneId,
+    name: &str,
+    idx: usize,
+    scene_count: usize,
+    transition_override: Option<(TransitionId, u32)>,
+    has_copied_filters: bool,
+    snap: &ScenesSnapshot,
+    action: &mut Option<SceneAction>,
+) {
+    let scene_name = name.to_owned();
+    let grid_mode = snap.grid_mode;
+    let default_dur = snap.default_transition_duration_ms;
+    let transitions = snap.transitions.clone();
+
+    response.context_menu(|ui| {
+        if ui.button("Filters").clicked() {
+            *action = Some(SceneAction::OpenFilters(scene_id));
+            ui.close();
+        }
+        if ui.button("Copy Filters").clicked() {
+            *action = Some(SceneAction::CopyFilters(scene_id));
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_copied_filters, Button::new("Paste Filters"))
+            .clicked()
+        {
+            *action = Some(SceneAction::PasteFilters(scene_id));
+            ui.close();
+        }
+
         ui.separator();
+
+        if ui.button("Duplicate").clicked() {
+            *action = Some(SceneAction::Duplicate(scene_id));
+            ui.close();
+        }
+        if ui.button("Rename").clicked() {
+            *action = Some(SceneAction::StartRename(scene_id, scene_name.clone()));
+            ui.close();
+        }
         if ui
             .add_enabled(scene_count > 1, Button::new("Remove"))
             .clicked()
         {
             *action = Some(SceneAction::Remove(scene_id));
+            ui.close();
+        }
+
+        ui.separator();
+
+        ui.menu_button("Order", |ui| {
+            if ui.add_enabled(idx > 0, Button::new("Move Up")).clicked() {
+                *action = Some(SceneAction::MoveUp(scene_id));
+                ui.close();
+            }
+            if ui
+                .add_enabled(idx + 1 < scene_count, Button::new("Move Down"))
+                .clicked()
+            {
+                *action = Some(SceneAction::MoveDown(scene_id));
+                ui.close();
+            }
+            ui.separator();
+            if ui.add_enabled(idx > 0, Button::new("Move to Top")).clicked() {
+                *action = Some(SceneAction::MoveTop(scene_id));
+                ui.close();
+            }
+            if ui
+                .add_enabled(idx + 1 < scene_count, Button::new("Move to Bottom"))
+                .clicked()
+            {
+                *action = Some(SceneAction::MoveBottom(scene_id));
+                ui.close();
+            }
+        });
+
+        ui.menu_button("Transition Override", |ui| {
+            if ui
+                .selectable_label(transition_override.is_none(), "None")
+                .clicked()
+            {
+                *action = Some(SceneAction::SetTransitionOverride(scene_id, None));
+                ui.close();
+            }
+            if !transitions.is_empty() {
+                ui.separator();
+                for &(tr_id, ref tr_name, fixed_dur) in &transitions {
+                    let selected = transition_override.is_some_and(|(id, _)| id == tr_id);
+                    if ui.selectable_label(selected, tr_name).clicked() {
+                        let dur = fixed_dur.unwrap_or(default_dur);
+                        *action =
+                            Some(SceneAction::SetTransitionOverride(scene_id, Some((tr_id, dur))));
+                        ui.close();
+                    }
+                }
+            }
+        });
+
+        ui.separator();
+
+        let mode_label = if grid_mode { "List Mode" } else { "Grid Mode" };
+        if ui.button(mode_label).clicked() {
+            *action = Some(SceneAction::ToggleGridMode);
             ui.close();
         }
     });
@@ -547,6 +733,33 @@ fn apply_scene_action(
                 } else {
                     let _ = engine.set_program_scene(new_id);
                 }
+            }
+        }
+        SceneAction::OpenFilters(scene_id) => {
+            let source_id = {
+                let mut engine = runtime.engine.write();
+                ensure_scene_filter_source(&mut engine, scene_id)
+            };
+            if let Some(src_id) = source_id {
+                ui_state.filters_source = Some(src_id);
+            }
+        }
+        SceneAction::CopyFilters(scene_id) => {
+            let source_id = {
+                let mut engine = runtime.engine.write();
+                ensure_scene_filter_source(&mut engine, scene_id)
+            };
+            if let Some(src_id) = source_id {
+                copy_source_filters(runtime, ui_state, src_id);
+            }
+        }
+        SceneAction::PasteFilters(scene_id) => {
+            let source_id = {
+                let mut engine = runtime.engine.write();
+                ensure_scene_filter_source(&mut engine, scene_id)
+            };
+            if let Some(src_id) = source_id {
+                paste_source_filters(runtime, ui_state, src_id);
             }
         }
         SceneAction::StartRename(id, current_name) => {
@@ -595,6 +808,41 @@ fn apply_scene_action(
                 if idx + 1 < engine.collection.scenes.len() {
                     let _ = engine.reorder_scene(id, idx + 1);
                 }
+            }
+        }
+        SceneAction::MoveTop(id) => {
+            let mut engine = runtime.engine.write();
+            let _ = engine.reorder_scene(id, 0);
+        }
+        SceneAction::MoveBottom(id) => {
+            let mut engine = runtime.engine.write();
+            let last = engine.collection.scenes.len().saturating_sub(1);
+            let _ = engine.reorder_scene(id, last);
+        }
+        SceneAction::SetTransitionOverride(scene_id, override_tr) => {
+            let status = {
+                let mut engine = runtime.engine.write();
+                engine.push_undo("Set Scene Transition Override");
+                let tr_label = override_tr.and_then(|(tid, _)| {
+                    engine
+                        .collection
+                        .transitions
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| t.name.clone())
+                });
+                if let Some(scene) = engine.get_scene_mut(scene_id) {
+                    scene.transition_override = override_tr;
+                    Some(match tr_label {
+                        Some(name) => format!("Transition override set to {name}"),
+                        None => "Cleared scene transition override".to_owned(),
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(msg) = status {
+                ui_state.set_status(msg);
             }
         }
         SceneAction::Remove(id) => {
@@ -655,5 +903,29 @@ mod tests {
         engine.set_preview_scene(s1).expect("preview switch");
         assert_eq!(engine.collection.current_preview_scene, Some(s1));
         assert_eq!(engine.collection.current_scene, Some(s2));
+    }
+
+    #[test]
+    fn ensure_scene_filter_source_is_idempotent_and_video_only() {
+        let mut engine = StudioEngine::new_default();
+        let scene_id = engine.collection.scenes[0].id;
+
+        let first = ensure_scene_filter_source(&mut engine, scene_id)
+            .expect("should create backing filter source for scene");
+        assert_eq!(first, SourceId::from_uuid(scene_id.as_uuid()));
+
+        let count_after_first = engine.collection.sources.len();
+        let second = ensure_scene_filter_source(&mut engine, scene_id)
+            .expect("should reuse existing scene filter source");
+        assert_eq!(first, second);
+        assert_eq!(engine.collection.sources.len(), count_after_first);
+
+        let rec = engine.get_source(first).expect("scene source record");
+        assert_eq!(rec.kind, SourceKind::Scene);
+        assert!(rec.has_video());
+        assert!(
+            !rec.has_audio(),
+            "backing scene filter source must not pollute Audio Mixer"
+        );
     }
 }

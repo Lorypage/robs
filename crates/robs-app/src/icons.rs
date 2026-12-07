@@ -95,6 +95,10 @@ pub enum Icon {
     MoreVert,
     /// Classic OBS overlapping double-square undock/float icon for dock headers.
     Undock,
+    /// Game controller silhouette icon (`game_capture`).
+    Gamepad,
+    /// Meridian/latitude globe icon (`browser_source`).
+    Globe,
 }
 
 /// Maps a ROBS or legacy OBS Studio source `type_id` to its corresponding vector [`Icon`].
@@ -112,12 +116,14 @@ pub fn icon_for_source_type(type_id: &str) -> Icon {
         | "xshm_input"
         | "pipewire-desktop-capture-source"
         | "screen_capture" => Icon::DisplayCapture,
-        "window_capture"
-        | "xcomposite_input"
-        | "pipewire-window-capture-source"
-        | "game_capture" => Icon::WindowCapture,
+        "window_capture" | "xcomposite_input" | "pipewire-window-capture-source" => {
+            Icon::WindowCapture
+        }
+        "game_capture" => Icon::Gamepad,
+        "browser_source" => Icon::Globe,
         "audio_input_capture"
         | "audio_output_capture"
+        | "process_audio_capture"
         | "wasapi_input_capture"
         | "wasapi_output_capture"
         | "wasapi_process_output_capture"
@@ -577,6 +583,42 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.rect_stroke(rc(0.16, 0.32, 0.68, 0.84), r_xs, stroke, StrokeKind::Inside);
             painter.line_segment([pt(0.18, 0.45), pt(0.66, 0.45)], thin_stroke);
         }
+
+        Icon::Gamepad => {
+            // Contoured game controller body with left and right hand grips.
+            let body = vec![
+                pt(0.24, 0.28),
+                pt(0.76, 0.28),
+                pt(0.84, 0.36),
+                pt(0.90, 0.68),
+                pt(0.78, 0.78),
+                pt(0.64, 0.62),
+                pt(0.36, 0.62),
+                pt(0.22, 0.78),
+                pt(0.10, 0.68),
+                pt(0.16, 0.36),
+            ];
+            painter.add(Shape::closed_line(body, stroke));
+            // Left D-pad crosshair.
+            painter.line_segment([pt(0.24, 0.46), pt(0.40, 0.46)], thin_stroke);
+            painter.line_segment([pt(0.32, 0.38), pt(0.32, 0.54)], thin_stroke);
+            // Right face buttons.
+            let btn_r = (s * 0.055).max(1.1);
+            painter.circle_filled(pt(0.64, 0.50), btn_r, color);
+            painter.circle_filled(pt(0.73, 0.42), btn_r, color);
+        }
+
+        Icon::Globe => {
+            let center = pt(0.50, 0.50);
+            painter.circle_stroke(center, s * 0.38, stroke);
+            // Vertical central meridian ellipse.
+            let meridian = sample_arc(origin, s, 0.50, 0.50, 0.19, 0.38, 0.0, TAU, 20);
+            painter.add(Shape::closed_line(meridian, thin_stroke));
+            // Equator and upper/lower latitude lines.
+            painter.line_segment([pt(0.12, 0.50), pt(0.88, 0.50)], thin_stroke);
+            painter.line_segment([pt(0.18, 0.32), pt(0.82, 0.32)], thin_stroke);
+            painter.line_segment([pt(0.18, 0.68), pt(0.82, 0.68)], thin_stroke);
+        }
     }
 }
 
@@ -739,7 +781,7 @@ pub fn inline_icon_button(
 mod tests {
     use super::*;
 
-    const ALL_ICONS: [Icon; 37] = [
+    const ALL_ICONS: [Icon; 39] = [
         Icon::Plus,
         Icon::Minus,
         Icon::ArrowUp,
@@ -777,6 +819,8 @@ mod tests {
         Icon::Trash,
         Icon::MoreVert,
         Icon::Undock,
+        Icon::Gamepad,
+        Icon::Globe,
     ];
 
     #[test]
@@ -792,10 +836,18 @@ mod tests {
         assert_eq!(icon_for_source_type("display_capture"), Icon::DisplayCapture);
         assert_eq!(icon_for_source_type("monitor_capture"), Icon::DisplayCapture);
         assert_eq!(icon_for_source_type("window_capture"), Icon::WindowCapture);
+        assert_eq!(icon_for_source_type("game_capture"), Icon::Gamepad);
+        assert_eq!(icon_for_source_type("browser_source"), Icon::Globe);
         assert_eq!(icon_for_source_type("audio_input_capture"), Icon::AudioSource);
         assert_eq!(icon_for_source_type("audio_output_capture"), Icon::AudioSource);
+        assert_eq!(icon_for_source_type("process_audio_capture"), Icon::AudioSource);
+        assert_eq!(
+            icon_for_source_type("wasapi_process_output_capture"),
+            Icon::AudioSource
+        );
         assert_eq!(icon_for_source_type("wasapi_output_capture"), Icon::AudioSource);
         assert_eq!(icon_for_source_type("dshow_input"), Icon::Camera);
+        assert_eq!(icon_for_source_type("camera_capture"), Icon::Camera);
         assert_eq!(icon_for_source_type("group"), Icon::GroupFolder);
         assert_eq!(icon_for_source_type("scene"), Icon::StudioMode);
         assert_eq!(icon_for_source_type("test_pattern"), Icon::Grid);

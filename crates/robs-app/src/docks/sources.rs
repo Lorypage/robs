@@ -1,20 +1,30 @@
-//! OBS Studio 28+ Yami Sources dock displaying the active edit scene's items in
+//! OBS Studio 32.0.2 Yami Sources dock displaying the active edit scene's items in
 //! top-to-bottom layer order, with collapsible groups, crisp 14x14 vector icons,
-//! color tags, visibility/lock toggles, hover preview highlighting, context menus,
-//! and a fixed 28px flat bottom toolbar (`Plus`, `Trash`, `Gear`, `ArrowUp`, `ArrowDown`).
+//! translucent color tags, visibility/lock toggles, hover preview highlighting,
+//! complete OBS 32 row and blank-area context menus, and an optional fixed 28px flat
+//! bottom toolbar (`Plus`, `Trash`, `Gear`, `ArrowUp`, `ArrowDown`).
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use egui::{
     Align, Button, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Popup,
     PopupCloseBehavior, RichText, ScrollArea, Sense, TextEdit, Vec2,
     text::{LayoutJob, TextFormat, TextWrapping},
 };
-use robs_core::{OrderMove, SceneId, SceneItemId, SourceCaps, SourceId, SourceKind};
+use robs_core::{
+    BlendMethod, BlendMode, OrderMove, ScaleType, SceneId, SceneItemId, SourceCaps, SourceId,
+    SourceKind,
+};
 use robs_sources::SourceRegistry;
 
 use crate::icons::{
     Icon, flat_icon_button, icon_for_source_type, inline_icon_button, paint_icon,
+};
+use crate::menubar::{
+    TransformAction, apply_transform_action, copy_selected_items, copy_selected_transform,
+    copy_source_filters, paste_items_duplicate, paste_items_reference, paste_source_filters,
+    paste_transform_to_selected,
 };
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
@@ -32,11 +42,47 @@ const GROUP_INDENT_PX: f32 = 16.0;
 /// Crisp light-grey text color for unselected source rows (`#E6E8EE`).
 const TEXT_UNSELECTED: Color32 = Color32::from_rgb(0xE6, 0xE8, 0xEE);
 
-/// Additional platform capture sources exposed in the `+` Add Source menu alongside
-/// the built-in sources registered in [`SourceRegistry`].
-const CAPTURE_SOURCE_ENTRIES: [(&str, &str, SourceCaps); 4] = [
-    ("display_capture", "Display Capture", SourceCaps::VIDEO),
-    ("window_capture", "Window Capture", SourceCaps::VIDEO),
+/// Primary OBS Studio 32.0.2 `+` Add Source menu entries in alphabetical order.
+pub const OBS_ADD_SOURCE_ENTRIES: [(&str, &str); 14] = [
+    ("process_audio_capture", "Application Audio Capture (BETA)"),
+    ("audio_input_capture", "Audio Input Capture"),
+    ("audio_output_capture", "Audio Output Capture"),
+    ("browser_source", "Browser"),
+    ("color_source", "Color Source"),
+    ("display_capture", "Display Capture"),
+    ("game_capture", "Game Capture"),
+    ("image_source", "Image"),
+    ("slideshow", "Image Slide Show"),
+    ("media_source", "Media Source"),
+    ("scene", "Scene"),
+    ("text_source", "Text (GDI+)"),
+    ("camera_capture", "Video Capture Device"),
+    ("window_capture", "Window Capture"),
+];
+
+/// Secondary entries displayed below the separator in the `+` Add Source menu.
+pub const OBS_ADD_SOURCE_EXTRA_ENTRIES: [(&str, &str); 2] =
+    [("group", "Group"), ("test_pattern", "Test Pattern")];
+
+/// Eight OBS Studio translucent row color-tag presets `(label, [r, g, b, a])`.
+pub const OBS_COLOR_TAG_PRESETS: [(&str, [u8; 4]); 8] = [
+    ("Color 1 (Red)", [0xE0, 0x3C, 0x31, 0xB4]),
+    ("Color 2 (Orange)", [0xE6, 0x7E, 0x22, 0xB4]),
+    ("Color 3 (Yellow)", [0xF1, 0xC4, 0x0F, 0xB4]),
+    ("Color 4 (Green)", [0x2E, 0xCC, 0x71, 0xB4]),
+    ("Color 5 (Blue)", [0x34, 0x98, 0xDB, 0xB4]),
+    ("Color 6 (Purple)", [0x9B, 0x59, 0xB6, 0xB4]),
+    ("Color 7 (Pink)", [0xE8, 0x43, 0x93, 0xB4]),
+    ("Color 8 (Gray)", [0x95, 0xA5, 0xA6, 0xB4]),
+];
+
+/// Platform capture sources exposed in the `+` Add Source menu alongside built-in sources.
+const CAPTURE_SOURCE_ENTRIES: [(&str, &str, SourceCaps); 7] = [
+    (
+        "process_audio_capture",
+        "Application Audio Capture (BETA)",
+        SourceCaps::AUDIO,
+    ),
     (
         "audio_input_capture",
         "Audio Input Capture",
@@ -47,6 +93,41 @@ const CAPTURE_SOURCE_ENTRIES: [(&str, &str, SourceCaps); 4] = [
         "Audio Output Capture",
         SourceCaps::AUDIO,
     ),
+    ("display_capture", "Display Capture", SourceCaps::VIDEO),
+    ("game_capture", "Game Capture", SourceCaps::VIDEO),
+    (
+        "camera_capture",
+        "Video Capture Device",
+        SourceCaps::VIDEO,
+    ),
+    ("window_capture", "Window Capture", SourceCaps::VIDEO),
+];
+
+/// Scale filtering options exposed in the OBS `Scale Filtering` submenu.
+const SCALE_FILTER_OPTIONS: [(ScaleType, &str); 6] = [
+    (ScaleType::Disable, "Disable"),
+    (ScaleType::Point, "Point"),
+    (ScaleType::Bicubic, "Bicubic"),
+    (ScaleType::Bilinear, "Bilinear"),
+    (ScaleType::Area, "Area"),
+    (ScaleType::Lanczos, "Lanczos"),
+];
+
+/// Compositing blend mode options exposed in the OBS `Blending Mode` submenu.
+const BLEND_MODE_OPTIONS: [(BlendMode, &str); 7] = [
+    (BlendMode::Normal, "Normal"),
+    (BlendMode::Additive, "Additive"),
+    (BlendMode::Subtract, "Subtract"),
+    (BlendMode::Screen, "Screen"),
+    (BlendMode::Multiply, "Multiply"),
+    (BlendMode::Lighten, "Lighten"),
+    (BlendMode::Darken, "Darken"),
+];
+
+/// Alpha blending color-space options exposed in the OBS `Blending Method` submenu.
+const BLEND_METHOD_OPTIONS: [(BlendMethod, &str); 2] = [
+    (BlendMethod::Default, "Default"),
+    (BlendMethod::SrgbOff, "SRGB Off"),
 ];
 
 /// Returns the compact ASCII icon glyph displayed next to a source in the Sources dock.
@@ -66,10 +147,15 @@ pub fn source_type_glyph(type_id: &str, is_group: bool) -> &'static str {
         "media_source" | "ffmpeg_source" => "[M]",
         "display_capture" | "monitor_capture" => "[D]",
         "window_capture" => "[W]",
+        "game_capture" => "[G]",
+        "browser_source" => "[B]",
+        "camera_capture" | "dshow_input" | "video_capture" => "[V]",
         "audio_input_capture"
         | "audio_output_capture"
+        | "process_audio_capture"
         | "wasapi_input_capture"
         | "wasapi_output_capture"
+        | "wasapi_process_output_capture"
         | "pulse_input_capture"
         | "pulse_output_capture" => "[A]",
         _ => "[S]",
@@ -118,6 +204,11 @@ struct RowView {
     locked: bool,
     selected: bool,
     color_tag: Option<[u8; 4]>,
+    has_audio: bool,
+    hidden_in_mixer: bool,
+    scale_filter: ScaleType,
+    blend_mode: BlendMode,
+    blend_method: BlendMethod,
     is_group: bool,
     is_child: bool,
     children: Vec<RowView>,
@@ -151,11 +242,41 @@ enum SourceAction {
     },
     CancelRename,
     GroupSelected,
+    CreateEmptyGroup,
     Ungroup(SceneItemId),
+    SetColorTag {
+        item_id: SceneItemId,
+        color: Option<[u8; 4]>,
+    },
+    ToggleHideInMixer(SourceId),
+    CopyItems(SceneItemId),
+    PasteReference,
+    PasteDuplicate,
+    CopyFilters(SourceId),
+    PasteFilters(SourceId),
+    CopyTransform(SceneItemId),
+    PasteTransform(SceneItemId),
+    ApplyTransform {
+        item_id: SceneItemId,
+        transform: TransformAction,
+    },
     Reorder {
         item_id: SceneItemId,
         movement: OrderMove,
     },
+    SetScaleFilter {
+        item_id: SceneItemId,
+        scale_filter: ScaleType,
+    },
+    SetBlendMode {
+        item_id: SceneItemId,
+        blend_mode: BlendMode,
+    },
+    SetBlendMethod {
+        item_id: SceneItemId,
+        blend_method: BlendMethod,
+    },
+    ScreenshotSource(SourceId),
     RemoveItem(SceneItemId),
     RemoveSelected,
     AddNewSource {
@@ -164,17 +285,26 @@ enum SourceAction {
     },
 }
 
-/// Renders the OBS Studio Yami Sources dock for the currently active edit scene.
+/// Renders the OBS Studio 32.0.2 Yami Sources dock for the currently active edit scene.
 ///
 /// Items are displayed top-to-bottom (the reverse of back-to-front draw order), with
 /// `26px` row height, `14x14` crisp vector source icons, clean ellipsis truncation,
 /// right-aligned visibility eye and lock buttons, preview hover sync, double-click
-/// Properties opening, context menus, and a pinned `28px` flat bottom toolbar
-/// (`Plus`, `Trash`, `Gear`, `ArrowUp`, `ArrowDown`).
+/// Properties opening, full OBS 32 row and blank-area context menus, and an optional
+/// pinned `28px` flat bottom toolbar (`Plus`, `Trash`, `Gear`, `ArrowUp`, `ArrowDown`)
+/// governed by `engine.global.ui.show_dock_toolbars`.
 pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiState) {
-    let (active_scene_id, show_icons, rows, selected_top_level, can_group_selected) = {
+    let (
+        active_scene_id,
+        show_icons,
+        show_dock_toolbars,
+        rows,
+        selected_top_level,
+        can_group_selected,
+    ) = {
         let engine = runtime.engine.read();
         let show_icons = engine.global.ui.show_source_icons;
+        let show_dock_toolbars = engine.global.ui.show_dock_toolbars;
         let Some(scene_id) = engine.active_edit_scene_id() else {
             ui.centered_and_justified(|ui| {
                 ui.label(
@@ -184,11 +314,11 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
             return;
         };
 
-        let type_lookup: HashMap<SourceId, String> = engine
+        let source_lookup: HashMap<SourceId, (String, bool, bool)> = engine
             .collection
             .sources
             .iter()
-            .map(|s| (s.id, s.type_id.clone()))
+            .map(|s| (s.id, (s.type_id.clone(), s.has_audio(), s.audio.hidden_in_mixer)))
             .collect();
 
         let Some(scene) = engine.get_scene(scene_id) else {
@@ -214,18 +344,24 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                     display_order_indices(kids.len())
                         .map(|ci| {
                             let child = &kids[ci];
+                            let (type_id, has_audio, hidden_in_mixer) = source_lookup
+                                .get(&child.source_id)
+                                .cloned()
+                                .unwrap_or_default();
                             RowView {
                                 item_id: child.id,
                                 source_id: child.source_id,
                                 name: child.name.clone(),
-                                type_id: type_lookup
-                                    .get(&child.source_id)
-                                    .cloned()
-                                    .unwrap_or_default(),
+                                type_id,
                                 visible: child.visible,
                                 locked: child.locked,
                                 selected: child.selected,
                                 color_tag: child.color_tag,
+                                has_audio,
+                                hidden_in_mixer,
+                                scale_filter: child.scale_filter,
+                                blend_mode: child.blend_mode,
+                                blend_method: child.blend_method,
                                 is_group: false,
                                 is_child: true,
                                 children: Vec::new(),
@@ -235,18 +371,25 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                 })
                 .unwrap_or_default();
 
+            let (type_id, has_audio, hidden_in_mixer) = source_lookup
+                .get(&item.source_id)
+                .cloned()
+                .unwrap_or_default();
+
             rows.push(RowView {
                 item_id: item.id,
                 source_id: item.source_id,
                 name: item.name.clone(),
-                type_id: type_lookup
-                    .get(&item.source_id)
-                    .cloned()
-                    .unwrap_or_default(),
+                type_id,
                 visible: item.visible,
                 locked: item.locked,
                 selected: item.selected,
                 color_tag: item.color_tag,
+                has_audio,
+                hidden_in_mixer,
+                scale_filter: item.scale_filter,
+                blend_mode: item.blend_mode,
+                blend_method: item.blend_method,
                 is_group: item.is_group(),
                 is_child: false,
                 children,
@@ -254,7 +397,14 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
         }
 
         let can_group = !selected_top_level.is_empty() && !selected_contains_group;
-        (scene_id, show_icons, rows, selected_top_level, can_group)
+        (
+            scene_id,
+            show_icons,
+            show_dock_toolbars,
+            rows,
+            selected_top_level,
+            can_group,
+        )
     };
 
     let collapsed_id = ui.scope_id().with("robs_collapsed_groups");
@@ -266,19 +416,25 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
     let mut action: Option<SourceAction> = None;
     let mut hovered_this_frame: Option<SceneItemId> = None;
 
+    let has_copied_items = !ui_state.copied_items.is_empty();
+    let has_copied_transform = ui_state.copied_transform.is_some();
+    let has_copied_filters = !ui_state.copied_filters.is_empty();
+
     // Pinned 28px flat bottom toolbar: Plus, Trash, Gear, ArrowUp, ArrowDown (exact 5 OBS icons).
-    egui::Panel::bottom("robs_sources_toolbar")
-        .exact_size(TOOLBAR_HEIGHT)
-        .resizable(false)
-        .show_separator_line(true)
-        .frame(
-            Frame::new()
-                .fill(theme::BG_BASE)
-                .inner_margin(Margin::symmetric(4, 2)),
-        )
-        .show(ui, |ui| {
-            render_bottom_toolbar(ui, &selected_top_level, &mut action);
-        });
+    if show_dock_toolbars {
+        egui::Panel::bottom("robs_sources_toolbar")
+            .exact_size(TOOLBAR_HEIGHT)
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(
+                Frame::new()
+                    .fill(theme::BG_BASE)
+                    .inner_margin(Margin::symmetric(4, 2)),
+            )
+            .show(ui, |ui| {
+                render_bottom_toolbar(ui, &selected_top_level, &mut action);
+            });
+    }
 
     // Main scrollable source list filling the exact remaining height without expanding the dock.
     let scroll_inner_rect = egui::CentralPanel::default()
@@ -293,60 +449,75 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                     if rows.is_empty() {
                         ui.add_space(12.0);
                         ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(
-                                    "No sources in this scene.\nClick '+' below to add one.",
+                            let empty_lbl = ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "No sources in this scene.\nClick '+' below or right-click to add one.",
+                                    )
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
                                 )
-                                .size(12.0)
-                                .color(theme::TEXT_MUTED),
+                                .sense(Sense::click()),
                             );
+                            attach_blank_context_menu(&empty_lbl, has_copied_items, &mut action);
                         });
-                        return;
-                    }
+                    } else {
+                        for row in &rows {
+                            let is_collapsed = collapsed_groups.contains(&row.item_id);
+                            let mut toggle_collapse = false;
 
-                    for row in &rows {
-                        let is_collapsed = collapsed_groups.contains(&row.item_id);
-                        let mut toggle_collapse = false;
+                            render_source_row(
+                                ui,
+                                row,
+                                show_icons,
+                                is_collapsed,
+                                can_group_selected,
+                                has_copied_items,
+                                has_copied_transform,
+                                has_copied_filters,
+                                ui_state,
+                                rename_focus_id,
+                                &mut toggle_collapse,
+                                &mut hovered_this_frame,
+                                &mut action,
+                            );
 
-                        render_source_row(
-                            ui,
-                            row,
-                            show_icons,
-                            is_collapsed,
-                            can_group_selected,
-                            ui_state,
-                            rename_focus_id,
-                            &mut toggle_collapse,
-                            &mut hovered_this_frame,
-                            &mut action,
-                        );
+                            if toggle_collapse {
+                                if is_collapsed {
+                                    collapsed_groups.remove(&row.item_id);
+                                } else {
+                                    collapsed_groups.insert(row.item_id);
+                                }
+                            }
 
-                        if toggle_collapse {
-                            if is_collapsed {
-                                collapsed_groups.remove(&row.item_id);
-                            } else {
-                                collapsed_groups.insert(row.item_id);
+                            if row.is_group && !is_collapsed {
+                                for child in &row.children {
+                                    let mut dummy_toggle = false;
+                                    render_source_row(
+                                        ui,
+                                        child,
+                                        show_icons,
+                                        false,
+                                        can_group_selected,
+                                        has_copied_items,
+                                        has_copied_transform,
+                                        has_copied_filters,
+                                        ui_state,
+                                        rename_focus_id,
+                                        &mut dummy_toggle,
+                                        &mut hovered_this_frame,
+                                        &mut action,
+                                    );
+                                }
                             }
                         }
-
-                        if row.is_group && !is_collapsed {
-                            for child in &row.children {
-                                let mut dummy_toggle = false;
-                                render_source_row(
-                                    ui,
-                                    child,
-                                    show_icons,
-                                    false,
-                                    can_group_selected,
-                                    ui_state,
-                                    rename_focus_id,
-                                    &mut dummy_toggle,
-                                    &mut hovered_this_frame,
-                                    &mut action,
-                                );
-                            }
-                        }
                     }
+
+                    // Blank area beneath the list catches empty-area right-clicks.
+                    let rem_w = ui.available_width().max(40.0);
+                    let rem_h = ui.available_height().max(24.0);
+                    let (_, blank_resp) = ui.allocate_exact_size(Vec2::new(rem_w, rem_h), Sense::click());
+                    attach_blank_context_menu(&blank_resp, has_copied_items, &mut action);
                 })
                 .inner_rect
         })
@@ -384,6 +555,9 @@ fn render_source_row(
     show_icons: bool,
     is_collapsed: bool,
     can_group_selected: bool,
+    has_copied_items: bool,
+    has_copied_transform: bool,
+    has_copied_filters: bool,
     ui_state: &mut UiState,
     rename_focus_id: egui::Id,
     toggle_collapse: &mut bool,
@@ -545,7 +719,15 @@ fn render_source_row(
                 });
             }
 
-            attach_source_context_menu(&label_resp, row, can_group_selected, action);
+            attach_source_context_menu(
+                &label_resp,
+                row,
+                can_group_selected,
+                has_copied_items,
+                has_copied_transform,
+                has_copied_filters,
+                action,
+            );
         }
 
         // Right-aligned Eye visibility toggle & Lock toggle buttons.
@@ -595,11 +777,50 @@ fn render_source_row(
     }
 }
 
-/// Attaches the right-click context menu to a source row.
+/// Attaches the empty-area right-click menu (`Add ->`, `Group`, `Paste (Reference)`, `Paste (Duplicate)`).
+fn attach_blank_context_menu(
+    response: &egui::Response,
+    has_copied_items: bool,
+    action: &mut Option<SourceAction>,
+) {
+    response.context_menu(|ui| {
+        ui.menu_button("Add", |ui| {
+            render_add_source_menu_items(ui, action);
+        });
+        if ui.button("Group").clicked() {
+            *action = Some(SourceAction::CreateEmptyGroup);
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                has_copied_items,
+                Button::new("Paste (Reference)").shortcut_text("Ctrl+V"),
+            )
+            .clicked()
+        {
+            *action = Some(SourceAction::PasteReference);
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_copied_items, Button::new("Paste (Duplicate)"))
+            .clicked()
+        {
+            *action = Some(SourceAction::PasteDuplicate);
+            ui.close();
+        }
+    });
+}
+
+/// Attaches the complete OBS Studio 32.0.2 right-click context menu to a source row.
+#[allow(clippy::too_many_arguments)]
 fn attach_source_context_menu(
     response: &egui::Response,
     row: &RowView,
     can_group_selected: bool,
+    has_copied_items: bool,
+    has_copied_transform: bool,
+    has_copied_filters: bool,
     action: &mut Option<SourceAction>,
 ) {
     let item_id = row.item_id;
@@ -607,43 +828,227 @@ fn attach_source_context_menu(
     let name = row.name.clone();
     let is_group = row.is_group;
     let is_child = row.is_child;
+    let has_audio = row.has_audio;
+    let mut hidden_in_mixer = row.hidden_in_mixer;
+    let current_color = row.color_tag;
+    let current_scale = row.scale_filter;
+    let current_blend = row.blend_mode;
+    let current_method = row.blend_method;
 
     response.context_menu(|ui| {
-        if ui.button("Properties").clicked() {
-            *action = Some(SourceAction::OpenProperties(source_id));
-            ui.close();
-        }
-        if ui.button("Filters").clicked() {
-            *action = Some(SourceAction::OpenFilters(source_id));
-            ui.close();
-        }
-        if ui.button("Edit Transform").clicked() {
-            *action = Some(SourceAction::OpenTransform(item_id));
-            ui.close();
-        }
-        if ui.button("Rename").clicked() {
-            *action = Some(SourceAction::StartRename {
-                item_id,
-                current_name: name.clone(),
-            });
-            ui.close();
-        }
+        ui.menu_button("Add", |ui| {
+            render_add_source_menu_items(ui, action);
+        });
+
         ui.separator();
+
         if ui
-            .add_enabled(can_group_selected, Button::new("Group Selected"))
+            .add_enabled(can_group_selected, Button::new("Group Selected Items"))
             .clicked()
         {
             *action = Some(SourceAction::GroupSelected);
             ui.close();
         }
-        if ui
-            .add_enabled(is_group, Button::new("Ungroup"))
-            .clicked()
+        if is_group
+            && ui.button("Ungroup").clicked()
         {
             *action = Some(SourceAction::Ungroup(item_id));
             ui.close();
         }
 
+        // Set Color -> Clear + 8 OBS translucent color presets.
+        ui.menu_button("Set Color", |ui| {
+            ui.set_min_width(156.0);
+            if ui
+                .selectable_label(current_color.is_none(), "Clear")
+                .clicked()
+            {
+                *action = Some(SourceAction::SetColorTag {
+                    item_id,
+                    color: None,
+                });
+                ui.close();
+            }
+            ui.separator();
+            for &(label, rgba) in &OBS_COLOR_TAG_PRESETS {
+                let is_active = current_color == Some(rgba);
+                let resp = color_preset_menu_item(ui, label, rgba, is_active);
+                if resp.clicked() {
+                    *action = Some(SourceAction::SetColorTag {
+                        item_id,
+                        color: Some(rgba),
+                    });
+                    ui.close();
+                }
+            }
+        });
+
+        if has_audio && ui.checkbox(&mut hidden_in_mixer, "Hide in Mixer").changed() {
+            *action = Some(SourceAction::ToggleHideInMixer(source_id));
+            ui.close();
+        }
+
+        ui.separator();
+
+        if ui
+            .add(Button::new("Copy").shortcut_text("Ctrl+C"))
+            .clicked()
+        {
+            *action = Some(SourceAction::CopyItems(item_id));
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                has_copied_items,
+                Button::new("Paste (Reference)").shortcut_text("Ctrl+V"),
+            )
+            .clicked()
+        {
+            *action = Some(SourceAction::PasteReference);
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_copied_items, Button::new("Paste (Duplicate)"))
+            .clicked()
+        {
+            *action = Some(SourceAction::PasteDuplicate);
+            ui.close();
+        }
+        if ui.button("Copy Filters").clicked() {
+            *action = Some(SourceAction::CopyFilters(source_id));
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_copied_filters, Button::new("Paste Filters"))
+            .clicked()
+        {
+            *action = Some(SourceAction::PasteFilters(source_id));
+            ui.close();
+        }
+
+        ui.separator();
+
+        // Transform -> full OBS transform suite.
+        ui.menu_button("Transform", |ui| {
+            if ui
+                .add(Button::new("Edit Transform...").shortcut_text("Ctrl+E"))
+                .clicked()
+            {
+                *action = Some(SourceAction::OpenTransform(item_id));
+                ui.close();
+            }
+            if ui
+                .add(Button::new("Copy Transform").shortcut_text("Ctrl+Shift+C"))
+                .clicked()
+            {
+                *action = Some(SourceAction::CopyTransform(item_id));
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    has_copied_transform,
+                    Button::new("Paste Transform").shortcut_text("Ctrl+Shift+V"),
+                )
+                .clicked()
+            {
+                *action = Some(SourceAction::PasteTransform(item_id));
+                ui.close();
+            }
+            if ui
+                .add(Button::new("Reset Transform").shortcut_text("Ctrl+R"))
+                .clicked()
+            {
+                *action = Some(SourceAction::ApplyTransform {
+                    item_id,
+                    transform: TransformAction::Reset,
+                });
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Rotate 90 degrees CW").clicked() {
+                *action = Some(SourceAction::ApplyTransform {
+                    item_id,
+                    transform: TransformAction::RotateCw90,
+                });
+                ui.close();
+            }
+            if ui.button("Rotate 90 degrees CCW").clicked() {
+                *action = Some(SourceAction::ApplyTransform {
+                    item_id,
+                    transform: TransformAction::RotateCcw90,
+                });
+                ui.close();
+            }
+            if ui.button("Rotate 180 degrees").clicked() {
+                *action = Some(SourceAction::ApplyTransform {
+                    item_id,
+                    transform: TransformAction::Rotate180,
+                });
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Flip Horizontal").clicked() {
+                *action = Some(SourceAction::ApplyTransform {
+                    item_id,
+                    transform: TransformAction::FlipHorizontal,
+                });
+                ui.close();
+            }
+            if ui.button("Flip Vertical").clicked() {
+                *action = Some(SourceAction::ApplyTransform {
+                    item_id,
+                    transform: TransformAction::FlipVertical,
+                });
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add(Button::new("Fit to screen").shortcut_text("Ctrl+F"))
+                .clicked()
+            {
+                *action = Some(SourceAction::ApplyTransform {
+                    item_id,
+                    transform: TransformAction::FitToScreen,
+                });
+                ui.close();
+            }
+            if ui
+                .add(Button::new("Stretch to screen").shortcut_text("Ctrl+S"))
+                .clicked()
+            {
+                *action = Some(SourceAction::ApplyTransform {
+                    item_id,
+                    transform: TransformAction::StretchToScreen,
+                });
+                ui.close();
+            }
+            if ui
+                .add(Button::new("Center to screen").shortcut_text("Ctrl+D"))
+                .clicked()
+            {
+                *action = Some(SourceAction::ApplyTransform {
+                    item_id,
+                    transform: TransformAction::CenterToScreen,
+                });
+                ui.close();
+            }
+            if ui.button("Center Horizontally").clicked() {
+                *action = Some(SourceAction::ApplyTransform {
+                    item_id,
+                    transform: TransformAction::CenterHorizontally,
+                });
+                ui.close();
+            }
+            if ui.button("Center Vertically").clicked() {
+                *action = Some(SourceAction::ApplyTransform {
+                    item_id,
+                    transform: TransformAction::CenterVertically,
+                });
+                ui.close();
+            }
+        });
+
+        // Order -> Up, Down, Top, Bottom.
         if !is_child {
             ui.menu_button("Order", |ui| {
                 if ui.button("Move Up").clicked() {
@@ -678,7 +1083,70 @@ fn attach_source_context_menu(
             });
         }
 
+        // Scale Filtering -> Disable, Point, Bicubic, Bilinear, Area, Lanczos.
+        ui.menu_button("Scale Filtering", |ui| {
+            for &(scale_filter, label) in &SCALE_FILTER_OPTIONS {
+                if ui
+                    .selectable_label(current_scale == scale_filter, label)
+                    .clicked()
+                {
+                    *action = Some(SourceAction::SetScaleFilter {
+                        item_id,
+                        scale_filter,
+                    });
+                    ui.close();
+                }
+            }
+        });
+
+        // Blending Mode -> Normal, Additive, Subtract, Screen, Multiply, Lighten, Darken.
+        ui.menu_button("Blending Mode", |ui| {
+            for &(blend_mode, label) in &BLEND_MODE_OPTIONS {
+                if ui
+                    .selectable_label(current_blend == blend_mode, label)
+                    .clicked()
+                {
+                    *action = Some(SourceAction::SetBlendMode {
+                        item_id,
+                        blend_mode,
+                    });
+                    ui.close();
+                }
+            }
+        });
+
+        // Blending Method -> Default, SRGB Off.
+        ui.menu_button("Blending Method", |ui| {
+            for &(blend_method, label) in &BLEND_METHOD_OPTIONS {
+                if ui
+                    .selectable_label(current_method == blend_method, label)
+                    .clicked()
+                {
+                    *action = Some(SourceAction::SetBlendMethod {
+                        item_id,
+                        blend_method,
+                    });
+                    ui.close();
+                }
+            }
+        });
+
         ui.separator();
+
+        if ui.button("Screenshot (Source)").clicked() {
+            *action = Some(SourceAction::ScreenshotSource(source_id));
+            ui.close();
+        }
+
+        ui.separator();
+
+        if ui.button("Rename").clicked() {
+            *action = Some(SourceAction::StartRename {
+                item_id,
+                current_name: name.clone(),
+            });
+            ui.close();
+        }
         if ui
             .add_enabled(!is_child, Button::new("Remove"))
             .clicked()
@@ -686,7 +1154,96 @@ fn attach_source_context_menu(
             *action = Some(SourceAction::RemoveItem(item_id));
             ui.close();
         }
+
+        ui.separator();
+
+        if ui.button("Filters").clicked() {
+            *action = Some(SourceAction::OpenFilters(source_id));
+            ui.close();
+        }
+        if ui.button("Properties").clicked() {
+            *action = Some(SourceAction::OpenProperties(source_id));
+            ui.close();
+        }
     });
+}
+
+/// Paints one color-swatch row inside the `Set Color` submenu.
+fn color_preset_menu_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    rgba: [u8; 4],
+    selected: bool,
+) -> egui::Response {
+    let desired = Vec2::new(ui.available_width().max(150.0), 22.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if selected {
+            painter.rect_filled(rect, CornerRadius::same(3), theme::PRIMARY);
+        } else if response.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(3), theme::BUTTON_HOVER);
+        }
+        let swatch = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + 12.0, rect.center().y),
+            Vec2::splat(12.0),
+        );
+        painter.rect_filled(
+            swatch,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], 255),
+        );
+        painter.text(
+            egui::pos2(swatch.max.x + 8.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(12.5),
+            if selected { theme::TEXT } else { TEXT_UNSELECTED },
+        );
+    }
+    response
+}
+
+/// Renders the complete alphabetical OBS Studio 32.0.2 `+` Add Source menu entries.
+fn render_add_source_menu_items(ui: &mut egui::Ui, action: &mut Option<SourceAction>) {
+    ui.set_min_width(226.0);
+    let builtin_descs = SourceRegistry::descriptors();
+
+    for &(type_id, display_name) in &OBS_ADD_SOURCE_ENTRIES {
+        let tip = builtin_descs
+            .iter()
+            .find(|d| d.type_id == type_id)
+            .map(|d| d.description);
+        let icon = icon_for_source_type(type_id);
+        if add_source_menu_item(ui, icon, display_name, tip).clicked() {
+            *action = Some(SourceAction::AddNewSource {
+                type_id: type_id.to_owned(),
+                display_name: display_name.to_owned(),
+            });
+            ui.close();
+        }
+    }
+
+    ui.separator();
+
+    for &(type_id, display_name) in &OBS_ADD_SOURCE_EXTRA_ENTRIES {
+        let tip = builtin_descs
+            .iter()
+            .find(|d| d.type_id == type_id)
+            .map(|d| d.description);
+        let icon = icon_for_source_type(type_id);
+        if add_source_menu_item(ui, icon, display_name, tip).clicked() {
+            if type_id == "group" {
+                *action = Some(SourceAction::CreateEmptyGroup);
+            } else {
+                *action = Some(SourceAction::AddNewSource {
+                    type_id: type_id.to_owned(),
+                    display_name: display_name.to_owned(),
+                });
+            }
+            ui.close();
+        }
+    }
 }
 
 /// Renders one icon-prefixed entry inside the `+` Add Source popup menu.
@@ -696,7 +1253,7 @@ fn add_source_menu_item(
     label: &str,
     tooltip: Option<&str>,
 ) -> egui::Response {
-    let desired = Vec2::new(ui.available_width().max(168.0), 22.0);
+    let desired = Vec2::new(ui.available_width().max(216.0), 22.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -737,7 +1294,7 @@ fn render_bottom_toolbar(
         ui.spacing_mut().item_spacing.x = 2.0;
         let icon_btn = Vec2::new(24.0, 22.0);
 
-        // 1. Plus — Add Source popup listing all built-in + platform capture sources.
+        // 1. Plus — Add Source popup listing all OBS 32 source types alphabetically.
         let add_btn = flat_icon_button(ui, icon_btn, Icon::Plus, TEXT_UNSELECTED, "Add Source");
 
         let add_popup_id = ui.scope_id().with("robs_add_source_popup");
@@ -745,30 +1302,7 @@ fn render_bottom_toolbar(
             .id(add_popup_id)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                ui.set_min_width(184.0);
-                for desc in SourceRegistry::descriptors() {
-                    let icon = icon_for_source_type(desc.type_id);
-                    if add_source_menu_item(ui, icon, desc.display_name, Some(desc.description))
-                        .clicked()
-                    {
-                        *action = Some(SourceAction::AddNewSource {
-                            type_id: desc.type_id.to_owned(),
-                            display_name: desc.display_name.to_owned(),
-                        });
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                for &(type_id, display_name, _caps) in capture_source_entries() {
-                    let icon = icon_for_source_type(type_id);
-                    if add_source_menu_item(ui, icon, display_name, None).clicked() {
-                        *action = Some(SourceAction::AddNewSource {
-                            type_id: type_id.to_owned(),
-                            display_name: display_name.to_owned(),
-                        });
-                        ui.close();
-                    }
-                }
+                render_add_source_menu_items(ui, action);
             });
 
         // 2. Trash — Remove Selected Source(s).
@@ -859,6 +1393,17 @@ fn render_bottom_toolbar(
     });
 }
 
+/// Ensures `item_id` is selected in `scene_id` before executing a selection-based command.
+fn ensure_item_selected(runtime: &StudioRuntime, scene_id: SceneId, item_id: SceneItemId) {
+    let mut engine = runtime.engine.write();
+    if let Some(scene) = engine.get_scene_mut(scene_id) {
+        let already_selected = scene.get_item(item_id).is_some_and(|i| i.selected);
+        if !already_selected {
+            scene.select_item(item_id, false);
+        }
+    }
+}
+
 /// Applies a queued [`SourceAction`] to the runtime, engine, and UI state.
 fn apply_source_action(
     ui: &egui::Ui,
@@ -890,12 +1435,7 @@ fn apply_source_action(
             ui_state.filters_source = Some(source_id);
         }
         SourceAction::OpenTransform(item_id) => {
-            {
-                let mut engine = runtime.engine.write();
-                if let Some(scene) = engine.get_scene_mut(scene_id) {
-                    scene.select_item(item_id, false);
-                }
-            }
+            ensure_item_selected(runtime, scene_id, item_id);
             ui_state.show_transform_dialog = true;
         }
         SourceAction::StartRename {
@@ -952,6 +1492,36 @@ fn apply_source_action(
                 }
             }
         }
+        SourceAction::CreateEmptyGroup => {
+            let group_name = {
+                let mut engine = runtime.engine.write();
+                let existing: Vec<String> = engine
+                    .collection
+                    .sources
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect();
+                let name = next_unique_source_name(&existing, "Group");
+                if let Ok(group_src_id) =
+                    engine.create_source("group", &name, SourceKind::Group, SourceCaps::VIDEO)
+                {
+                    if let Ok(item_id) = engine.add_source_to_scene(scene_id, group_src_id) {
+                        if let Some(scene) = engine.get_scene_mut(scene_id) {
+                            if let Some(item) = scene.get_item_mut(item_id) {
+                                item.group_children = Some(Vec::new());
+                            }
+                            scene.select_item(item_id, false);
+                        }
+                    }
+                    Some(name)
+                } else {
+                    None
+                }
+            };
+            if let Some(name) = group_name {
+                ui_state.set_status(format!("Created group: {name}"));
+            }
+        }
         SourceAction::Ungroup(item_id) => {
             let mut engine = runtime.engine.write();
             engine.push_undo("Ungroup Items");
@@ -959,9 +1529,103 @@ fn apply_source_action(
                 let _ = scene.ungroup_item(item_id);
             }
         }
+        SourceAction::SetColorTag { item_id, color } => {
+            let mut engine = runtime.engine.write();
+            engine.push_undo("Set Source Color");
+            if let Some(scene) = engine.get_scene_mut(scene_id) {
+                if let Some(item) = scene.get_item_mut(item_id) {
+                    item.color_tag = color;
+                }
+            }
+        }
+        SourceAction::ToggleHideInMixer(source_id) => {
+            let mut engine = runtime.engine.write();
+            if let Some(src) = engine.get_source_mut(source_id) {
+                src.audio.hidden_in_mixer = !src.audio.hidden_in_mixer;
+            }
+        }
+        SourceAction::CopyItems(item_id) => {
+            ensure_item_selected(runtime, scene_id, item_id);
+            copy_selected_items(runtime, ui_state);
+        }
+        SourceAction::PasteReference => {
+            paste_items_reference(runtime, ui_state);
+        }
+        SourceAction::PasteDuplicate => {
+            paste_items_duplicate(runtime, ui_state);
+        }
+        SourceAction::CopyFilters(source_id) => {
+            copy_source_filters(runtime, ui_state, source_id);
+        }
+        SourceAction::PasteFilters(source_id) => {
+            paste_source_filters(runtime, ui_state, source_id);
+        }
+        SourceAction::CopyTransform(item_id) => {
+            ensure_item_selected(runtime, scene_id, item_id);
+            copy_selected_transform(runtime, ui_state);
+        }
+        SourceAction::PasteTransform(item_id) => {
+            ensure_item_selected(runtime, scene_id, item_id);
+            paste_transform_to_selected(runtime, ui_state);
+        }
+        SourceAction::ApplyTransform { item_id, transform } => {
+            ensure_item_selected(runtime, scene_id, item_id);
+            let updated = {
+                let mut engine = runtime.engine.write();
+                apply_transform_action(&mut engine, transform)
+            };
+            if updated > 0 {
+                ui_state.set_status(transform.status_label());
+            }
+        }
         SourceAction::Reorder { item_id, movement } => {
             let mut engine = runtime.engine.write();
             let _ = engine.reorder_scene_item(scene_id, item_id, movement);
+        }
+        SourceAction::SetScaleFilter {
+            item_id,
+            scale_filter,
+        } => {
+            let mut engine = runtime.engine.write();
+            engine.push_undo("Change Scale Filtering");
+            if let Some(scene) = engine.get_scene_mut(scene_id) {
+                if let Some(item) = scene.get_item_mut(item_id) {
+                    item.scale_filter = scale_filter;
+                }
+            }
+        }
+        SourceAction::SetBlendMode {
+            item_id,
+            blend_mode,
+        } => {
+            let mut engine = runtime.engine.write();
+            engine.push_undo("Change Blending Mode");
+            if let Some(scene) = engine.get_scene_mut(scene_id) {
+                if let Some(item) = scene.get_item_mut(item_id) {
+                    item.blend_mode = blend_mode;
+                }
+            }
+        }
+        SourceAction::SetBlendMethod {
+            item_id,
+            blend_method,
+        } => {
+            let mut engine = runtime.engine.write();
+            engine.push_undo("Change Blending Method");
+            if let Some(scene) = engine.get_scene_mut(scene_id) {
+                if let Some(item) = scene.get_item_mut(item_id) {
+                    item.blend_method = blend_method;
+                }
+            }
+        }
+        SourceAction::ScreenshotSource(source_id) => {
+            match runtime.save_source_screenshot(source_id) {
+                Ok(path) => ui_state.set_status(format!(
+                    "Saved source screenshot: {}",
+                    Path::new(&path).display()
+                )),
+                Err(err) => ui_state.set_status(format!("Screenshot failed: {err}")),
+            }
         }
         SourceAction::RemoveItem(item_id) => {
             let mut engine = runtime.engine.write();
@@ -1026,6 +1690,10 @@ mod tests {
         assert_eq!(source_type_glyph("media_source", false), "[M]");
         assert_eq!(source_type_glyph("display_capture", false), "[D]");
         assert_eq!(source_type_glyph("window_capture", false), "[W]");
+        assert_eq!(source_type_glyph("game_capture", false), "[G]");
+        assert_eq!(source_type_glyph("browser_source", false), "[B]");
+        assert_eq!(source_type_glyph("camera_capture", false), "[V]");
+        assert_eq!(source_type_glyph("process_audio_capture", false), "[A]");
         assert_eq!(source_type_glyph("audio_input_capture", false), "[A]");
         assert_eq!(source_type_glyph("audio_output_capture", false), "[A]");
         assert_eq!(source_type_glyph("group", true), "[G]");
@@ -1038,17 +1706,45 @@ mod tests {
     }
 
     #[test]
-    fn capture_source_entries_include_all_four_required_types() {
+    fn obs_add_source_menu_is_alphabetical_and_complete() {
+        assert_eq!(OBS_ADD_SOURCE_ENTRIES.len(), 14);
+        let labels: Vec<&str> = OBS_ADD_SOURCE_ENTRIES.iter().map(|(_, l)| *l).collect();
+        let mut sorted = labels.clone();
+        sorted.sort_by_key(|s| s.to_ascii_lowercase());
+        assert_eq!(labels, sorted, "OBS + menu must be alphabetical");
+
+        assert_eq!(OBS_ADD_SOURCE_EXTRA_ENTRIES.len(), 2);
+        assert_eq!(OBS_ADD_SOURCE_EXTRA_ENTRIES[0], ("group", "Group"));
+        assert_eq!(
+            OBS_ADD_SOURCE_EXTRA_ENTRIES[1],
+            ("test_pattern", "Test Pattern")
+        );
+    }
+
+    #[test]
+    fn color_tag_presets_expose_eight_translucent_obs_colors() {
+        assert_eq!(OBS_COLOR_TAG_PRESETS.len(), 8);
+        for (label, rgba) in OBS_COLOR_TAG_PRESETS {
+            assert!(!label.is_empty());
+            assert!(rgba[3] > 0 && rgba[3] < 255, "preset must be translucent");
+        }
+    }
+
+    #[test]
+    fn capture_source_entries_include_all_seven_platform_types() {
         let entries = capture_source_entries();
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 7);
         let names: Vec<&str> = entries.iter().map(|(_, name, _)| *name).collect();
         assert_eq!(
             names,
             vec![
-                "Display Capture",
-                "Window Capture",
+                "Application Audio Capture (BETA)",
                 "Audio Input Capture",
                 "Audio Output Capture",
+                "Display Capture",
+                "Game Capture",
+                "Video Capture Device",
+                "Window Capture",
             ]
         );
     }

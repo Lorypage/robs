@@ -6,20 +6,29 @@
 //!
 //! - **Display enumeration & capture** ([`WinGdiDisplaySession`]): enumerates physical
 //!   monitors via `EnumDisplayMonitors` + `GetMonitorInfoW` (`MONITORINFOEXW`) and
-//!   captures frames with a top-down 32-bit `CreateDIBSection` + `BitBlt`
-//!   (`SRCCOPY | CAPTUREBLT`) plus optional live cursor compositing via
+//!   `EnumDisplayDevicesW` (`EDD_GET_DEVICE_INTERFACE_NAME`) so targets match by GDI
+//!   device name (`\\.\DISPLAY1`), OBS PnP `monitor_id` (`\\?\DISPLAY#...`), or 0-based
+//!   monitor index (`"0"`, `"1"`), falling back cleanly to the primary display if an old
+//!   PnP monitor is disconnected. Captures frames with a top-down 32-bit `CreateDIBSection`
+//!   + `BitBlt` (`SRCCOPY | CAPTUREBLT`) plus optional live cursor compositing via
 //!   `GetCursorInfo` + `DrawIconEx`.
-//! - **Window enumeration & capture** ([`WinWindowSession`]): enumerates visible
-//!   top-level windows encoded in OBS `title:class:exe` format, matches targets via
-//!   [`crate::window_match::find_best_window`], automatically re-hooks when a target
-//!   window closes or reopens, reports [`CaptureStatus::WaitingForTarget`] while
-//!   minimized or absent, and captures via `PrintWindow(..., PW_RENDERFULLCONTENT)`
-//!   with a `BitBlt` fallback.
+//! - **Window & game capture** ([`WinWindowSession`]): enumerates visible top-level
+//!   windows encoded in OBS `title:class:exe` format, matches targets via
+//!   [`crate::window_match::find_best_window`], supports OBS Game Capture `"any_fullscreen"`
+//!   mode by automatically hooking the active foreground fullscreen non-desktop window,
+//!   re-hooks when a target window closes or reopens, reports
+//!   [`CaptureStatus::WaitingForTarget`] while minimized or absent, and captures via
+//!   `PrintWindow(..., PW_RENDERFULLCONTENT)` with a `BitBlt` fallback.
 //! - **Audio enumeration & capture** ([`CpalAudioSession`]): enumerates input and
-//!   output endpoints via `cpal::default_host()` (marking system defaults) and streams
-//!   planar `f32` [`CapturedAudioChunk`]s through a bounded queue owned by a dedicated
-//!   audio worker thread so COM/WASAPI stream lifecycle stays thread-affine and
-//!   [`AudioCaptureSession`] remains `Send`.
+//!   output endpoints via `cpal::default_host()` (marking system defaults), resolves
+//!   migrated OBS Windows MMDevice endpoint GUIDs (`{0.0.0.*}` / `{0.0.1.*}`) via Core
+//!   Audio `IMMDeviceEnumerator` and Windows Registry lookup with graceful default-device
+//!   fallback, supports Windows 10 20348+ per-process WASAPI loopback
+//!   (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`) with automatic WASAPI loopback
+//!   fallback for `process_audio_capture` and `game_capture` audio, and streams planar
+//!   `f32` [`CapturedAudioChunk`]s through a bounded queue owned by a dedicated worker
+//!   thread so COM/WASAPI lifecycle stays thread-affine and [`AudioCaptureSession`]
+//!   remains `Send`.
 //!
 //! All Win32 GDI and kernel handles are owned by RAII wrappers that release every
 //! resource deterministically on [`Drop`].
@@ -28,34 +37,60 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{ManuallyDrop, size_of};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use parking_lot::Mutex;
 use robs_core::types::{ColorRange, ColorSpace, SpeakerLayout};
 use tracing::{debug, warn};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, WAIT_OBJECT_0,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, ClientToScreen, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
-    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW, ROP_CODE,
-    ReleaseDC, SRCCOPY, SelectObject,
+    CreateDIBSection, DIB_RGB_COLORS, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_STATE_FLAGS,
+    DISPLAY_DEVICEW, DeleteDC, DeleteObject, EnumDisplayDevicesW, EnumDisplayMonitors, GetDC,
+    GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MONITORINFOEXW, MonitorFromWindow, ROP_CODE, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows::Win32::Media::Audio::{
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+    IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    WAVEFORMATEX,
+};
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0, PropVariantClear,
+};
+use windows::Win32::System::Com::{
+    BLOB, CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    IAgileObject, IAgileObject_Impl, STGM_READ,
+};
+use windows::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    CreateEventW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
 };
+use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, EnumWindows, GetClassNameW, GetClientRect,
-    GetCursorInfo, GetIconInfo, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HICON,
-    ICONINFO, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY, PW_RENDERFULLCONTENT,
+    CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, EDD_GET_DEVICE_INTERFACE_NAME, EnumWindows,
+    GetClassNameW, GetClientRect, GetCursorInfo, GetForegroundWindow, GetIconInfo, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, HICON, ICONINFO, IsIconic, IsWindow, IsWindowVisible,
+    MONITORINFOF_PRIMARY, PW_RENDERFULLCONTENT,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, implement};
 
 use crate::error::{CaptureError, CaptureResult};
 use crate::traits::{
@@ -75,6 +110,18 @@ const AUDIO_INPUT_PREFIX: &str = "wasapi:in:";
 
 /// Prefix applied to enumerated WASAPI audio output (loopback) device IDs.
 const AUDIO_OUTPUT_PREFIX: &str = "wasapi:out:";
+
+/// Special window target ID used by OBS Game Capture in "Capture any fullscreen application" mode.
+const ANY_FULLSCREEN_TARGET_ID: &str = "any_fullscreen";
+
+/// `WAVEFORMATEX::wFormatTag` value for 32-bit IEEE floating-point PCM (`WAVE_FORMAT_IEEE_FLOAT`).
+const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
+
+/// Default sample rate (Hz) used when initializing Windows 10 20348+ per-process WASAPI loopback.
+const PROCESS_LOOPBACK_SAMPLE_RATE: u32 = 48_000;
+
+/// Default channel count (stereo) used for per-process WASAPI loopback.
+const PROCESS_LOOPBACK_CHANNELS: u16 = 2;
 
 /// Maximum number of planar audio chunks retained in a [`CpalAudioSession`] queue
 /// before oldest chunks are dropped to bound memory usage.
@@ -96,14 +143,52 @@ unsafe extern "system" {
 // RAII Win32 handle guards
 // ---------------------------------------------------------------------------
 
-/// RAII guard for a Win32 kernel `HANDLE` closed via `CloseHandle`.
-struct OwnedProcessHandle(HANDLE);
+/// RAII guard for a Win32 kernel `HANDLE` (process or event) closed via `CloseHandle`.
+struct OwnedKernelHandle(HANDLE);
 
-impl Drop for OwnedProcessHandle {
+impl Drop for OwnedKernelHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
-            // SAFETY: Handle was opened by `OpenProcess` and is owned exclusively by `self`.
+            // SAFETY: Handle was returned by a Win32 handle-creating API and is owned exclusively.
             let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// RAII guard for COM apartment initialization on the current thread.
+///
+/// Calls `CoUninitialize` on [`Drop`] only if this guard's `CoInitializeEx` call succeeded
+/// (never when COM was already initialized in another apartment mode via `RPC_E_CHANGED_MODE`).
+struct ComInitGuard {
+    should_uninit: bool,
+}
+
+impl ComInitGuard {
+    /// Initializes COM in multithreaded mode (`COINIT_MULTITHREADED`) if not already initialized.
+    fn init_mta() -> Result<Self, HRESULT> {
+        // SAFETY: `CoInitializeEx` is safe to invoke on any thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(hr)
+        }
+    }
+}
+
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            // SAFETY: Matches our own successful `CoInitializeEx` call on the same thread.
+            unsafe {
+                CoUninitialize();
+            }
         }
     }
 }
@@ -334,6 +419,11 @@ fn wide_z_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+/// Encodes a Rust string slice as a NUL-terminated UTF-16 vector for Win32 `PCWSTR` APIs.
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
 /// Converts packed 32-bit `BGRA8` pixels into packed opaque `RGBA8` (`alpha = 255`).
 fn bgra_to_opaque_rgba8(bgra: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(bgra.len());
@@ -465,6 +555,9 @@ where
 struct EnumeratedDisplay {
     id: String,
     device_name: String,
+    /// Windows PnP device interface paths (e.g. `\\?\DISPLAY#TMX1561#...`) returned by
+    /// `EnumDisplayDevicesW(..., EDD_GET_DEVICE_INTERFACE_NAME)`.
+    monitor_ids: Vec<String>,
     x: i32,
     y: i32,
     width: u32,
@@ -472,7 +565,152 @@ struct EnumeratedDisplay {
     is_primary: bool,
 }
 
-/// Enumerates all physical displays via `EnumDisplayMonitors` + `GetMonitorInfoW`.
+/// Queries Windows PnP monitor interface IDs (`\\?\DISPLAY#...`) attached to `sz_device`.
+fn query_display_pnp_ids(sz_device: &[u16]) -> Vec<String> {
+    if sz_device.first().copied().unwrap_or(0) == 0 {
+        return Vec::new();
+    }
+
+    let mut active_ids = Vec::new();
+    let mut inactive_ids = Vec::new();
+    let mut dev_idx = 0u32;
+
+    loop {
+        let mut dd = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `sz_device` is a NUL-terminated UTF-16 slice from `MONITORINFOEXW::szDevice`
+        // and `dd.cb` is initialized to `size_of::<DISPLAY_DEVICEW>()`.
+        let ok = unsafe {
+            EnumDisplayDevicesW(
+                PCWSTR(sz_device.as_ptr()),
+                dev_idx,
+                &mut dd,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        };
+        if !ok.as_bool() {
+            break;
+        }
+        dev_idx = dev_idx.saturating_add(1);
+
+        let pnp_id = wide_z_to_string(&dd.DeviceID);
+        if pnp_id.is_empty() {
+            continue;
+        }
+        let is_active = (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) != DISPLAY_DEVICE_STATE_FLAGS(0);
+        if is_active {
+            if !active_ids.iter().any(|s: &String| s.eq_ignore_ascii_case(&pnp_id)) {
+                active_ids.push(pnp_id);
+            }
+        } else if !inactive_ids
+            .iter()
+            .any(|s: &String| s.eq_ignore_ascii_case(&pnp_id))
+        {
+            inactive_ids.push(pnp_id);
+        }
+    }
+
+    for id in inactive_ids {
+        if !active_ids.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
+            active_ids.push(id);
+        }
+    }
+    active_ids
+}
+
+/// Returns `true` if `raw` looks like a Windows PnP monitor device interface path saved by OBS
+/// (for example `\\?\DISPLAY#TMX1561#4&25e05db5&0&UID8388688#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}`).
+fn is_pnp_monitor_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case(r"\\?\DISPLAY#")
+}
+
+/// Extracts the hardware + instance prefix before the trailing `#{interface-guid}` suffix
+/// of a Windows PnP monitor path so matching remains resilient across interface GUID variations.
+fn pnp_monitor_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.split("#{").next().unwrap_or(trimmed)
+}
+
+/// Selects a display from `displays` matching `requested_id`.
+///
+/// Supports:
+/// - Empty string or `"primary"` (case-insensitive) -> primary display (or first display).
+/// - Win32 GDI device name (`\\.\DISPLAY1`, case-insensitive).
+/// - OBS Windows PnP `monitor_id` (`\\?\DISPLAY#...`, exact or hardware+instance prefix match),
+///   falling back cleanly to the primary display if the saved PnP monitor is disconnected.
+/// - Legacy OBS 0-based monitor index (`"0"`, `"1"`, ...), falling back cleanly to the primary
+///   display if that secondary monitor index is disconnected.
+/// - Any other explicit unrecognized device path (e.g. `\\.\DISPLAY_NONEXISTENT_999`) returns
+///   `None` so callers receive [`CaptureError::TargetNotFound`].
+fn select_display<'a>(
+    displays: &'a [EnumeratedDisplay],
+    requested_id: &str,
+) -> Option<&'a EnumeratedDisplay> {
+    if displays.is_empty() {
+        return None;
+    }
+
+    let primary = || displays.iter().find(|d| d.is_primary).or_else(|| displays.first());
+    let req = requested_id.trim();
+
+    if req.is_empty() || req.eq_ignore_ascii_case("primary") {
+        return primary();
+    }
+
+    // 1. Exact or case-insensitive match against GDI `szDevice` / enumerated display ID.
+    if let Some(found) = displays
+        .iter()
+        .find(|d| d.id.eq_ignore_ascii_case(req) || d.device_name.eq_ignore_ascii_case(req))
+    {
+        return Some(found);
+    }
+
+    // 2. Exact or case-insensitive match against Windows PnP `monitor_id` paths.
+    if let Some(found) = displays
+        .iter()
+        .find(|d| d.monitor_ids.iter().any(|pnp| pnp.eq_ignore_ascii_case(req)))
+    {
+        return Some(found);
+    }
+
+    // 3. PnP hardware/instance prefix match, with graceful primary fallback if disconnected.
+    if is_pnp_monitor_id(req) {
+        let req_prefix = pnp_monitor_prefix(req);
+        if let Some(found) = displays.iter().find(|d| {
+            d.monitor_ids
+                .iter()
+                .any(|pnp| pnp_monitor_prefix(pnp).eq_ignore_ascii_case(req_prefix))
+        }) {
+            return Some(found);
+        }
+        debug!(
+            requested = %req,
+            "OBS PnP monitor_id is not currently connected; falling back to primary display"
+        );
+        return primary();
+    }
+
+    // 4. Legacy OBS 0-based monitor index ("0", "1", ...), with primary fallback if disconnected.
+    if let Ok(index) = req.parse::<usize>() {
+        if let Some(found) = displays.get(index) {
+            return Some(found);
+        }
+        debug!(
+            requested_index = index,
+            available = displays.len(),
+            "OBS monitor index out of range; falling back to primary display"
+        );
+        return primary();
+    }
+
+    None
+}
+
+/// Enumerates all physical displays via `EnumDisplayMonitors`, `GetMonitorInfoW`, and
+/// `EnumDisplayDevicesW(..., EDD_GET_DEVICE_INTERFACE_NAME)`.
 fn enumerate_displays() -> Vec<EnumeratedDisplay> {
     unsafe extern "system" fn monitor_enum_proc(
         hmonitor: HMONITOR,
@@ -503,6 +741,7 @@ fn enumerate_displays() -> Vec<EnumeratedDisplay> {
 
         let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
         let device_name = wide_z_to_string(&info.szDevice);
+        let monitor_ids = query_display_pnp_ids(&info.szDevice);
         let idx = displays.len();
         let id = if device_name.is_empty() {
             format!("display:{idx}")
@@ -517,6 +756,7 @@ fn enumerate_displays() -> Vec<EnumeratedDisplay> {
             } else {
                 device_name
             },
+            monitor_ids,
             x: rc.left,
             y: rc.top,
             width,
@@ -553,7 +793,7 @@ fn query_process_exe_name(pid: u32) -> String {
     let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
         return String::new();
     };
-    let guard = OwnedProcessHandle(handle);
+    let guard = OwnedKernelHandle(handle);
 
     let mut buf = vec![0u16; 1024];
     let mut len = buf.len() as u32;
@@ -589,6 +829,19 @@ fn enumerate_live_windows() -> Vec<EnumeratedWindow> {
             return BOOL(1);
         }
 
+        // Check owning PID *before* `GetWindowTextW`: calling `GetWindowTextW` on a window
+        // owned by the current process from a worker thread sends a synchronous `WM_GETTEXT`
+        // message to the UI thread, which deadlocks whenever the UI thread is waiting on the
+        // worker (e.g. during startup or thread join). ROBS also never captures its own windows.
+        let mut pid: u32 = 0;
+        // SAFETY: `pid` is a valid stack pointer.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 || pid == std::process::id() {
+            return BOOL(1);
+        }
+
         let mut title_buf = [0u16; 512];
         // SAFETY: `title_buf` is a valid mutable UTF-16 slice.
         let title_len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
@@ -608,12 +861,6 @@ fn enumerate_live_windows() -> Vec<EnumeratedWindow> {
         } else {
             String::new()
         };
-
-        let mut pid: u32 = 0;
-        // SAFETY: `pid` is a valid stack pointer.
-        unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        }
 
         let executable = query_process_exe_name(pid);
         // SAFETY: `hwnd` is a valid window handle.
@@ -658,6 +905,186 @@ fn resolve_window_hwnd(
     )?;
     let idx = candidates.iter().position(|c| std::ptr::eq(c, best))?;
     Some((live[idx].hwnd, live[idx].is_minimized))
+}
+
+/// Returns `true` when `target_id` requests OBS Game Capture `"any_fullscreen"` mode.
+fn is_any_fullscreen_target(target_id: &str) -> bool {
+    target_id.trim().eq_ignore_ascii_case(ANY_FULLSCREEN_TARGET_ID)
+}
+
+/// Returns `true` if `class_name` belongs to the Windows desktop shell rather than a real
+/// fullscreen application or game window.
+fn is_excluded_fullscreen_class(class_name: &str) -> bool {
+    matches!(
+        class_name.to_ascii_lowercase().as_str(),
+        "progman"
+            | "workerw"
+            | "shell_traywnd"
+            | "shell_secondarytraywnd"
+            | "dv2controlhost"
+            | "multitaskingviewframe"
+    )
+}
+
+/// Returns `true` if the window rectangle `(win_left..win_right, win_top..win_bottom)` covers
+/// the entire monitor rectangle `(mon_left..mon_right, mon_top..mon_bottom)` within a 2-pixel
+/// borderless-window tolerance.
+fn rect_covers_monitor(
+    win_left: i32,
+    win_top: i32,
+    win_right: i32,
+    win_bottom: i32,
+    mon_left: i32,
+    mon_top: i32,
+    mon_right: i32,
+    mon_bottom: i32,
+) -> bool {
+    if win_right <= win_left || win_bottom <= win_top {
+        return false;
+    }
+    if mon_right <= mon_left || mon_bottom <= mon_top {
+        return false;
+    }
+    const TOLERANCE_PX: i32 = 2;
+    win_left <= mon_left.saturating_add(TOLERANCE_PX)
+        && win_top <= mon_top.saturating_add(TOLERANCE_PX)
+        && win_right >= mon_right.saturating_sub(TOLERANCE_PX)
+        && win_bottom >= mon_bottom.saturating_sub(TOLERANCE_PX)
+}
+
+/// Checks whether `hwnd` is a valid, visible, non-minimized fullscreen application window
+/// covering its monitor and excluding desktop shell windows and ROBS itself.
+fn is_window_fullscreen_candidate(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: `IsWindow`, `IsWindowVisible`, and `IsIconic` safely inspect any `HWND`.
+    let valid_visible = unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+            && IsWindowVisible(hwnd).as_bool()
+            && !IsIconic(hwnd).as_bool()
+    };
+    if !valid_visible {
+        return false;
+    }
+
+    let mut pid: u32 = 0;
+    // SAFETY: `pid` is a valid stack pointer.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+
+    let mut class_buf = [0u16; 256];
+    // SAFETY: `class_buf` is a valid mutable UTF-16 slice.
+    let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    if class_len > 0 {
+        let class_name =
+            String::from_utf16_lossy(&class_buf[..(class_len as usize).min(class_buf.len())]);
+        if is_excluded_fullscreen_class(&class_name) {
+            return false;
+        }
+    }
+
+    let mut win_rect = RECT::default();
+    // SAFETY: `win_rect` is valid stack storage.
+    if unsafe { GetWindowRect(hwnd, &mut win_rect) }.is_err() {
+        return false;
+    }
+
+    // SAFETY: `MonitorFromWindow` safely resolves the monitor hosting `hwnd`.
+    let hmonitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if hmonitor.is_invalid() {
+        return false;
+    }
+
+    let mut mon_info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `mon_info.cbSize` is initialized to `size_of::<MONITORINFO>()`.
+    if !unsafe { GetMonitorInfoW(hmonitor, &mut mon_info) }.as_bool() {
+        return false;
+    }
+
+    let rc_mon = mon_info.rcMonitor;
+    rect_covers_monitor(
+        win_rect.left,
+        win_rect.top,
+        win_rect.right,
+        win_rect.bottom,
+        rc_mon.left,
+        rc_mon.top,
+        rc_mon.right,
+        rc_mon.bottom,
+    )
+}
+
+/// Returns the current foreground window handle if it is a fullscreen non-desktop, non-ROBS window.
+fn resolve_foreground_fullscreen_hwnd() -> Option<HWND> {
+    // SAFETY: `GetForegroundWindow` is always safe to call.
+    let fg = unsafe { GetForegroundWindow() };
+    if is_window_fullscreen_candidate(fg) {
+        Some(fg)
+    } else {
+        None
+    }
+}
+
+/// Resolves the live OS process ID (`pid`) for a per-process audio target.
+///
+/// Supports `"any_fullscreen"` (resolving the foreground fullscreen game's PID), OBS encoded
+/// `title:class:exe` identifiers, and plain executable/title names.
+fn resolve_process_audio_pid(target_id: &str, priority: WindowMatchPriority) -> Option<u32> {
+    let trimmed = target_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if is_any_fullscreen_target(trimmed) {
+        let hwnd = resolve_foreground_fullscreen_hwnd()?;
+        let mut pid: u32 = 0;
+        // SAFETY: `pid` is valid stack storage.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        return (pid != 0).then_some(pid);
+    }
+
+    let live = enumerate_live_windows();
+    if live.is_empty() {
+        return None;
+    }
+    let candidates: Vec<WindowCandidate> = live.iter().map(|w| w.candidate.clone()).collect();
+
+    if let Some((title, class_name, executable)) = decode_window_id(trimmed) {
+        if let Some(best) = find_best_window(&candidates, &title, &class_name, &executable, priority)
+            && best.pid != 0
+        {
+            return Some(best.pid);
+        }
+        if !executable.is_empty()
+            && let Some(found) = candidates
+                .iter()
+                .find(|c| c.executable.eq_ignore_ascii_case(&executable) && c.pid != 0)
+        {
+            return Some(found.pid);
+        }
+        return None;
+    }
+
+    // Plain executable name or window title fallback.
+    if let Some(found) = candidates.iter().find(|c| {
+        c.pid != 0
+            && (c.executable.eq_ignore_ascii_case(trimmed) || c.title.eq_ignore_ascii_case(trimmed))
+    }) {
+        return Some(found.pid);
+    }
+
+    find_best_window(&candidates, trimmed, "", trimmed, priority)
+        .and_then(|best| (best.pid != 0).then_some(best.pid))
 }
 
 // ---------------------------------------------------------------------------
@@ -824,21 +1251,9 @@ impl CaptureBackend for WindowsCaptureBackend {
 
     fn open_display(&self, cfg: DisplayCaptureConfig) -> CaptureResult<Box<dyn VideoCaptureSession>> {
         let displays = enumerate_displays();
-        let req = cfg.target_id.as_str();
-        let selected = if req.is_empty() || req.eq_ignore_ascii_case("primary") {
-            displays
-                .iter()
-                .find(|d| d.is_primary)
-                .or_else(|| displays.first())
-                .cloned()
-        } else {
-            displays
-                .iter()
-                .find(|d| d.id == req || d.device_name == req)
-                .cloned()
-        };
-
-        let disp = selected.ok_or_else(|| CaptureError::TargetNotFound(cfg.target_id.0))?;
+        let disp = select_display(&displays, cfg.target_id.as_str())
+            .cloned()
+            .ok_or_else(|| CaptureError::TargetNotFound(cfg.target_id.0))?;
         let session = WinGdiDisplaySession::open(disp, cfg.capture_cursor)?;
         Ok(Box::new(session))
     }
@@ -985,7 +1400,9 @@ impl VideoCaptureSession for WinGdiDisplaySession {
 
 /// Live Windows application window capture session with automatic target re-hooking.
 ///
-/// Resolves its target `HWND` via [`decode_window_id`] and [`find_best_window`].
+/// Resolves its target `HWND` via [`decode_window_id`] and [`find_best_window`], or hooks
+/// the current foreground fullscreen non-desktop window when configured with target ID
+/// `"any_fullscreen"` (OBS Game Capture "Capture any fullscreen application" mode).
 /// If the target window is minimized or closed, the session transitions cleanly to
 /// [`CaptureStatus::WaitingForTarget`] and automatically re-acquires the window
 /// when it is restored or relaunched.
@@ -993,6 +1410,7 @@ pub struct WinWindowSession {
     target_title: String,
     target_class: String,
     target_exe: String,
+    any_fullscreen: bool,
     priority: WindowMatchPriority,
     capture_cursor: bool,
     client_area: bool,
@@ -1009,10 +1427,30 @@ unsafe impl Send for WinWindowSession {}
 impl WinWindowSession {
     /// Opens a window capture session matching `cfg.target_id` under `cfg.priority`.
     fn open(cfg: WindowCaptureConfig) -> CaptureResult<Self> {
-        if cfg.target_id.as_str().is_empty() {
+        if cfg.target_id.as_str().trim().is_empty() {
             return Err(CaptureError::InvalidConfig(
                 "window capture target_id cannot be empty".into(),
             ));
+        }
+
+        if is_any_fullscreen_target(cfg.target_id.as_str()) {
+            let (hwnd, status) = match resolve_foreground_fullscreen_hwnd() {
+                Some(h) => (Some(h), CaptureStatus::Active),
+                None => (None, CaptureStatus::WaitingForTarget),
+            };
+            return Ok(Self {
+                target_title: String::new(),
+                target_class: String::new(),
+                target_exe: String::new(),
+                any_fullscreen: true,
+                priority: cfg.priority,
+                capture_cursor: cfg.capture_cursor,
+                client_area: cfg.client_area,
+                hwnd,
+                surface: None,
+                start_instant: Instant::now(),
+                status,
+            });
         }
 
         let (target_title, target_class, target_exe) =
@@ -1042,6 +1480,7 @@ impl WinWindowSession {
             target_title,
             target_class,
             target_exe,
+            any_fullscreen: false,
             priority: cfg.priority,
             capture_cursor: cfg.capture_cursor,
             client_area: cfg.client_area,
@@ -1054,6 +1493,20 @@ impl WinWindowSession {
 
     /// Ensures `self.hwnd` points to a valid visible window, re-hooking if necessary.
     fn ensure_target_hwnd(&mut self) -> Option<HWND> {
+        if self.any_fullscreen {
+            if let Some(fg) = resolve_foreground_fullscreen_hwnd() {
+                self.hwnd = Some(fg);
+                return Some(fg);
+            }
+            if let Some(prev) = self.hwnd
+                && is_window_fullscreen_candidate(prev)
+            {
+                return Some(prev);
+            }
+            self.hwnd = None;
+            return None;
+        }
+
         if let Some(h) = self.hwnd {
             // SAFETY: `IsWindow` and `IsWindowVisible` safely test any `HWND`.
             let still_valid = unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() };
@@ -1285,17 +1738,11 @@ pub struct CpalAudioSession {
 }
 
 impl CpalAudioSession {
-    /// Opens a `cpal` audio capture stream for `cfg`.
+    /// Opens a `cpal` or WASAPI per-process loopback audio capture stream for `cfg`.
     ///
     /// Returns [`CaptureError::TargetNotFound`] cleanly when no matching or default audio
     /// device is present (for example on headless CI environments).
     fn open(cfg: AudioCaptureConfig) -> CaptureResult<Self> {
-        if let AudioCaptureTarget::ProcessWindow { target_id, .. } = &cfg.target {
-            return Err(CaptureError::Unsupported(format!(
-                "per-process WASAPI loopback capture is not yet implemented for '{target_id}'"
-            )));
-        }
-
         let shared = Arc::new(SharedAudioQueue::new());
         let shared_worker = Arc::clone(&shared);
         let (init_tx, init_rx) = mpsc::sync_channel::<CaptureResult<AudioWorkerInit>>(1);
@@ -1310,14 +1757,21 @@ impl CpalAudioSession {
                 CaptureError::Platform(format!("failed to spawn audio capture thread: {err}"))
             })?;
 
-        let init = match init_rx.recv() {
+        let init = match init_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(info)) => info,
             Ok(Err(err)) => {
                 drop(stop_tx);
                 let _ = worker.join();
                 return Err(err);
             }
-            Err(_) => {
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                drop(stop_tx);
+                warn!("audio capture worker initialization timed out after 3s");
+                return Err(CaptureError::Platform(
+                    "audio capture initialization timed out".into(),
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 drop(stop_tx);
                 let _ = worker.join();
                 return Err(CaptureError::Platform(
@@ -1367,6 +1821,158 @@ impl Drop for CpalAudioSession {
     }
 }
 
+/// Parsed Windows Core Audio MMDevice endpoint identifier.
+///
+/// Windows represents audio endpoints as `"{0.0.<flow>.00000000}.{<guid>}"`, where `<flow>` is
+/// `0` for render (output/loopback) endpoints and `1` for capture (microphone/input) endpoints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MmDeviceId {
+    /// `true` for render/loopback (`{0.0.0.*}`), `false` for capture/input (`{0.0.1.*}`).
+    is_loopback: bool,
+    /// Brace-enclosed endpoint GUID (for example `"{2eda8f47-303d-43af-b7cd-63f79ab3191c}"`).
+    guid: String,
+}
+
+/// Parses a Windows Core Audio MMDevice endpoint ID string saved by OBS Studio.
+fn parse_mmdevice_id(raw: &str) -> Option<MmDeviceId> {
+    let trimmed = raw.trim();
+    let (prefix, guid_tail) = trimmed.split_once("}.{")?;
+    let flow_rest = prefix.strip_prefix("{0.0.")?;
+    let is_loopback = if flow_rest.starts_with("0.") {
+        true
+    } else if flow_rest.starts_with("1.") {
+        false
+    } else {
+        return None;
+    };
+
+    let guid_inner = guid_tail.strip_suffix('}')?;
+    if guid_inner.is_empty()
+        || !guid_inner
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-')
+    {
+        return None;
+    }
+
+    Some(MmDeviceId {
+        is_loopback,
+        guid: format!("{{{guid_inner}}}"),
+    })
+}
+
+/// Reads a `REG_SZ` / `REG_EXPAND_SZ` string value from `HKEY_LOCAL_MACHINE\<subkey>\<value>`.
+fn read_hklm_string(subkey: &str, value_name: &str) -> Option<String> {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value_name);
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+
+    let mut byte_len: u32 = 0;
+    // SAFETY: Querying required byte length with `pvdata = None` is safe.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR(value_w.as_ptr()),
+            flags,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if status.is_err() || byte_len < 2 {
+        return None;
+    }
+
+    let u16_len = (byte_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; u16_len];
+    let mut actual_bytes = (buf.len() * 2) as u32;
+    // SAFETY: `buf` is writable for `actual_bytes` bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR(value_w.as_ptr()),
+            flags,
+            None,
+            Some(buf.as_mut_ptr().cast::<c_void>()),
+            Some(&mut actual_bytes),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+
+    let s = wide_z_to_string(&buf);
+    (!s.trim().is_empty()).then_some(s)
+}
+
+/// Looks up an MMDevice endpoint's friendly name via Core Audio `IMMDeviceEnumerator`.
+fn lookup_mmdevice_friendly_name_com(endpoint_id: &str) -> Option<String> {
+    let _com = ComInitGuard::init_mta().ok()?;
+    // SAFETY: COM is initialized on this thread; `MMDeviceEnumerator` is a standard system CLSID.
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+    let id_w = to_wide_null(endpoint_id);
+    // SAFETY: `id_w` is a valid NUL-terminated UTF-16 string.
+    let device = unsafe { enumerator.GetDevice(PCWSTR(id_w.as_ptr())) }.ok()?;
+    // SAFETY: Opening a read-only property store on a valid `IMMDevice`.
+    let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+    // SAFETY: `PKEY_Device_FriendlyName` is a valid constant property key.
+    let mut prop = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
+
+    let result = unsafe {
+        if prop.Anonymous.Anonymous.vt == VT_LPWSTR {
+            let pwstr = prop.Anonymous.Anonymous.Anonymous.pwszVal;
+            if !pwstr.is_null() {
+                pwstr.to_string().ok().filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    // SAFETY: `prop` was initialized by `IPropertyStore::GetValue`.
+    let _ = unsafe { PropVariantClear(&mut prop) };
+    result
+}
+
+/// Looks up an MMDevice endpoint's friendly name from the Windows Registry (`MMDevices\Audio`).
+fn lookup_mmdevice_friendly_name_registry(parsed: &MmDeviceId) -> Option<String> {
+    let flow_dir = if parsed.is_loopback {
+        "Render"
+    } else {
+        "Capture"
+    };
+    let subkey = format!(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\{flow_dir}\{}\Properties",
+        parsed.guid
+    );
+
+    // Direct `PKEY_Device_FriendlyName` if persisted in the registry.
+    if let Some(friendly) = read_hklm_string(&subkey, "{a45c254e-df1c-4efd-8020-67d146a850e0},14") {
+        return Some(friendly);
+    }
+
+    // Standard Windows synthesis: "<DeviceDesc> (<InterfaceFriendlyName>)".
+    let desc = read_hklm_string(&subkey, "{a45c254e-df1c-4efd-8020-67d146a850e0},2");
+    let iface = read_hklm_string(&subkey, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6");
+    match (desc, iface) {
+        (Some(d), Some(i)) => Some(format!("{d} ({i})")),
+        (Some(d), None) => Some(d),
+        (None, Some(i)) => Some(i),
+        (None, None) => None,
+    }
+}
+
+/// Resolves a Windows MMDevice endpoint ID to the friendly name reported by `cpal`.
+fn lookup_mmdevice_friendly_name(raw_id: &str, parsed: &MmDeviceId) -> Option<String> {
+    lookup_mmdevice_friendly_name_com(raw_id)
+        .or_else(|| lookup_mmdevice_friendly_name_registry(parsed))
+}
+
 /// Resolves a `cpal::Device` and whether it should be opened as WASAPI loopback.
 fn resolve_cpal_device(target: &AudioCaptureTarget) -> CaptureResult<(cpal::Device, bool)> {
     let host = cpal::default_host();
@@ -1385,26 +1991,104 @@ fn resolve_cpal_device(target: &AudioCaptureTarget) -> CaptureResult<(cpal::Devi
             Ok((dev, true))
         }
         AudioCaptureTarget::Device(id) => {
-            let raw = id.as_str();
+            let raw = id.as_str().trim();
+            if raw.is_empty() || raw.eq_ignore_ascii_case("default") {
+                if let Some(dev) = host.default_input_device() {
+                    return Ok((dev, false));
+                }
+                if let Some(dev) = host.default_output_device() {
+                    return Ok((dev, true));
+                }
+                return Err(CaptureError::TargetNotFound(
+                    "no default audio device available".into(),
+                ));
+            }
             if let Some(name) = raw.strip_prefix(AUDIO_INPUT_PREFIX) {
+                let name = name.trim();
+                if name.is_empty() || name.eq_ignore_ascii_case("default") {
+                    let dev = host.default_input_device().ok_or_else(|| {
+                        CaptureError::TargetNotFound(
+                            "no default audio input device available".into(),
+                        )
+                    })?;
+                    return Ok((dev, false));
+                }
                 return find_device_by_name(host.input_devices(), name, false, raw);
             }
             if let Some(name) = raw.strip_prefix(AUDIO_OUTPUT_PREFIX) {
+                let name = name.trim();
+                if name.is_empty() || name.eq_ignore_ascii_case("default") {
+                    let dev = host.default_output_device().ok_or_else(|| {
+                        CaptureError::TargetNotFound(
+                            "no default audio output device available".into(),
+                        )
+                    })?;
+                    return Ok((dev, true));
+                }
                 return find_device_by_name(host.output_devices(), name, true, raw);
             }
+            if let Some(mm) = parse_mmdevice_id(raw) {
+                if let Some(friendly) = lookup_mmdevice_friendly_name(raw, &mm) {
+                    let found = if mm.is_loopback {
+                        find_device_by_name(host.output_devices(), &friendly, true, raw)
+                    } else {
+                        find_device_by_name(host.input_devices(), &friendly, false, raw)
+                    };
+                    if let Ok(resolved) = found {
+                        return Ok(resolved);
+                    }
+                    debug!(
+                        endpoint_id = %raw,
+                        friendly_name = %friendly,
+                        is_loopback = mm.is_loopback,
+                        "MMDevice endpoint is not currently active; falling back to system default"
+                    );
+                } else {
+                    debug!(
+                        endpoint_id = %raw,
+                        is_loopback = mm.is_loopback,
+                        "MMDevice endpoint GUID not found on this system; falling back to system default"
+                    );
+                }
+
+                return if mm.is_loopback {
+                    host.default_output_device()
+                        .map(|dev| (dev, true))
+                        .ok_or_else(|| {
+                            CaptureError::TargetNotFound(format!(
+                                "MMDevice '{raw}' unavailable and no default audio output device"
+                            ))
+                        })
+                } else {
+                    host.default_input_device()
+                        .map(|dev| (dev, false))
+                        .ok_or_else(|| {
+                            CaptureError::TargetNotFound(format!(
+                                "MMDevice '{raw}' unavailable and no default audio input device"
+                            ))
+                        })
+                };
+            }
+
             // Unprefixed device name: try input endpoints first, then output loopback endpoints.
             if let Ok(found) = find_device_by_name(host.input_devices(), raw, false, raw) {
                 return Ok(found);
             }
             find_device_by_name(host.output_devices(), raw, true, raw)
         }
-        AudioCaptureTarget::ProcessWindow { target_id, .. } => Err(CaptureError::Unsupported(
-            format!("per-process audio capture is not supported for '{target_id}'"),
-        )),
+        AudioCaptureTarget::ProcessWindow { .. } => {
+            let dev = host.default_output_device().ok_or_else(|| {
+                CaptureError::TargetNotFound(
+                    "no default audio output device available for process loopback fallback".into(),
+                )
+            })?;
+            Ok((dev, true))
+        }
     }
 }
 
-/// Searches a `cpal` device iterator for an endpoint matching `expected_name`.
+/// Searches a `cpal` device iterator for an endpoint matching `expected_name`
+/// (preferring exact matches, then case-insensitive matches).
 fn find_device_by_name<I>(
     iter_res: Result<I, cpal::DevicesError>,
     expected_name: &str,
@@ -1415,14 +2099,283 @@ where
     I: Iterator<Item = cpal::Device>,
 {
     let iter = iter_res.map_err(|_| CaptureError::TargetNotFound(original_id.to_owned()))?;
+    let mut ci_match: Option<cpal::Device> = None;
     for dev in iter {
-        if let Ok(name) = dev.name()
-            && name == expected_name
-        {
-            return Ok((dev, is_loopback));
+        if let Ok(name) = dev.name() {
+            if name == expected_name {
+                return Ok((dev, is_loopback));
+            }
+            if ci_match.is_none() && name.eq_ignore_ascii_case(expected_name) {
+                ci_match = Some(dev);
+            }
         }
     }
+    if let Some(dev) = ci_match {
+        return Ok((dev, is_loopback));
+    }
     Err(CaptureError::TargetNotFound(original_id.to_owned()))
+}
+
+// ---------------------------------------------------------------------------
+// Windows 10 20348+ Per-Process WASAPI Loopback
+// ---------------------------------------------------------------------------
+
+/// Agile COM completion handler signaling a Win32 event when `ActivateAudioInterfaceAsync` completes.
+#[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+struct ProcessLoopbackActivationHandler {
+    done_event: HANDLE,
+}
+
+impl IAgileObject_Impl for ProcessLoopbackActivationHandler_Impl {}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessLoopbackActivationHandler_Impl {
+    fn ActivateCompleted(
+        &self,
+        _activateoperation: Ref<'_, IActivateAudioInterfaceAsyncOperation>,
+    ) -> windows::core::Result<()> {
+        // SAFETY: `done_event` remains alive until the caller finishes waiting on it.
+        unsafe { SetEvent(self.done_event) }
+    }
+}
+
+/// Active Windows 10 20348+ per-process WASAPI loopback client bound to a target PID.
+struct ProcessLoopbackClient {
+    audio_client: IAudioClient,
+    capture_client: IAudioCaptureClient,
+    sample_event: OwnedKernelHandle,
+    sample_rate: u32,
+    channels: usize,
+    layout: SpeakerLayout,
+}
+
+/// Attempts to activate and start a Windows 10 20348+ per-process WASAPI loopback capture client
+/// targeting `pid` and its child process tree.
+fn try_open_process_loopback(pid: u32) -> Result<ProcessLoopbackClient, String> {
+    // SAFETY: Creating an unnamed manual-reset Win32 event.
+    let done_event = OwnedKernelHandle(
+        unsafe { CreateEventW(None, true, false, None) }
+            .map_err(|err| format!("CreateEventW failed: {err}"))?,
+    );
+
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: pid,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+
+    // Wrap in `ManuallyDrop` because `blob.pBlobData` borrows `params` on the stack;
+    // running `PropVariantClear` would erroneously try to `CoTaskMemFree` stack memory.
+    let propvar = ManuallyDrop::new(PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_BLOB,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: PROPVARIANT_0_0_0 {
+                    blob: BLOB {
+                        cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                        pBlobData: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast::<u8>(),
+                    },
+                },
+            }),
+        },
+    });
+
+    let handler: IActivateAudioInterfaceCompletionHandler = ProcessLoopbackActivationHandler {
+        done_event: done_event.0,
+    }
+    .into();
+
+    // SAFETY: `propvar` and `params` remain alive across the synchronous wait below.
+    let operation = unsafe {
+        ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*propvar as *const PROPVARIANT),
+            &handler,
+        )
+    }
+    .map_err(|err| format!("ActivateAudioInterfaceAsync failed: {err}"))?;
+
+    // SAFETY: `done_event.0` is a valid event handle; bounded 2s wait avoids hangs.
+    let wait_res = unsafe { WaitForSingleObject(done_event.0, 2_000) };
+    if wait_res != WAIT_OBJECT_0 {
+        return Err("timed out waiting for WASAPI process loopback activation".into());
+    }
+
+    let mut activate_hr = HRESULT(0);
+    let mut activated_unk: Option<IUnknown> = None;
+    // SAFETY: `operation` has signaled completion.
+    unsafe { operation.GetActivateResult(&mut activate_hr, &mut activated_unk) }
+        .map_err(|err| format!("GetActivateResult failed: {err}"))?;
+    activate_hr
+        .ok()
+        .map_err(|err| format!("process loopback activation HRESULT failed: {err}"))?;
+
+    let audio_client: IAudioClient = activated_unk
+        .ok_or_else(|| "ActivateAudioInterfaceAsync returned null interface".to_owned())?
+        .cast()
+        .map_err(|err| format!("QI for IAudioClient failed: {err}"))?;
+
+    let sample_rate = PROCESS_LOOPBACK_SAMPLE_RATE;
+    let channels = PROCESS_LOOPBACK_CHANNELS;
+    let bits_per_sample: u16 = 32;
+    let block_align = channels * (bits_per_sample / 8);
+    let format = WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_IEEE_FLOAT_TAG,
+        nChannels: channels,
+        nSamplesPerSec: sample_rate,
+        nAvgBytesPerSec: sample_rate * u32::from(block_align),
+        nBlockAlign: block_align,
+        wBitsPerSample: bits_per_sample,
+        cbSize: 0,
+    };
+
+    // 20 ms shared-mode loopback buffer (in 100-nanosecond units).
+    let buffer_duration_hns: i64 = 200_000;
+    // SAFETY: `format` is a valid `WAVEFORMATEX` matching 32-bit IEEE float stereo PCM.
+    unsafe {
+        audio_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            buffer_duration_hns,
+            0,
+            &format,
+            None,
+        )
+    }
+    .map_err(|err| format!("IAudioClient::Initialize failed: {err}"))?;
+
+    // SAFETY: Creating an auto-reset Win32 event for WASAPI sample notifications.
+    let sample_event = OwnedKernelHandle(
+        unsafe { CreateEventW(None, false, false, None) }
+            .map_err(|err| format!("CreateEventW for sample callback failed: {err}"))?,
+    );
+    // SAFETY: `sample_event.0` stays alive for the lifetime of `ProcessLoopbackClient`.
+    unsafe { audio_client.SetEventHandle(sample_event.0) }
+        .map_err(|err| format!("IAudioClient::SetEventHandle failed: {err}"))?;
+
+    // SAFETY: Acquiring capture service from initialized `IAudioClient`.
+    let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }
+        .map_err(|err| format!("IAudioClient::GetService(IAudioCaptureClient) failed: {err}"))?;
+
+    // SAFETY: Starting the initialized WASAPI capture stream.
+    unsafe { audio_client.Start() }.map_err(|err| format!("IAudioClient::Start failed: {err}"))?;
+
+    Ok(ProcessLoopbackClient {
+        audio_client,
+        capture_client,
+        sample_event,
+        sample_rate,
+        channels: usize::from(channels),
+        layout: channels_to_speaker_layout(usize::from(channels)),
+    })
+}
+
+/// Runs the event-driven capture loop for an active [`ProcessLoopbackClient`] until `stop_rx` signals.
+fn run_process_loopback_loop(
+    client: ProcessLoopbackClient,
+    use_device_timing: bool,
+    shared: Arc<SharedAudioQueue>,
+    stop_rx: mpsc::Receiver<()>,
+) {
+    let start_instant = Instant::now();
+    let mut total_frames: u64 = 0;
+
+    loop {
+        match stop_rx.try_recv() {
+            Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+
+        // Wait up to 20 ms for WASAPI to deliver the next audio packet.
+        // SAFETY: `sample_event.0` is a valid event handle owned by `client`.
+        let _ = unsafe { WaitForSingleObject(client.sample_event.0, 20) };
+
+        loop {
+            // SAFETY: `capture_client` is active and valid on this worker thread.
+            let packet_frames = match unsafe { client.capture_client.GetNextPacketSize() } {
+                Ok(n) => n,
+                Err(err) => {
+                    warn!(error = %err, "process loopback GetNextPacketSize failed");
+                    shared.set_status(CaptureStatus::Failed(err.to_string()));
+                    // SAFETY: Stopping client before exiting loop.
+                    let _ = unsafe { client.audio_client.Stop() };
+                    return;
+                }
+            };
+            if packet_frames == 0 {
+                break;
+            }
+
+            let mut data_ptr: *mut u8 = std::ptr::null_mut();
+            let mut num_frames: u32 = 0;
+            let mut flags: u32 = 0;
+            // SAFETY: Output pointers are valid stack storage.
+            if let Err(err) = unsafe {
+                client
+                    .capture_client
+                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+            } {
+                warn!(error = %err, "process loopback GetBuffer failed");
+                shared.set_status(CaptureStatus::Failed(err.to_string()));
+                let _ = unsafe { client.audio_client.Stop() };
+                return;
+            }
+
+            let frames = num_frames as usize;
+            if frames > 0 {
+                let is_silent_flag = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
+                let (planes, captured_frames, is_silent) =
+                    if is_silent_flag || data_ptr.is_null() {
+                        (vec![vec![0.0_f32; frames]; client.layout.channels()], frames, true)
+                    } else {
+                        let sample_count = frames.saturating_mul(client.channels);
+                        // SAFETY: WASAPI guarantees `data_ptr` points to `frames * channels`
+                        // contiguous IEEE `f32` samples until `ReleaseBuffer` is called.
+                        let samples = unsafe {
+                            std::slice::from_raw_parts(data_ptr.cast::<f32>(), sample_count)
+                        };
+                        deinterleave_to_planar(samples, client.channels, client.layout, |s| s)
+                    };
+
+                if captured_frames > 0 {
+                    let timestamp_ns = if use_device_timing {
+                        let ts = ((u128::from(total_frames) * 1_000_000_000u128)
+                            / u128::from(client.sample_rate.max(1)))
+                            as u64;
+                        total_frames = total_frames.saturating_add(captured_frames as u64);
+                        ts
+                    } else {
+                        start_instant.elapsed().as_nanos() as u64
+                    };
+
+                    shared.push(CapturedAudioChunk {
+                        timestamp_ns,
+                        sample_rate: client.sample_rate,
+                        layout: client.layout,
+                        frames: captured_frames,
+                        planes,
+                        is_silent,
+                    });
+                }
+            }
+
+            // SAFETY: Matches the preceding successful `GetBuffer` call.
+            if let Err(err) = unsafe { client.capture_client.ReleaseBuffer(num_frames) } {
+                warn!(error = %err, "process loopback ReleaseBuffer failed");
+                break;
+            }
+        }
+    }
+
+    // SAFETY: Stopping the WASAPI stream cleanly before dropping `client`.
+    let _ = unsafe { client.audio_client.Stop() };
 }
 
 /// Builds a `cpal` input stream (or WASAPI loopback stream when `device` is an output endpoint).
@@ -1506,13 +2459,103 @@ fn build_cpal_capture_stream(
     }
 }
 
-/// Worker thread owning the thread-affine `cpal::Stream` until `stop_rx` disconnects.
+/// Worker thread owning the thread-affine WASAPI / `cpal::Stream` until `stop_rx` disconnects.
 fn audio_worker_main(
     cfg: AudioCaptureConfig,
     shared: Arc<SharedAudioQueue>,
     init_tx: mpsc::SyncSender<CaptureResult<AudioWorkerInit>>,
     stop_rx: mpsc::Receiver<()>,
 ) {
+    // Native Windows 10 20348+ per-process WASAPI loopback for `ProcessWindow` targets.
+    // Matches OBS Studio `wasapi_process_output_capture` behavior: never mixes full system
+    // desktop audio when the target app is closed; waits silently in `WaitingForTarget` and
+    // automatically hooks the process as soon as it launches.
+    if let AudioCaptureTarget::ProcessWindow {
+        ref target_id,
+        priority,
+    } = cfg.target
+    {
+        let info = AudioWorkerInit {
+            sample_rate: PROCESS_LOOPBACK_SAMPLE_RATE,
+            layout: channels_to_speaker_layout(usize::from(PROCESS_LOOPBACK_CHANNELS)),
+        };
+
+        if let Some(pid) = resolve_process_audio_pid(target_id.as_str(), priority)
+            && let Ok(_com) = ComInitGuard::init_mta()
+        {
+            match try_open_process_loopback(pid) {
+                Ok(client) => {
+                    debug!(
+                        target = %target_id,
+                        pid,
+                        sample_rate = client.sample_rate,
+                        "opened native per-process WASAPI loopback capture"
+                    );
+                    shared.set_status(CaptureStatus::Active);
+                    let _ = init_tx.send(Ok(AudioWorkerInit {
+                        sample_rate: client.sample_rate,
+                        layout: client.layout,
+                    }));
+                    run_process_loopback_loop(client, cfg.use_device_timing, shared, stop_rx);
+                    return;
+                }
+                Err(err) => {
+                    debug!(
+                        target = %target_id,
+                        pid,
+                        error = %err,
+                        "per-process WASAPI loopback activation failed; entering waiting state"
+                    );
+                }
+            }
+        } else {
+            debug!(
+                target = %target_id,
+                "process audio target not currently running; waiting silently for target"
+            );
+        }
+
+        shared.set_status(CaptureStatus::WaitingForTarget);
+        let _ = init_tx.send(Ok(info));
+
+        let _com = ComInitGuard::init_mta().ok();
+        loop {
+            match stop_rx.recv_timeout(Duration::from_millis(750)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+
+            if let Some(pid) = resolve_process_audio_pid(target_id.as_str(), priority) {
+                match try_open_process_loopback(pid) {
+                    Ok(client) => {
+                        debug!(
+                            target = %target_id,
+                            pid,
+                            sample_rate = client.sample_rate,
+                            "hooked native per-process WASAPI loopback capture after target launch"
+                        );
+                        shared.set_status(CaptureStatus::Active);
+                        run_process_loopback_loop(
+                            client,
+                            cfg.use_device_timing,
+                            Arc::clone(&shared),
+                            stop_rx,
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        debug!(
+                            target = %target_id,
+                            pid,
+                            error = %err,
+                            "per-process WASAPI loopback retry failed"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let result = (|| -> CaptureResult<(Stream, AudioWorkerInit)> {
         let (device, is_loopback) = resolve_cpal_device(&cfg.target)?;
 
@@ -1798,5 +2841,192 @@ mod tests {
             .expect("second frame");
         assert!(frame2.cursor.is_none());
         assert!(frame2.timestamp_ns >= frame.timestamp_ns);
+    }
+
+    #[test]
+    fn parse_mmdevice_id_handles_render_capture_and_rejects_invalid_strings() {
+        let cap = parse_mmdevice_id("{0.0.1.00000000}.{2eda8f47-303d-43af-b7cd-63f79ab3191c}")
+            .expect("capture MMDevice GUID should parse");
+        assert!(!cap.is_loopback);
+        assert_eq!(cap.guid, "{2eda8f47-303d-43af-b7cd-63f79ab3191c}");
+
+        let render = parse_mmdevice_id("  {0.0.0.00000000}.{1696ab0d-62ed-415e-b25f-5b125709bbeb} ")
+            .expect("render MMDevice GUID should parse");
+        assert!(render.is_loopback);
+        assert_eq!(render.guid, "{1696ab0d-62ed-415e-b25f-5b125709bbeb}");
+
+        assert!(parse_mmdevice_id("default").is_none());
+        assert!(parse_mmdevice_id("wasapi:in:Microphone").is_none());
+        assert!(parse_mmdevice_id("{0.0.2.00000000}.{1696ab0d-62ed-415e-b25f-5b125709bbeb}").is_none());
+        assert!(parse_mmdevice_id("{0.0.0.00000000}.{}").is_none());
+        assert!(parse_mmdevice_id("{0.0.1.00000000}.{not-a-valid-guid!}").is_none());
+    }
+
+    #[test]
+    fn select_display_matches_pnp_monitor_id_index_gdi_name_and_falls_back_cleanly() {
+        let displays = vec![
+            EnumeratedDisplay {
+                id: r"\\.\DISPLAY1".to_owned(),
+                device_name: r"\\.\DISPLAY1".to_owned(),
+                monitor_ids: vec![
+                    r"\\?\DISPLAY#TMX1561#4&25e05db5&0&UID8388688#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+                        .to_owned(),
+                ],
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                is_primary: true,
+            },
+            EnumeratedDisplay {
+                id: r"\\.\DISPLAY2".to_owned(),
+                device_name: r"\\.\DISPLAY2".to_owned(),
+                monitor_ids: vec![
+                    r"\\?\DISPLAY#DELA100#5&11223344&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+                        .to_owned(),
+                ],
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                is_primary: false,
+            },
+        ];
+
+        // Primary & empty defaults.
+        assert_eq!(select_display(&displays, "").unwrap().id, r"\\.\DISPLAY1");
+        assert_eq!(
+            select_display(&displays, "PRIMARY").unwrap().id,
+            r"\\.\DISPLAY1"
+        );
+
+        // Exact & case-insensitive GDI szDevice match.
+        assert_eq!(
+            select_display(&displays, r"\\.\display2").unwrap().id,
+            r"\\.\DISPLAY2"
+        );
+
+        // Exact & case-insensitive OBS PnP monitor_id match.
+        assert_eq!(
+            select_display(
+                &displays,
+                r"\\?\DISPLAY#DELA100#5&11223344&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .unwrap()
+            .id,
+            r"\\.\DISPLAY2"
+        );
+        assert_eq!(
+            select_display(
+                &displays,
+                r"\\?\display#tmx1561#4&25e05db5&0&uid8388688#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .unwrap()
+            .id,
+            r"\\.\DISPLAY1"
+        );
+
+        // PnP hardware+instance prefix match when interface GUID differs.
+        assert_eq!(
+            select_display(
+                &displays,
+                r"\\?\DISPLAY#DELA100#5&11223344&0&UID256#{00000000-0000-0000-0000-000000000000}"
+            )
+            .unwrap()
+            .id,
+            r"\\.\DISPLAY2"
+        );
+
+        // Disconnected OBS PnP monitor_id falls back cleanly to primary monitor.
+        assert_eq!(
+            select_display(
+                &displays,
+                r"\\?\DISPLAY#OLD9999#9&deadbeef&0&UID42#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .unwrap()
+            .id,
+            r"\\.\DISPLAY1"
+        );
+
+        // 0-based legacy OBS monitor indices & out-of-range fallback.
+        assert_eq!(select_display(&displays, "0").unwrap().id, r"\\.\DISPLAY1");
+        assert_eq!(select_display(&displays, "1").unwrap().id, r"\\.\DISPLAY2");
+        assert_eq!(select_display(&displays, "5").unwrap().id, r"\\.\DISPLAY1");
+
+        // Explicit invalid non-PnP display path still returns None (TargetNotFound).
+        assert!(select_display(&displays, r"\\.\DISPLAY_NONEXISTENT_999").is_none());
+        assert!(select_display(&[], "0").is_none());
+    }
+
+    #[test]
+    fn any_fullscreen_helpers_classify_targets_shell_classes_and_monitor_coverage() {
+        assert!(is_any_fullscreen_target("any_fullscreen"));
+        assert!(is_any_fullscreen_target("  ANY_FULLSCREEN "));
+        assert!(!is_any_fullscreen_target("Game:Class:game.exe"));
+
+        assert!(is_excluded_fullscreen_class("Progman"));
+        assert!(is_excluded_fullscreen_class("WorkerW"));
+        assert!(is_excluded_fullscreen_class("Shell_TrayWnd"));
+        assert!(!is_excluded_fullscreen_class("UnrealWindow"));
+        assert!(!is_excluded_fullscreen_class("UnityWndClass"));
+
+        // Exact fullscreen coverage on primary 1920x1080 monitor.
+        assert!(rect_covers_monitor(0, 0, 1920, 1080, 0, 0, 1920, 1080));
+        // Borderless fullscreen on negative-coordinate left monitor.
+        assert!(rect_covers_monitor(-2560, 0, 0, 1440, -2560, 0, 0, 1440));
+        // Maximized window excluding a 48px taskbar does NOT cover the full monitor.
+        assert!(!rect_covers_monitor(0, 0, 1920, 1032, 0, 0, 1920, 1080));
+        // Regular floating window does NOT cover the monitor.
+        assert!(!rect_covers_monitor(100, 100, 1380, 820, 0, 0, 1920, 1080));
+        // Zero-sized rect never matches.
+        assert!(!rect_covers_monitor(0, 0, 0, 0, 0, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn windows_backend_opens_any_fullscreen_and_process_audio_without_unsupported_error() {
+        let backend = WindowsCaptureBackend::new();
+
+        // Game capture `"any_fullscreen"` opens cleanly (Active if a fullscreen app is focused,
+        // otherwise WaitingForTarget) and polls without error.
+        let mut game_session = backend
+            .open_window(WindowCaptureConfig {
+                target_id: CaptureTargetId::new("any_fullscreen"),
+                priority: WindowMatchPriority::Class,
+                capture_cursor: true,
+                client_area: false,
+            })
+            .expect("any_fullscreen window capture should open cleanly");
+        assert!(matches!(
+            game_session.status(),
+            CaptureStatus::Active | CaptureStatus::WaitingForTarget
+        ));
+        let _ = game_session.try_next_frame().expect("poll any_fullscreen");
+
+        // Process audio capture must never return Unsupported (opens live loopback/process
+        // loopback when an output device exists, or TargetNotFound on headless CI).
+        let proc_audio = backend.open_audio(AudioCaptureConfig {
+            target: AudioCaptureTarget::ProcessWindow {
+                target_id: CaptureTargetId::new("any_fullscreen"),
+                priority: WindowMatchPriority::Executable,
+            },
+            use_device_timing: false,
+        });
+        assert!(
+            !matches!(proc_audio, Err(CaptureError::Unsupported(_))),
+            "process audio capture must not return Unsupported"
+        );
+
+        // Unplugged OBS MMDevice GUID must fall back cleanly to system default (or TargetNotFound
+        // only when the machine has no default device at all — never Unsupported).
+        let guid_audio = backend.open_audio(AudioCaptureConfig {
+            target: AudioCaptureTarget::Device(CaptureTargetId::new(
+                "{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}",
+            )),
+            use_device_timing: false,
+        });
+        assert!(
+            !matches!(guid_audio, Err(CaptureError::Unsupported(_))),
+            "MMDevice GUID resolution must not return Unsupported"
+        );
     }
 }

@@ -1,40 +1,59 @@
-//! Full 9-tab OBS Studio Settings dialog for `robs-app`.
+//! Full 1:1 OBS Studio 32.0.2 9-tab Settings dialog for `robs-app`.
 //!
-//! Renders the classic left-sidebar (`145px`) + right-scroll-page + `OK | Apply | Cancel`
-//! Settings window covering:
-//! 1. **General** - confirmations, preview snapping, safe areas, spacing helpers, Studio Mode
-//! 2. **Appearance** - font scaling, Yami dark theme & density info, dock/bar visibility
-//! 3. **Stream** - [`ServiceRegistry`] service & server selectors, masked stream key
-//! 4. **Output** - Simple & Advanced output modes, multi-track bitrates/names, replay buffer, file splitting
-//! 5. **Audio** - sample rate (`44.1` / `48 kHz`) and speaker layout (`Mono`..`7.1`)
-//! 6. **Video** - base/output resolution presets & custom dimensions, downscale filter, common FPS
-//! 7. **Hotkeys** - searchable [`robs_core::HotkeyRegistry`] binding list with conflict indicators and clear actions
-//! 8. **Accessibility** - preview swatches for selection, hover, crop, and meter color bands
-//! 9. **Advanced** - color format/space/range, stream delay, auto-reconnect, DBR, low-latency, and
-//!    live embedded OBS WebSocket v5 server control.
+//! Renders the classic left-sidebar (`145px`) + right-scroll-page + pinned `OK | Apply | Cancel`
+//! Settings window covering all nine OBS Studio configuration pages:
+//! 1. **General** - language, updates, output confirmations & auto-record/replay, source snapping,
+//!    projectors, system tray, preview overflow/guides, importers, Studio Mode, and Multiview
+//! 2. **Appearance** - theme family, variant, density, font scaling, and workspace chrome toggles
+//! 3. **Stream** - [`ServiceRegistry`] service & server selectors, custom server, authentication,
+//!    bandwidth test, Twitch add-ons, Multitrack Video / Enhanced Broadcasting, and WHIP simulcast
+//! 4. **Output** - Simple mode and full 4-sub-tab Advanced mode (`Streaming`, `Recording`,
+//!    `Audio`, `Replay Buffer`) including Standard & Custom FFmpeg recording and file splitting
+//! 5. **Audio** - sample rate, channel layout, global desktop & mic/aux device pickers, meter
+//!    decay/peak type, monitoring device, audio ducking, and low-latency buffering
+//! 6. **Video** - base/output resolutions with live aspect-ratio readouts, downscale filter, and
+//!    Common / Integer / Fractional FPS modes
+//! 7. **Hotkeys** - grouped interactive key recorder (`General / Outputs`, `Scenes`, `Sources`,
+//!    `Transitions`) with name filter, Filter-by-Hotkey capture, multi-combo support, and conflict badges
+//! 8. **Accessibility** - preset selector (`Default`, `Color Blind`, `Custom`) and all 9 editable
+//!    OBS source-border and active/inactive audio-meter sRGB color pickers
+//! 9. **Advanced** - process priority, video renderer/color/HDR nits, recording formatting/remux,
+//!    stream delay with live memory estimate, auto-reconnect, network IP/congestion/pacing,
+//!    browser hardware acceleration, hotkey focus behavior, and live OBS WebSocket v5 server control.
 
-use egui::{Color32, RichText, Sense, Vec2};
+use std::collections::HashSet;
+
+use egui::{RichText, Sense, Vec2};
+use robs_capture::{CaptureKind, CaptureTarget};
 use robs_core::{
-    ColorFormat, ColorRange, ColorSpace, GlobalConfig, OutputMode, ProfileConfig, ScaleType,
-    SpeakerLayout,
+    AccessibilityConfig, AccessibilityPreset, AdvancedRecType, ColorFormat, ColorRange, ColorSpace,
+    FpsType, GlobalConfig, HotkeyAction, HotkeyBinding, HotkeyFocusType, IpFamily, KeyCombination,
+    KeyModifiers, MeterDecayRate, OutputMode, PeakMeterType, ProcessPriority, ProfileConfig,
+    ScaleType, SceneId, SourceId, SpeakerLayout, SplitFileMode, TransitionId, UiDensity,
 };
 use robs_media::ServiceRegistry;
 
 use crate::runtime::StudioRuntime;
 use crate::state::{SettingsTab, UiState};
-use crate::theme::{
-    CROP_GREEN, GREEN, HOVER_BLUE, PRIMARY, RED, SELECT_RED, TEXT_MUTED, YELLOW,
-};
+use crate::theme::{GREEN, PRIMARY, TEXT_MUTED, YELLOW};
 
 /// Standard OBS Studio resolution presets offered in the Video settings tab.
 pub const RESOLUTION_PRESETS: &[(&str, u32, u32)] = &[
-    ("1920x1080 (1080p)", 1920, 1080),
-    ("2560x1440 (1440p)", 2560, 1440),
     ("3840x2160 (4K UHD)", 3840, 2160),
+    ("2560x1440 (1440p)", 2560, 1440),
+    ("1920x1080 (1080p)", 1920, 1080),
+    ("1536x864", 1536, 864),
+    ("1366x768", 1366, 768),
     ("1280x720 (720p)", 1280, 720),
+    ("1152x648", 1152, 648),
+    ("1024x576", 1024, 576),
+    ("960x540", 960, 540),
+    ("852x480", 852, 480),
+    ("640x360", 640, 360),
+    ("1080x1920 (9:16 Vertical)", 1080, 1920),
 ];
 
-/// Standard OBS Studio common frame-rate presets `(label, numerator, denominator)`.
+/// Core OBS Studio frame-rate presets `(label, numerator, denominator)`.
 pub const FPS_PRESETS: &[(&str, u32, u32)] = &[
     ("24", 24, 1),
     ("29.97", 30_000, 1001),
@@ -44,15 +63,141 @@ pub const FPS_PRESETS: &[(&str, u32, u32)] = &[
     ("120", 120, 1),
 ];
 
-/// Supported recording container formats `(setting_value, display_label)`.
+/// Complete OBS Studio 32.0.2 Common FPS Values list `(label, numerator, denominator)`.
+pub const COMMON_FPS_VALUES: &[(&str, u32, u32)] = &[
+    ("10", 10, 1),
+    ("20", 20, 1),
+    ("24 NTSC", 24_000, 1001),
+    ("25 PAL", 25, 1),
+    ("29.97", 30_000, 1001),
+    ("30", 30, 1),
+    ("48", 48, 1),
+    ("50 PAL", 50, 1),
+    ("59.94", 60_000, 1001),
+    ("60", 60, 1),
+    ("120", 120, 1),
+    ("144", 144, 1),
+    ("240", 240, 1),
+];
+
+/// All 9 OBS Studio Simple-mode recording container formats `(setting_value, display_label)`.
 pub const RECORDING_FORMATS: &[(&str, &str)] = &[
     ("hybrid_mp4", "Hybrid MP4 (.mp4)"),
     ("fragmented_mp4", "Fragmented MP4 (.mp4)"),
     ("hybrid_mov", "Hybrid MOV (.mov)"),
+    ("fragmented_mov", "Fragmented MOV (.mov)"),
+    ("mkv", "Matroska Video (.mkv)"),
+    ("mp4", "MPEG-4 (.mp4)"),
+    ("mov", "QuickTime (.mov)"),
     ("flv", "Flash Video (.flv)"),
+    ("mpegts", "MPEG-TS (.ts)"),
 ];
 
-/// Standard encoder speed/quality presets for Simple Output mode.
+/// All 10 OBS Studio Advanced-mode recording container formats `(setting_value, display_label)`.
+pub const ADVANCED_RECORDING_FORMATS: &[(&str, &str)] = &[
+    ("hybrid_mp4", "Hybrid MP4 (.mp4)"),
+    ("fragmented_mp4", "Fragmented MP4 (.mp4)"),
+    ("hybrid_mov", "Hybrid MOV (.mov)"),
+    ("fragmented_mov", "Fragmented MOV (.mov)"),
+    ("mkv", "Matroska Video (.mkv)"),
+    ("mp4", "MPEG-4 (.mp4)"),
+    ("mov", "QuickTime (.mov)"),
+    ("flv", "Flash Video (.flv)"),
+    ("mpegts", "MPEG-TS (.ts)"),
+    ("hls", "HLS (.m3u8)"),
+];
+
+/// All 10 OBS Studio Multiview layout presets `(index, display_label)`.
+pub const MULTIVIEW_LAYOUTS: &[(u32, &str)] = &[
+    (0, "Horizontal, Top (8 Scenes)"),
+    (1, "Horizontal, Bottom (8 Scenes)"),
+    (2, "Vertical, Left (8 Scenes)"),
+    (3, "Vertical, Right (8 Scenes)"),
+    (4, "Horizontal, Top (24 Scenes)"),
+    (5, "Horizontal, Top (18 Scenes)"),
+    (6, "Scenes Only (9 Scenes)"),
+    (7, "Scenes Only (16 Scenes)"),
+    (8, "Scenes Only (25 Scenes)"),
+    (9, "Scenes Only (4 Scenes)"),
+];
+
+/// Supported UI language locales `(locale_tag, display_label)`.
+const LANGUAGE_OPTIONS: &[(&str, &str)] = &[
+    ("en-US", "English (en-US)"),
+    ("it-IT", "Italiano (it-IT)"),
+    ("de-DE", "Deutsch (de-DE)"),
+    ("es-ES", "Espanol (es-ES)"),
+    ("fr-FR", "Francais (fr-FR)"),
+    ("ja-JP", "Japanese (ja-JP)"),
+    ("ko-KR", "Korean (ko-KR)"),
+    ("pt-BR", "Portugues - Brasil (pt-BR)"),
+    ("zh-CN", "Chinese Simplified (zh-CN)"),
+];
+
+/// Supported update release channels `(id, display_label)`.
+const UPDATE_CHANNELS: &[(&str, &str)] = &[
+    ("stable", "Stable (Default)"),
+    ("beta", "Beta"),
+    ("rc", "Release Candidate (RC)"),
+];
+
+/// Appearance theme families.
+const THEME_OPTIONS: &[&str] = &["Yami", "Dark", "Grey", "Acri", "Light", "System"];
+
+/// Appearance style / variant options.
+const THEME_VARIANTS: &[&str] = &["Default", "Rachni", "Grey", "Light"];
+
+/// Twitch chat add-on choices `(value, display_label)`.
+const TWITCH_ADDONS: &[(&str, &str)] = &[
+    ("None", "None"),
+    ("BTTV", "BetterTTV"),
+    ("FFZ", "FrankerFaceZ"),
+    ("BTTV + FFZ", "BetterTTV & FrankerFaceZ"),
+];
+
+/// Simple-mode video encoder choices `(id, display_label)`.
+const SIMPLE_VIDEO_ENCODERS: &[(&str, &str)] = &[
+    ("x264", "Software (x264)"),
+    ("nvenc_h264", "Hardware (NVENC, H.264)"),
+    ("nvenc_hevc", "Hardware (NVENC, HEVC)"),
+    ("nvenc_av1", "Hardware (NVENC, AV1)"),
+    ("qsv_h264", "Hardware (QSV, H.264)"),
+    ("amf_h264", "Hardware (AMF, H.264)"),
+];
+
+/// Simple-mode audio encoder choices `(id, display_label)`.
+const SIMPLE_AUDIO_ENCODERS: &[(&str, &str)] = &[
+    ("aac", "FFmpeg AAC"),
+    ("opus", "FFmpeg Opus"),
+    ("pcm", "PCM (16-bit)"),
+];
+
+/// Simple-mode recording quality presets.
+const SIMPLE_REC_QUALITIES: &[&str] = &[
+    "Same as stream",
+    "High Quality, Medium File Size",
+    "Indistinguishable Quality, Large File Size",
+    "Lossless Quality, Tremendously Large File Size",
+];
+
+/// Advanced-mode video encoder choices `(id, display_label)`.
+const ADV_VIDEO_ENCODERS: &[(&str, &str)] = &[
+    ("obs_x264", "x264"),
+    ("jim_nvenc", "NVIDIA NVENC H.264"),
+    ("jim_hevc_nvenc", "NVIDIA NVENC HEVC"),
+    ("jim_av1_nvenc", "NVIDIA NVENC AV1"),
+    ("obs_qsv11", "QuickSync H.264"),
+    ("h264_texture_amf", "AMD HW H.264"),
+];
+
+/// Advanced-mode audio encoder choices `(id, display_label)`.
+const ADV_AUDIO_ENCODERS: &[(&str, &str)] = &[
+    ("ffmpeg_aac", "FFmpeg AAC"),
+    ("ffmpeg_opus", "FFmpeg Opus"),
+    ("ffmpeg_pcm_s16le", "FFmpeg PCM (16-bit)"),
+];
+
+/// Standard x264 / hardware encoder speed presets.
 const ENCODER_PRESETS: &[&str] = &[
     "ultrafast",
     "superfast",
@@ -61,10 +206,97 @@ const ENCODER_PRESETS: &[&str] = &[
     "fast",
     "medium",
     "slow",
+    "slower",
+    "veryslow",
+    "p1",
+    "p2",
+    "p3",
+    "p4",
+    "p5",
+    "p6",
+    "p7",
 ];
 
-/// Standard audio bitrate choices in Kbps.
-const AUDIO_BITRATES_KBPS: &[u32] = &[64, 96, 128, 160, 192, 256, 320];
+/// Video encoder rate control modes.
+const RATE_CONTROL_MODES: &[&str] = &["CBR", "VBR", "CRF", "CQP"];
+
+/// Video codec profile choices.
+const VIDEO_PROFILES: &[&str] = &["(None)", "baseline", "main", "high"];
+
+/// Video encoder tune choices.
+const VIDEO_TUNES: &[&str] = &[
+    "(None)",
+    "film",
+    "animation",
+    "grain",
+    "stillimage",
+    "fastdecode",
+    "zerolatency",
+    "hq",
+    "ll",
+    "ull",
+];
+
+/// Custom FFmpeg container format choices.
+const FFMPEG_FORMATS: &[&str] = &["mp4", "mkv", "mov", "flv", "mpegts", "webm", "avi"];
+
+/// Complete OBS Studio audio bitrate choices in Kbps.
+const AUDIO_BITRATES_KBPS: &[u32] = &[32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+
+/// Supported graphics renderer choices in Advanced -> Video.
+const RENDERER_OPTIONS: &[&str] = &["wgpu (Auto)", "DX12", "Vulkan", "Metal"];
+
+/// Sub-tabs shown inside the Output settings page when [`OutputMode::Advanced`] is active.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AdvancedOutputTab {
+    /// Streaming track, Twitch VOD track, rescale, and encoder settings.
+    #[default]
+    Streaming,
+    /// Recording type (`Standard` / `Custom FFmpeg`), path, format, file splitting, and encoder settings.
+    Recording,
+    /// Per-track audio bitrates (`32..=320 Kbps`) and custom track names for tracks 1 through 6.
+    Audio,
+    /// Replay buffer toggle, duration, memory limit, and filename prefix/suffix.
+    ReplayBuffer,
+}
+
+impl AdvancedOutputTab {
+    /// All four OBS Advanced Output sub-tabs in canonical order.
+    pub const ALL: [AdvancedOutputTab; 4] = [
+        Self::Streaming,
+        Self::Recording,
+        Self::Audio,
+        Self::ReplayBuffer,
+    ];
+
+    /// Returns the human-readable sub-tab label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Streaming => "Streaming",
+            Self::Recording => "Recording",
+            Self::Audio => "Audio",
+            Self::ReplayBuffer => "Replay Buffer",
+        }
+    }
+}
+
+/// Lightweight snapshot of active scene collection entities used to populate the Hotkeys tab.
+#[derive(Clone, Debug, Default)]
+struct HotkeyCollectionSnapshot {
+    scenes: Vec<(SceneId, String)>,
+    sources: Vec<(SourceId, String)>,
+    transitions: Vec<(TransitionId, String)>,
+}
+
+/// Logical grouping for bindings in the Hotkeys settings tab.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum HotkeyGroup {
+    General,
+    Scenes,
+    Sources,
+    Transitions,
+}
 
 /// Transient draft state held in egui memory while the Settings dialog is open.
 #[derive(Clone, Debug)]
@@ -72,10 +304,21 @@ struct SettingsDialogState {
     initialized: bool,
     global: GlobalConfig,
     profile: ProfileConfig,
-    studio_swap_scenes: bool,
+    adv_output_tab: AdvancedOutputTab,
     show_stream_key: bool,
+    show_auth_password: bool,
     show_ws_password: bool,
     ws_status_message: Option<String>,
+    audio_output_devices: Vec<CaptureTarget>,
+    audio_input_devices: Vec<CaptureTarget>,
+    hotkey_snapshot: HotkeyCollectionSnapshot,
+    /// Active key-recording target `(binding_id, combo_slot_index)`.
+    /// `None` slot index appends a new combo; `Some(idx)` replaces that slot.
+    recording_hotkey: Option<(String, Option<usize>)>,
+    /// Whether the `"Filter by Hotkey"` button is currently listening for a key chord.
+    capturing_filter_hotkey: bool,
+    /// Optional key chord filter captured by `"Filter by Hotkey"`.
+    hotkey_filter_combo: Option<KeyCombination>,
 }
 
 impl Default for SettingsDialogState {
@@ -84,18 +327,25 @@ impl Default for SettingsDialogState {
             initialized: false,
             global: GlobalConfig::default(),
             profile: ProfileConfig::default(),
-            studio_swap_scenes: true,
+            adv_output_tab: AdvancedOutputTab::Streaming,
             show_stream_key: false,
+            show_auth_password: false,
             show_ws_password: false,
             ws_status_message: None,
+            audio_output_devices: Vec::new(),
+            audio_input_devices: Vec::new(),
+            hotkey_snapshot: HotkeyCollectionSnapshot::default(),
+            recording_hotkey: None,
+            capturing_filter_hotkey: false,
+            hotkey_filter_combo: None,
         }
     }
 }
 
-/// Returns the human-readable label for a recording format identifier.
+/// Returns the human-readable label for a recording format identifier across all 10 OBS formats.
 #[must_use]
 pub fn recording_format_label(format_id: &str) -> &'static str {
-    RECORDING_FORMATS
+    ADVANCED_RECORDING_FORMATS
         .iter()
         .find(|(id, _)| *id == format_id)
         .map_or("Hybrid MP4 (.mp4)", |(_, label)| *label)
@@ -114,6 +364,27 @@ pub fn resolution_label(width: u32, height: u32) -> String {
     }
 }
 
+/// Computes the greatest common divisor of two positive integers.
+const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Formats the reduced integer aspect ratio (for example `"16:9"`, `"4:3"`, `"9:16"`)
+/// for a resolution `(width, height)`, or `"N/A"` if either dimension is zero.
+#[must_use]
+pub fn aspect_ratio_label(width: u32, height: u32) -> String {
+    if width == 0 || height == 0 {
+        return "N/A".to_owned();
+    }
+    let g = gcd_u32(width, height);
+    format!("{}:{}", width / g, height / g)
+}
+
 /// Formats a rational frame rate `(fps_num, fps_den)` matching [`FPS_PRESETS`] or decimals.
 #[must_use]
 pub fn fps_label(fps_num: u32, fps_den: u32) -> String {
@@ -129,12 +400,27 @@ pub fn fps_label(fps_num: u32, fps_den: u32) -> String {
     }
 }
 
+/// Formats a rational frame rate `(fps_num, fps_den)` against [`COMMON_FPS_VALUES`] or decimals.
+#[must_use]
+pub fn common_fps_label(fps_num: u32, fps_den: u32) -> String {
+    if let Some((label, _, _)) = COMMON_FPS_VALUES
+        .iter()
+        .find(|(_, n, d)| *n == fps_num && *d == fps_den)
+    {
+        (*label).to_owned()
+    } else if fps_den == 0 {
+        "Invalid FPS".to_owned()
+    } else {
+        format!("{:.2}", f64::from(fps_num) / f64::from(fps_den))
+    }
+}
+
 /// Returns `true` if `query` matches a hotkey binding's label, identifier, or combos.
 #[must_use]
 pub fn hotkey_matches_query(
     id: &str,
     label: &str,
-    combos: &[robs_core::KeyCombination],
+    combos: &[KeyCombination],
     query: &str,
 ) -> bool {
     let q = query.trim();
@@ -164,6 +450,65 @@ pub const fn set_track_bit(mask: u8, track_index: usize, enabled: bool) -> u8 {
     }
 }
 
+/// Applies an [`AccessibilityPreset`] to `cfg`, populating all 9 RGB fields for
+/// [`AccessibilityPreset::Default`] or [`AccessibilityPreset::ColorBlind`] while preserving
+/// `cfg.override_colors`.
+pub fn apply_accessibility_preset(cfg: &mut AccessibilityConfig, preset: AccessibilityPreset) {
+    let override_colors = cfg.override_colors;
+    match preset {
+        AccessibilityPreset::Default => {
+            *cfg = AccessibilityConfig::default();
+            cfg.override_colors = override_colors;
+            cfg.preset = AccessibilityPreset::Default;
+        }
+        AccessibilityPreset::ColorBlind => {
+            *cfg = AccessibilityConfig::color_blind_preset();
+            cfg.override_colors = override_colors;
+            cfg.preset = AccessibilityPreset::ColorBlind;
+        }
+        AccessibilityPreset::Custom => {
+            cfg.preset = AccessibilityPreset::Custom;
+        }
+    }
+}
+
+/// Estimates the stream delay buffer RAM usage in megabytes from active stream bitrate and delay duration.
+#[must_use]
+pub fn estimate_stream_delay_mb(profile: &ProfileConfig) -> f64 {
+    let (video_kbps, audio_kbps) = match profile.output_mode {
+        OutputMode::Simple => (
+            profile.simple_output.video_bitrate_kbps,
+            profile.simple_output.audio_bitrate_kbps,
+        ),
+        OutputMode::Advanced => {
+            let track_idx = profile
+                .advanced_output
+                .stream_track
+                .saturating_sub(1)
+                .min(5) as usize;
+            (
+                profile.advanced_output.bitrate_kbps,
+                profile.advanced_output.track_bitrates[track_idx],
+            )
+        }
+    };
+    let total_kbps = f64::from(video_kbps.saturating_add(audio_kbps));
+    let secs = f64::from(profile.network.stream_delay_secs);
+    (total_kbps * secs) / (8.0 * 1024.0)
+}
+
+/// Converts an `egui::Key` and `egui::Modifiers` snapshot into a [`KeyCombination`].
+#[must_use]
+pub fn egui_key_to_combo(key: egui::Key, mods: egui::Modifiers) -> KeyCombination {
+    let modifiers = KeyModifiers {
+        shift: mods.shift,
+        ctrl: mods.ctrl,
+        alt: mods.alt,
+        meta: mods.mac_cmd,
+    };
+    KeyCombination::new(key.name(), modifiers)
+}
+
 /// Renders the 9-tab OBS Studio Settings dialog window when `ui_state.show_settings` is `true`.
 pub fn render_settings_dialog(
     ctx: &egui::Context,
@@ -177,10 +522,36 @@ pub fn render_settings_dialog(
     });
 
     if !draft.initialized {
-        let engine = runtime.engine.read();
-        draft.global = engine.global.clone();
-        draft.profile = engine.profile.clone();
-        draft.studio_swap_scenes = ui_state.studio_swap_scenes;
+        {
+            let engine = runtime.engine.read();
+            draft.global = engine.global.clone();
+            draft.profile = engine.profile.clone();
+            draft.hotkey_snapshot = HotkeyCollectionSnapshot {
+                scenes: engine
+                    .collection
+                    .scenes
+                    .iter()
+                    .map(|s| (s.id, s.name.clone()))
+                    .collect(),
+                sources: engine
+                    .collection
+                    .sources
+                    .iter()
+                    .map(|s| (s.id, s.name.clone()))
+                    .collect(),
+                transitions: engine
+                    .collection
+                    .transitions
+                    .iter()
+                    .map(|t| (t.id, t.name.clone()))
+                    .collect(),
+            };
+        }
+        draft.audio_output_devices = runtime.list_capture_targets(CaptureKind::AudioOutput);
+        draft.audio_input_devices = runtime.list_capture_targets(CaptureKind::AudioInput);
+        draft.recording_hotkey = None;
+        draft.capturing_filter_hotkey = false;
+        draft.hotkey_filter_combo = None;
         draft.initialized = true;
     }
 
@@ -195,8 +566,8 @@ pub fn render_settings_dialog(
         .resizable(true)
         .constrain(true)
         .collapsible(false)
-        .default_size(Vec2::new(840.0, 580.0))
-        .min_size(Vec2::new(660.0, 440.0))
+        .default_size(Vec2::new(880.0, 620.0))
+        .min_size(Vec2::new(680.0, 460.0))
         .show(ctx, |ui| {
             let footer_height = crate::dialogs::dialog_footer_height(ui);
 
@@ -241,6 +612,10 @@ pub fn render_settings_dialog(
                                 );
                                 if resp.clicked() {
                                     ui_state.settings_tab = tab;
+                                    if tab != SettingsTab::Hotkeys {
+                                        draft.recording_hotkey = None;
+                                        draft.capturing_filter_hotkey = false;
+                                    }
                                 }
                             }
                         });
@@ -260,11 +635,7 @@ pub fn render_settings_dialog(
 
                             match ui_state.settings_tab {
                                 SettingsTab::General => {
-                                    render_general_tab(
-                                        ui,
-                                        &mut draft.global,
-                                        &mut draft.studio_swap_scenes,
-                                    );
+                                    render_general_tab(ui, &mut draft.global);
                                 }
                                 SettingsTab::Appearance => {
                                     render_appearance_tab(ui, &mut draft.global);
@@ -274,13 +645,24 @@ pub fn render_settings_dialog(
                                         ui,
                                         &mut draft.profile,
                                         &mut draft.show_stream_key,
+                                        &mut draft.show_auth_password,
                                     );
                                 }
                                 SettingsTab::Output => {
-                                    render_output_tab(ui, &mut draft.profile);
+                                    render_output_tab(
+                                        ui,
+                                        &mut draft.profile,
+                                        &mut draft.adv_output_tab,
+                                    );
                                 }
                                 SettingsTab::Audio => {
-                                    render_audio_tab(ui, &mut draft.profile);
+                                    render_audio_tab(
+                                        ui,
+                                        &mut draft.profile,
+                                        &mut draft.audio_output_devices,
+                                        &mut draft.audio_input_devices,
+                                        runtime,
+                                    );
                                 }
                                 SettingsTab::Video => {
                                     render_video_tab(ui, &mut draft.profile);
@@ -289,15 +671,20 @@ pub fn render_settings_dialog(
                                     render_hotkeys_tab(
                                         ui,
                                         &mut draft.profile,
+                                        &draft.hotkey_snapshot,
                                         &mut ui_state.hotkey_filter,
+                                        &mut draft.recording_hotkey,
+                                        &mut draft.capturing_filter_hotkey,
+                                        &mut draft.hotkey_filter_combo,
                                     );
                                 }
                                 SettingsTab::Accessibility => {
-                                    render_accessibility_tab(ui);
+                                    render_accessibility_tab(ui, &mut draft.global.accessibility);
                                 }
                                 SettingsTab::Advanced => {
                                     render_advanced_tab(
                                         ui,
+                                        &mut draft.global,
                                         &mut draft.profile,
                                         &mut draft.show_ws_password,
                                         &mut draft.ws_status_message,
@@ -321,7 +708,7 @@ pub fn render_settings_dialog(
             );
             engine.telemetry.target_fps = engine.profile.video.fps();
         }
-        ui_state.studio_swap_scenes = draft.studio_swap_scenes;
+        ui_state.studio_swap_scenes = draft.global.studio_swap_scenes;
         match runtime.save_all() {
             Ok(()) => ui_state.set_status("Settings saved"),
             Err(err) => ui_state.set_status(format!("Settings applied (save warning: {err})")),
@@ -332,22 +719,78 @@ pub fn render_settings_dialog(
         ui_state.show_settings = false;
         draft.initialized = false;
         draft.ws_status_message = None;
+        draft.recording_hotkey = None;
+        draft.capturing_filter_hotkey = false;
     }
 
     ctx.data_mut(|d| d.insert_temp(state_id, draft));
 }
 
-/// Tab 1: General settings.
-fn render_general_tab(
-    ui: &mut egui::Ui,
-    global: &mut GlobalConfig,
-    studio_swap_scenes: &mut bool,
-) {
-    section_card(ui, "Output Confirmations", |ui| {
+/// Tab 1: General settings (all 10 OBS Studio 32.0.2 sections).
+fn render_general_tab(ui: &mut egui::Ui, global: &mut GlobalConfig) {
+    section_card(ui, "General", |ui| {
+        egui::Grid::new("settings_gen_locale_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Language:");
+                let lang_label = LANGUAGE_OPTIONS
+                    .iter()
+                    .find(|(code, _)| *code == global.language)
+                    .map_or(global.language.as_str(), |(_, lbl)| *lbl);
+                egui::ComboBox::from_id_salt("settings_gen_language")
+                    .selected_text(lang_label)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for &(code, label) in LANGUAGE_OPTIONS {
+                            ui.selectable_value(&mut global.language, code.to_owned(), label);
+                        }
+                    });
+                ui.end_row();
+            });
+        ui.add_space(4.0);
         ui.checkbox(
-            &mut global.confirm_on_exit,
-            "Show confirmation dialog when exiting while outputs are active",
+            &mut global.open_stats_on_startup,
+            "Open Stats dialog on startup",
         );
+        ui.checkbox(
+            &mut global.hide_obs_from_capture,
+            "Hide OBS windows from screen capture",
+        );
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Updates", |ui| {
+        egui::Grid::new("settings_gen_updates_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Update Channel:");
+                let chan_label = UPDATE_CHANNELS
+                    .iter()
+                    .find(|(id, _)| *id == global.update_branch)
+                    .map_or(global.update_branch.as_str(), |(_, lbl)| *lbl);
+                egui::ComboBox::from_id_salt("settings_gen_update_channel")
+                    .selected_text(chan_label)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for &(id, label) in UPDATE_CHANNELS {
+                            ui.selectable_value(&mut global.update_branch, id.to_owned(), label);
+                        }
+                    });
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut global.enable_auto_updates,
+            "Automatically check for updates on startup",
+        );
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Output", |ui| {
         ui.checkbox(
             &mut global.confirm_stream_start,
             "Show confirmation dialog when starting streams",
@@ -360,6 +803,26 @@ fn render_general_tab(
             &mut global.confirm_record_stop,
             "Show confirmation dialog when stopping recordings",
         );
+        ui.checkbox(
+            &mut global.record_when_streaming,
+            "Automatically record when streaming",
+        );
+        ui.add_enabled_ui(global.record_when_streaming, |ui| {
+            ui.checkbox(
+                &mut global.keep_recording_when_stream_stops,
+                "Keep recording when stream stops",
+            );
+        });
+        ui.checkbox(
+            &mut global.replay_buffer_while_streaming,
+            "Automatically start replay buffer when streaming",
+        );
+        ui.add_enabled_ui(global.replay_buffer_while_streaming, |ui| {
+            ui.checkbox(
+                &mut global.keep_replay_buffer_stream_stops,
+                "Keep replay buffer active when stream stops",
+            );
+        });
     });
 
     ui.add_space(8.0);
@@ -385,26 +848,72 @@ fn render_general_tab(
                 "Snap Sources to edge of screen",
             );
             ui.checkbox(
-                &mut global.ui.snap.snap_center,
-                "Snap Sources to horizontal and vertical center",
-            );
-            ui.checkbox(
                 &mut global.ui.snap.snap_sources,
                 "Snap Sources to other Sources",
+            );
+            ui.checkbox(
+                &mut global.ui.snap.snap_center,
+                "Snap Sources to horizontal and vertical center",
             );
         });
     });
 
     ui.add_space(8.0);
 
-    section_card(ui, "Preview Overlays", |ui| {
+    section_card(ui, "Projectors", |ui| {
         ui.checkbox(
-            &mut global.ui.show_safe_areas,
-            "Draw safe areas (action-safe & title-safe broadcast guides)",
+            &mut global.hide_projector_cursor,
+            "Hide cursor over projectors",
         );
         ui.checkbox(
+            &mut global.projector_always_on_top,
+            "Make projectors always on top",
+        );
+        ui.checkbox(&mut global.save_projectors, "Save projectors on exit");
+        ui.checkbox(
+            &mut global.close_existing_projectors,
+            "Close existing projectors when opening new",
+        );
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "System Tray", |ui| {
+        ui.checkbox(&mut global.sys_tray_enabled, "Enable");
+        ui.add_enabled_ui(global.sys_tray_enabled, |ui| {
+            ui.checkbox(
+                &mut global.sys_tray_when_started,
+                "Minimize to system tray when started",
+            );
+            ui.checkbox(
+                &mut global.sys_tray_minimize_to_tray,
+                "Always minimize to system tray instead of task bar",
+            );
+        });
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Preview", |ui| {
+        ui.checkbox(&mut global.overflow_hidden, "Hide overflow");
+        ui.checkbox(&mut global.overflow_always_visible, "Always show overflow");
+        ui.checkbox(
+            &mut global.overflow_selection_hidden,
+            "Show overflow even when source is invisible",
+        );
+        ui.checkbox(&mut global.ui.show_safe_areas, "Draw safe areas");
+        ui.checkbox(
             &mut global.ui.show_spacing_helpers,
-            "Show pixel-distance spacing helpers while positioning items",
+            "Draw spacing helpers",
+        );
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Importers", |ui| {
+        ui.checkbox(
+            &mut global.automatic_collection_search,
+            "Search known locations automatically when importing collections",
         );
     });
 
@@ -412,35 +921,118 @@ fn render_general_tab(
 
     section_card(ui, "Studio Mode", |ui| {
         ui.checkbox(
-            &mut global.ui.studio_portrait_layout,
-            "Enable Portrait / Vertical Layout (stack Preview above Program)",
+            &mut global.transition_on_double_click,
+            "Transition to scene when double-clicked",
         );
         ui.checkbox(
-            studio_swap_scenes,
-            "Swap Preview / Output Scenes after transitioning",
+            &mut global.ui.studio_portrait_layout,
+            "Enable portrait/vertical layout",
+        );
+        ui.checkbox(
+            &mut global.studio_mode_labels,
+            "Show preview/program labels",
+        );
+        ui.checkbox(
+            &mut global.studio_swap_scenes,
+            "Swap preview/output scenes after transitioning",
         );
     });
-}
 
-/// Tab 2: Appearance settings.
-fn render_appearance_tab(ui: &mut egui::Ui, global: &mut GlobalConfig) {
-    section_card(ui, "Theme & Density", |ui| {
-        egui::Grid::new("settings_theme_grid")
+    ui.add_space(8.0);
+
+    section_card(ui, "Multiview", |ui| {
+        ui.checkbox(
+            &mut global.multiview_mouse_switch,
+            "Click to switch between scenes",
+        );
+        ui.checkbox(&mut global.multiview_draw_names, "Show scene names");
+        ui.checkbox(&mut global.multiview_draw_areas, "Draw safe areas");
+        ui.add_space(4.0);
+        egui::Grid::new("settings_gen_multiview_grid")
             .num_columns(2)
             .spacing([14.0, 6.0])
             .show(ui, |ui| {
-                ui.label("Active Theme:");
-                ui.label(RichText::new("Yami (OBS Dark)").strong());
+                ui.label("Multiview Layout:");
+                let mv_label = MULTIVIEW_LAYOUTS
+                    .iter()
+                    .find(|(idx, _)| *idx == global.multiview_layout)
+                    .map_or("Horizontal, Top (8 Scenes)", |(_, lbl)| *lbl);
+                egui::ComboBox::from_id_salt("settings_gen_multiview_layout")
+                    .selected_text(mv_label)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for &(idx, label) in MULTIVIEW_LAYOUTS {
+                            ui.selectable_value(&mut global.multiview_layout, idx, label);
+                        }
+                    });
+                ui.end_row();
+            });
+    });
+}
+
+/// Tab 2: Appearance settings (theme, variant, density, font scale, workspace chrome).
+fn render_appearance_tab(ui: &mut egui::Ui, global: &mut GlobalConfig) {
+    section_card(ui, "General", |ui| {
+        egui::Grid::new("settings_theme_grid")
+            .num_columns(2)
+            .spacing([14.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Theme:");
+                egui::ComboBox::from_id_salt("settings_appearance_theme")
+                    .selected_text(&global.ui.theme)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for &theme in THEME_OPTIONS {
+                            ui.selectable_value(&mut global.ui.theme, theme.to_owned(), theme);
+                        }
+                    });
                 ui.end_row();
 
-                ui.label("UI Density:");
-                ui.label("Default (Comfortable Studio Spacing)");
+                ui.label("Style:");
+                egui::ComboBox::from_id_salt("settings_appearance_variant")
+                    .selected_text(&global.ui.theme_variant)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for &variant in THEME_VARIANTS {
+                            ui.selectable_value(
+                                &mut global.ui.theme_variant,
+                                variant.to_owned(),
+                                variant,
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Density:");
+                let densities = [
+                    (UiDensity::Classic, "Classic"),
+                    (UiDensity::Compact, "Compact"),
+                    (UiDensity::Normal, "Normal"),
+                    (UiDensity::Comfortable, "Comfortable"),
+                ];
+                let density_label = densities
+                    .iter()
+                    .find(|(d, _)| *d == global.ui.density)
+                    .map_or("Normal", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("settings_appearance_density")
+                    .selected_text(density_label)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for (density, label) in densities {
+                            ui.selectable_value(&mut global.ui.density, density, label);
+                        }
+                    });
                 ui.end_row();
 
                 ui.label("Font Scale:");
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::Slider::new(&mut global.ui.font_scale, 0.8..=1.5)
+                        egui::Slider::new(&mut global.ui.font_scale, 0.75..=2.0).show_value(false),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut global.ui.font_scale)
+                            .speed(0.01)
+                            .range(0.75..=2.0)
                             .fixed_decimals(2)
                             .suffix("x"),
                     );
@@ -455,26 +1047,19 @@ fn render_appearance_tab(ui: &mut egui::Ui, global: &mut GlobalConfig) {
     ui.add_space(8.0);
 
     section_card(ui, "Workspace Chrome", |ui| {
-        ui.checkbox(
-            &mut global.ui.show_source_icons,
-            "Show source type icons in the Sources dock",
-        );
-        ui.checkbox(
-            &mut global.ui.show_context_bar,
-            "Show Source Toolbar (Context Bar) below preview",
-        );
-        ui.checkbox(
-            &mut global.ui.show_status_bar,
-            "Show Status Bar with live CPU, FPS, and output telemetry",
-        );
+        ui.checkbox(&mut global.ui.show_source_icons, "Show Source Icons");
+        ui.checkbox(&mut global.ui.show_context_bar, "Show Source Context Bar");
+        ui.checkbox(&mut global.ui.show_status_bar, "Show Status Bar");
+        ui.checkbox(&mut global.ui.show_dock_toolbars, "Show Dock Toolbars");
     });
 }
 
-/// Tab 3: Stream settings backed by [`ServiceRegistry`].
+/// Tab 3: Stream settings backed by [`ServiceRegistry`] plus Multitrack Video & WHIP Simulcast.
 fn render_stream_tab(
     ui: &mut egui::Ui,
     profile: &mut ProfileConfig,
     show_stream_key: &mut bool,
+    show_auth_password: &mut bool,
 ) {
     let registry = ServiceRegistry::new();
     let services = registry.all();
@@ -502,6 +1087,8 @@ fn render_stream_tab(
                                 profile.stream.service = svc.name.clone();
                                 if let Some(first_srv) = svc.servers.first() {
                                     profile.stream.server = first_srv.url.clone();
+                                } else {
+                                    profile.stream.server = "Custom...".to_owned();
                                 }
                                 profile.stream.protocol = format!("{:?}", svc.protocol);
                             }
@@ -509,25 +1096,32 @@ fn render_stream_tab(
                     });
                 ui.end_row();
 
+                let is_custom_service = profile.stream.service.starts_with("Custom");
+                let mut expose_custom_server =
+                    is_custom_service || profile.stream.server == "Custom...";
+
                 ui.label("Server:");
                 if let Some(svc) = registry.find(&profile.stream.service) {
-                    if svc.name.starts_with("Custom") {
+                    if is_custom_service {
                         ui.add(
-                            egui::TextEdit::singleline(&mut profile.stream.server)
+                            egui::TextEdit::singleline(&mut profile.stream.custom_server)
                                 .desired_width(340.0)
                                 .hint_text("rtmp://localhost/live"),
                         );
                     } else {
-                        let current_label = svc
-                            .servers
-                            .iter()
-                            .find(|s| s.url == profile.stream.server)
-                            .map(|s| s.name.as_str())
-                            .unwrap_or(if profile.stream.server.is_empty() {
-                                "Select server..."
-                            } else {
-                                profile.stream.server.as_str()
-                            });
+                        let current_label = if profile.stream.server == "Custom..." {
+                            "Custom..."
+                        } else {
+                            svc.servers
+                                .iter()
+                                .find(|s| s.url == profile.stream.server)
+                                .map(|s| s.name.as_str())
+                                .unwrap_or(if profile.stream.server.is_empty() {
+                                    "Select server..."
+                                } else {
+                                    profile.stream.server.as_str()
+                                })
+                        };
                         egui::ComboBox::from_id_salt("settings_stream_server")
                             .selected_text(current_label)
                             .width(340.0)
@@ -539,16 +1133,33 @@ fn render_stream_tab(
                                         format!("{} ({})", srv.name, srv.url),
                                     );
                                 }
+                                ui.selectable_value(
+                                    &mut profile.stream.server,
+                                    "Custom...".to_owned(),
+                                    "Custom...",
+                                );
                             });
+                        expose_custom_server = profile.stream.server == "Custom...";
                     }
                 } else {
                     ui.add(
-                        egui::TextEdit::singleline(&mut profile.stream.server)
+                        egui::TextEdit::singleline(&mut profile.stream.custom_server)
                             .desired_width(340.0)
                             .hint_text("rtmp://server/app"),
                     );
+                    expose_custom_server = false;
                 }
                 ui.end_row();
+
+                if expose_custom_server && !is_custom_service {
+                    ui.label("Custom Server URL:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut profile.stream.custom_server)
+                            .desired_width(340.0)
+                            .hint_text("rtmp://custom-ingest/live"),
+                    );
+                    ui.end_row();
+                }
 
                 ui.label("Stream Key:");
                 ui.horizontal(|ui| {
@@ -567,10 +1178,69 @@ fn render_stream_tab(
             });
 
         ui.add_space(6.0);
+        ui.checkbox(&mut profile.stream.use_auth, "Use authentication");
+        ui.add_enabled_ui(profile.stream.use_auth, |ui| {
+            egui::Grid::new("settings_stream_auth_grid")
+                .num_columns(2)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Username:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut profile.stream.auth_username)
+                            .desired_width(270.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Password:");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut profile.stream.auth_password)
+                                .password(!*show_auth_password)
+                                .desired_width(270.0),
+                        );
+                        let lbl = if *show_auth_password { "Hide" } else { "Show" };
+                        if ui.button(lbl).clicked() {
+                            *show_auth_password = !*show_auth_password;
+                        }
+                    });
+                    ui.end_row();
+                });
+        });
+
+        ui.add_space(6.0);
         ui.checkbox(
             &mut profile.stream.ignore_service_recommendations,
             "Ignore streaming service setting recommendations",
         );
+        ui.checkbox(
+            &mut profile.stream.bandwidth_test,
+            "Enable Bandwidth Test Mode (Twitch)",
+        );
+
+        ui.add_space(4.0);
+        egui::Grid::new("settings_stream_twitch_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Twitch Chat Add-ons:");
+                let addon_label = TWITCH_ADDONS
+                    .iter()
+                    .find(|(val, _)| *val == profile.stream.twitch_addon)
+                    .map_or(profile.stream.twitch_addon.as_str(), |(_, lbl)| *lbl);
+                egui::ComboBox::from_id_salt("settings_stream_twitch_addon")
+                    .selected_text(addon_label)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for &(val, label) in TWITCH_ADDONS {
+                            ui.selectable_value(
+                                &mut profile.stream.twitch_addon,
+                                val.to_owned(),
+                                label,
+                            );
+                        }
+                    });
+                ui.end_row();
+            });
 
         if let Some(svc) = registry.find(&profile.stream.service) {
             ui.add_space(4.0);
@@ -587,10 +1257,78 @@ fn render_stream_tab(
             );
         }
     });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Multitrack Video (Enhanced Broadcasting)", |ui| {
+        ui.checkbox(
+            &mut profile.stream.multitrack_video_enabled,
+            "Enable Enhanced Broadcasting",
+        );
+        ui.add_enabled_ui(profile.stream.multitrack_video_enabled, |ui| {
+            egui::Grid::new("settings_stream_multitrack_grid")
+                .num_columns(2)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Maximum Streaming Bandwidth:");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut profile.stream.multitrack_max_bitrate_auto, "Auto");
+                        ui.add_enabled(
+                            !profile.stream.multitrack_max_bitrate_auto,
+                            egui::DragValue::new(&mut profile.stream.multitrack_max_bitrate_kbps)
+                                .speed(250)
+                                .range(1_000..=100_000)
+                                .suffix(" Kbps"),
+                        );
+                    });
+                    ui.end_row();
+
+                    ui.label("Maximum Video Tracks:");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut profile.stream.multitrack_max_tracks_auto, "Auto");
+                        ui.add_enabled(
+                            !profile.stream.multitrack_max_tracks_auto,
+                            egui::DragValue::new(&mut profile.stream.multitrack_max_tracks)
+                                .speed(1)
+                                .range(1..=10),
+                        );
+                    });
+                    ui.end_row();
+                });
+        });
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "WHIP Simulcast", |ui| {
+        egui::Grid::new("settings_stream_whip_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Simulcast Layers:");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut profile.stream.whip_simulcast_layers)
+                            .speed(1)
+                            .range(1..=4),
+                    );
+                    ui.label(
+                        RichText::new("(1 = single layer, 2-4 = multi-layer WebRTC simulcast)")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                });
+                ui.end_row();
+            });
+    });
 }
 
-/// Tab 4: Output settings (Simple and Advanced modes).
-fn render_output_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
+/// Tab 4: Output settings (Simple mode and 4-sub-tab Advanced mode).
+fn render_output_tab(
+    ui: &mut egui::Ui,
+    profile: &mut ProfileConfig,
+    adv_tab: &mut AdvancedOutputTab,
+) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("Output Mode:").strong());
         egui::ComboBox::from_id_salt("settings_output_mode")
@@ -607,280 +1345,891 @@ fn render_output_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
     ui.add_space(8.0);
 
     match profile.output_mode {
-        OutputMode::Simple => {
-            section_card(ui, "Streaming", |ui| {
-                egui::Grid::new("settings_simple_stream_grid")
-                    .num_columns(2)
-                    .spacing([14.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Video Bitrate:");
-                        ui.add(
-                            egui::DragValue::new(&mut profile.simple_output.video_bitrate_kbps)
-                                .speed(50)
-                                .range(500..=100_000)
-                                .suffix(" Kbps"),
-                        );
-                        ui.end_row();
+        OutputMode::Simple => render_simple_output(ui, profile),
+        OutputMode::Advanced => render_advanced_output(ui, profile, adv_tab),
+    }
+}
 
-                        ui.label("Audio Bitrate:");
-                        egui::ComboBox::from_id_salt("settings_simple_audio_bitrate")
-                            .selected_text(format!(
-                                "{} Kbps",
-                                profile.simple_output.audio_bitrate_kbps
-                            ))
-                            .show_ui(ui, |ui| {
-                                for &br in AUDIO_BITRATES_KBPS {
-                                    ui.selectable_value(
-                                        &mut profile.simple_output.audio_bitrate_kbps,
-                                        br,
-                                        format!("{br} Kbps"),
-                                    );
-                                }
-                            });
-                        ui.end_row();
+/// Renders Simple-mode Output settings (Streaming, Recording, Replay Buffer).
+fn render_simple_output(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
+    section_card(ui, "Streaming", |ui| {
+        egui::Grid::new("settings_simple_stream_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Video Bitrate:");
+                ui.add(
+                    egui::DragValue::new(&mut profile.simple_output.video_bitrate_kbps)
+                        .speed(50)
+                        .range(500..=100_000)
+                        .suffix(" Kbps"),
+                );
+                ui.end_row();
 
-                        ui.label("Encoder Preset:");
-                        egui::ComboBox::from_id_salt("settings_simple_encoder_preset")
-                            .selected_text(&profile.simple_output.encoder_preset)
-                            .show_ui(ui, |ui| {
-                                for &preset in ENCODER_PRESETS {
-                                    ui.selectable_value(
-                                        &mut profile.simple_output.encoder_preset,
-                                        preset.to_owned(),
-                                        preset,
-                                    );
-                                }
-                            });
-                        ui.end_row();
+                ui.label("Video Encoder:");
+                let venc_label = SIMPLE_VIDEO_ENCODERS
+                    .iter()
+                    .find(|(id, _)| *id == profile.simple_output.video_encoder)
+                    .map_or(profile.simple_output.video_encoder.as_str(), |(_, l)| *l);
+                egui::ComboBox::from_id_salt("settings_simple_video_encoder")
+                    .selected_text(venc_label)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for &(id, label) in SIMPLE_VIDEO_ENCODERS {
+                            ui.selectable_value(
+                                &mut profile.simple_output.video_encoder,
+                                id.to_owned(),
+                                label,
+                            );
+                        }
                     });
+                ui.end_row();
+
+                ui.label("Audio Bitrate:");
+                egui::ComboBox::from_id_salt("settings_simple_audio_bitrate")
+                    .selected_text(format!("{} Kbps", profile.simple_output.audio_bitrate_kbps))
+                    .show_ui(ui, |ui| {
+                        for &br in AUDIO_BITRATES_KBPS {
+                            ui.selectable_value(
+                                &mut profile.simple_output.audio_bitrate_kbps,
+                                br,
+                                format!("{br} Kbps"),
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Audio Encoder:");
+                let aenc_label = SIMPLE_AUDIO_ENCODERS
+                    .iter()
+                    .find(|(id, _)| *id == profile.simple_output.audio_encoder)
+                    .map_or(profile.simple_output.audio_encoder.as_str(), |(_, l)| *l);
+                egui::ComboBox::from_id_salt("settings_simple_audio_encoder")
+                    .selected_text(aenc_label)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for &(id, label) in SIMPLE_AUDIO_ENCODERS {
+                            ui.selectable_value(
+                                &mut profile.simple_output.audio_encoder,
+                                id.to_owned(),
+                                label,
+                            );
+                        }
+                    });
+                ui.end_row();
             });
 
-            ui.add_space(8.0);
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut profile.simple_output.use_advanced_encoder,
+            "Enable Advanced Encoder Settings",
+        );
 
-            section_card(ui, "Recording", |ui| {
-                egui::Grid::new("settings_simple_rec_grid")
+        ui.add_enabled_ui(profile.simple_output.use_advanced_encoder, |ui| {
+            egui::Grid::new("settings_simple_adv_enc_grid")
+                .num_columns(2)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Encoder Preset:");
+                    egui::ComboBox::from_id_salt("settings_simple_encoder_preset")
+                        .selected_text(&profile.simple_output.encoder_preset)
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for &preset in ENCODER_PRESETS {
+                                ui.selectable_value(
+                                    &mut profile.simple_output.encoder_preset,
+                                    preset.to_owned(),
+                                    preset,
+                                );
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Custom Encoder Settings:");
+                    ui.add(
+                        egui::TextEdit::singleline(
+                            &mut profile.simple_output.custom_encoder_settings,
+                        )
+                        .desired_width(260.0)
+                        .hint_text("e.g. bframes=2 keyint=120"),
+                    );
+                    ui.end_row();
+                });
+        });
+
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut profile.simple_output.vod_track_enabled,
+            "Enable Twitch VOD Track (Track 2)",
+        );
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Recording", |ui| {
+        egui::Grid::new("settings_simple_rec_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Recording Path:");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut profile.simple_output.recording_path)
+                            .desired_width(260.0)
+                            .hint_text("Default recordings directory"),
+                    );
+                    if ui.button("Browse...").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            profile.simple_output.recording_path = dir.display().to_string();
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label("");
+                ui.checkbox(
+                    &mut profile.simple_output.filename_without_space,
+                    "Generate File Name without Space",
+                );
+                ui.end_row();
+
+                ui.label("Recording Quality:");
+                egui::ComboBox::from_id_salt("settings_simple_rec_quality")
+                    .selected_text(&profile.simple_output.recording_quality)
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        for &q in SIMPLE_REC_QUALITIES {
+                            ui.selectable_value(
+                                &mut profile.simple_output.recording_quality,
+                                q.to_owned(),
+                                q,
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Recording Format:");
+                egui::ComboBox::from_id_salt("settings_simple_rec_format")
+                    .selected_text(recording_format_label(
+                        &profile.simple_output.recording_format,
+                    ))
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        for &(id, label) in RECORDING_FORMATS {
+                            ui.selectable_value(
+                                &mut profile.simple_output.recording_format,
+                                id.to_owned(),
+                                label,
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Video Encoder:");
+                let rec_venc_label = if profile.simple_output.rec_encoder == "Same as stream" {
+                    "Same as stream"
+                } else {
+                    SIMPLE_VIDEO_ENCODERS
+                        .iter()
+                        .find(|(id, _)| *id == profile.simple_output.rec_encoder)
+                        .map_or(profile.simple_output.rec_encoder.as_str(), |(_, l)| *l)
+                };
+                egui::ComboBox::from_id_salt("settings_simple_rec_encoder")
+                    .selected_text(rec_venc_label)
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut profile.simple_output.rec_encoder,
+                            "Same as stream".to_owned(),
+                            "Same as stream",
+                        );
+                        for &(id, label) in SIMPLE_VIDEO_ENCODERS {
+                            ui.selectable_value(
+                                &mut profile.simple_output.rec_encoder,
+                                id.to_owned(),
+                                label,
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Audio Encoder:");
+                let rec_aenc_label = SIMPLE_AUDIO_ENCODERS
+                    .iter()
+                    .find(|(id, _)| *id == profile.simple_output.rec_audio_encoder)
+                    .map_or(
+                        profile.simple_output.rec_audio_encoder.as_str(),
+                        |(_, l)| *l,
+                    );
+                egui::ComboBox::from_id_salt("settings_simple_rec_audio_encoder")
+                    .selected_text(rec_aenc_label)
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        for &(id, label) in SIMPLE_AUDIO_ENCODERS {
+                            ui.selectable_value(
+                                &mut profile.simple_output.rec_audio_encoder,
+                                id.to_owned(),
+                                label,
+                            );
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Audio Tracks:");
+                render_track_bitmask_checkboxes(ui, &mut profile.simple_output.rec_tracks_mask);
+                ui.end_row();
+
+                ui.label("Custom Muxer Settings:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut profile.simple_output.custom_muxer_settings)
+                        .desired_width(280.0)
+                        .hint_text("e.g. movflags=faststart"),
+                );
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Replay Buffer", |ui| {
+        ui.checkbox(
+            &mut profile.simple_output.replay_buffer_enabled,
+            "Enable Replay Buffer",
+        );
+        ui.add_enabled_ui(profile.simple_output.replay_buffer_enabled, |ui| {
+            egui::Grid::new("settings_simple_replay_grid")
+                .num_columns(2)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Maximum Replay Time:");
+                    ui.add(
+                        egui::DragValue::new(&mut profile.simple_output.replay_buffer_secs)
+                            .speed(1)
+                            .range(5..=3600)
+                            .suffix(" s"),
+                    );
+                    ui.end_row();
+
+                    ui.label("Maximum Memory:");
+                    ui.add(
+                        egui::DragValue::new(&mut profile.simple_output.replay_buffer_max_mb)
+                            .speed(16)
+                            .range(64..=8192)
+                            .suffix(" MB"),
+                    );
+                    ui.end_row();
+
+                    ui.label("Filename Prefix:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut profile.simple_output.replay_buffer_prefix)
+                            .desired_width(200.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Filename Suffix:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut profile.simple_output.replay_buffer_suffix)
+                            .desired_width(200.0),
+                    );
+                    ui.end_row();
+                });
+        });
+    });
+}
+
+/// Renders Advanced-mode Output settings with the 4-sub-tab bar (`Streaming` | `Recording` | `Audio` | `Replay Buffer`).
+fn render_advanced_output(
+    ui: &mut egui::Ui,
+    profile: &mut ProfileConfig,
+    adv_tab: &mut AdvancedOutputTab,
+) {
+    ui.horizontal(|ui| {
+        for &tab in &AdvancedOutputTab::ALL {
+            let selected = *adv_tab == tab;
+            let mut btn = egui::Button::selectable(selected, RichText::new(tab.label()).strong());
+            if selected {
+                btn = btn.fill(PRIMARY);
+            }
+            if ui.add(btn).clicked() {
+                *adv_tab = tab;
+            }
+        }
+    });
+    ui.separator();
+    ui.add_space(6.0);
+
+    match *adv_tab {
+        AdvancedOutputTab::Streaming => render_advanced_streaming_subtab(ui, profile),
+        AdvancedOutputTab::Recording => render_advanced_recording_subtab(ui, profile),
+        AdvancedOutputTab::Audio => render_advanced_audio_subtab(ui, profile),
+        AdvancedOutputTab::ReplayBuffer => render_advanced_replay_subtab(ui, profile),
+    }
+}
+
+/// Advanced Output Sub-tab 1: Streaming.
+fn render_advanced_streaming_subtab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
+    let adv = &mut profile.advanced_output;
+
+    section_card(ui, "Streaming Settings", |ui| {
+        egui::Grid::new("settings_adv_stream_top_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Audio Track:");
+                ui.horizontal(|ui| {
+                    for track in 1u8..=6 {
+                        ui.radio_value(&mut adv.stream_track, track, format!("{track}"));
+                    }
+                });
+                ui.end_row();
+
+                ui.checkbox(&mut adv.vod_track_enabled, "Twitch VOD Track:");
+                ui.add_enabled_ui(adv.vod_track_enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        for track in 1u8..=6 {
+                            ui.radio_value(&mut adv.vod_track, track, format!("{track}"));
+                        }
+                    });
+                });
+                ui.end_row();
+
+                ui.label("Video Encoder:");
+                let venc_label = ADV_VIDEO_ENCODERS
+                    .iter()
+                    .find(|(id, _)| *id == adv.video_encoder)
+                    .map_or(adv.video_encoder.as_str(), |(_, l)| *l);
+                egui::ComboBox::from_id_salt("settings_adv_stream_venc")
+                    .selected_text(venc_label)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for &(id, label) in ADV_VIDEO_ENCODERS {
+                            ui.selectable_value(&mut adv.video_encoder, id.to_owned(), label);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Audio Encoder:");
+                let aenc_label = ADV_AUDIO_ENCODERS
+                    .iter()
+                    .find(|(id, _)| *id == adv.audio_encoder)
+                    .map_or(adv.audio_encoder.as_str(), |(_, l)| *l);
+                egui::ComboBox::from_id_salt("settings_adv_stream_aenc")
+                    .selected_text(aenc_label)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for &(id, label) in ADV_AUDIO_ENCODERS {
+                            ui.selectable_value(&mut adv.audio_encoder, id.to_owned(), label);
+                        }
+                    });
+                ui.end_row();
+
+                ui.checkbox(&mut adv.rescale_enabled, "Rescale Output:");
+                ui.add_enabled_ui(adv.rescale_enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        let filters = [
+                            (ScaleType::Bilinear, "Bilinear"),
+                            (ScaleType::Bicubic, "Bicubic"),
+                            (ScaleType::Lanczos, "Lanczos"),
+                            (ScaleType::Area, "Area"),
+                        ];
+                        let flt_lbl = filters
+                            .iter()
+                            .find(|(st, _)| *st == adv.rescale_filter)
+                            .map_or("Bicubic", |(_, l)| *l);
+                        egui::ComboBox::from_id_salt("settings_adv_stream_rescale_filter")
+                            .selected_text(flt_lbl)
+                            .width(100.0)
+                            .show_ui(ui, |ui| {
+                                for (st, lbl) in filters {
+                                    ui.selectable_value(&mut adv.rescale_filter, st, lbl);
+                                }
+                            });
+                        ui.label("W:");
+                        ui.add(
+                            egui::DragValue::new(&mut adv.rescale_width)
+                                .speed(8)
+                                .range(64..=7680),
+                        );
+                        ui.label("H:");
+                        ui.add(
+                            egui::DragValue::new(&mut adv.rescale_height)
+                                .speed(8)
+                                .range(64..=4320),
+                        );
+                    });
+                });
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Encoder Settings", |ui| {
+        egui::Grid::new("settings_adv_stream_enc_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Rate Control:");
+                egui::ComboBox::from_id_salt("settings_adv_stream_rc")
+                    .selected_text(&adv.rate_control)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for &rc in RATE_CONTROL_MODES {
+                            ui.selectable_value(&mut adv.rate_control, rc.to_owned(), rc);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Bitrate:");
+                ui.add(
+                    egui::DragValue::new(&mut adv.bitrate_kbps)
+                        .speed(50)
+                        .range(500..=100_000)
+                        .suffix(" Kbps"),
+                );
+                ui.end_row();
+
+                ui.checkbox(&mut adv.use_custom_bufsize, "Use Custom Buffer Size:");
+                ui.add_enabled(
+                    adv.use_custom_bufsize,
+                    egui::DragValue::new(&mut adv.bufsize_kbps)
+                        .speed(50)
+                        .range(500..=100_000)
+                        .suffix(" Kbps"),
+                );
+                ui.end_row();
+
+                ui.label("Keyframe Interval (0=auto):");
+                ui.add(
+                    egui::DragValue::new(&mut adv.keyint_sec)
+                        .speed(1)
+                        .range(0..=60)
+                        .suffix(" s"),
+                );
+                ui.end_row();
+
+                ui.label("CPU Usage Preset:");
+                egui::ComboBox::from_id_salt("settings_adv_stream_preset")
+                    .selected_text(&adv.preset)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for &preset in ENCODER_PRESETS {
+                            ui.selectable_value(&mut adv.preset, preset.to_owned(), preset);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Profile:");
+                egui::ComboBox::from_id_salt("settings_adv_stream_profile")
+                    .selected_text(&adv.profile)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for &prof in VIDEO_PROFILES {
+                            ui.selectable_value(&mut adv.profile, prof.to_owned(), prof);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Tune:");
+                egui::ComboBox::from_id_salt("settings_adv_stream_tune")
+                    .selected_text(&adv.tune)
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for &tune in VIDEO_TUNES {
+                            ui.selectable_value(&mut adv.tune, tune.to_owned(), tune);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("x264 Options (separated by space):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut adv.custom_x264_opts)
+                        .desired_width(280.0)
+                        .hint_text("e.g. rc-lookahead=20"),
+                );
+                ui.end_row();
+            });
+    });
+}
+
+/// Advanced Output Sub-tab 2: Recording (Standard and Custom Output FFmpeg).
+fn render_advanced_recording_subtab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
+    let adv = &mut profile.advanced_output;
+
+    ui.horizontal(|ui| {
+        ui.label("Type:");
+        egui::ComboBox::from_id_salt("settings_adv_rec_type")
+            .selected_text(match adv.rec_type {
+                AdvancedRecType::Standard => "Standard",
+                AdvancedRecType::CustomFfmpeg => "Custom Output (FFmpeg)",
+            })
+            .width(220.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut adv.rec_type, AdvancedRecType::Standard, "Standard");
+                ui.selectable_value(
+                    &mut adv.rec_type,
+                    AdvancedRecType::CustomFfmpeg,
+                    "Custom Output (FFmpeg)",
+                );
+            });
+    });
+
+    ui.add_space(6.0);
+
+    match adv.rec_type {
+        AdvancedRecType::Standard => {
+            section_card(ui, "Recording Settings", |ui| {
+                egui::Grid::new("settings_adv_rec_std_grid")
                     .num_columns(2)
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
                         ui.label("Recording Path:");
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut profile.simple_output.recording_path,
-                                )
-                                .desired_width(240.0)
-                                .hint_text("Default recordings directory"),
+                                egui::TextEdit::singleline(&mut adv.record_path)
+                                    .desired_width(250.0)
+                                    .hint_text("Default recordings directory"),
                             );
                             if ui.button("Browse...").clicked() {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                    profile.simple_output.recording_path =
-                                        dir.display().to_string();
+                                    adv.record_path = dir.display().to_string();
                                 }
                             }
                         });
                         ui.end_row();
 
+                        ui.label("");
+                        ui.checkbox(
+                            &mut adv.filename_without_space,
+                            "Generate File Name without Space",
+                        );
+                        ui.end_row();
+
                         ui.label("Recording Format:");
-                        egui::ComboBox::from_id_salt("settings_simple_rec_format")
-                            .selected_text(recording_format_label(
-                                &profile.simple_output.recording_format,
-                            ))
-                            .width(240.0)
+                        egui::ComboBox::from_id_salt("settings_adv_rec_format")
+                            .selected_text(recording_format_label(&adv.record_format))
+                            .width(260.0)
                             .show_ui(ui, |ui| {
-                                for &(id, label) in RECORDING_FORMATS {
+                                for &(id, label) in ADVANCED_RECORDING_FORMATS {
                                     ui.selectable_value(
-                                        &mut profile.simple_output.recording_format,
+                                        &mut adv.record_format,
                                         id.to_owned(),
                                         label,
                                     );
                                 }
                             });
                         ui.end_row();
+
+                        ui.label("Audio Track:");
+                        render_track_bitmask_checkboxes(ui, &mut adv.record_tracks_mask);
+                        ui.end_row();
+
+                        ui.label("Video Encoder:");
+                        let rec_venc_label = if adv.rec_video_encoder == "Use stream encoder" {
+                            "Use stream encoder"
+                        } else {
+                            ADV_VIDEO_ENCODERS
+                                .iter()
+                                .find(|(id, _)| *id == adv.rec_video_encoder)
+                                .map_or(adv.rec_video_encoder.as_str(), |(_, l)| *l)
+                        };
+                        egui::ComboBox::from_id_salt("settings_adv_rec_venc")
+                            .selected_text(rec_venc_label)
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut adv.rec_video_encoder,
+                                    "Use stream encoder".to_owned(),
+                                    "Use stream encoder",
+                                );
+                                for &(id, label) in ADV_VIDEO_ENCODERS {
+                                    ui.selectable_value(
+                                        &mut adv.rec_video_encoder,
+                                        id.to_owned(),
+                                        label,
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Audio Encoder:");
+                        let rec_aenc_label = ADV_AUDIO_ENCODERS
+                            .iter()
+                            .find(|(id, _)| *id == adv.rec_audio_encoder)
+                            .map_or(adv.rec_audio_encoder.as_str(), |(_, l)| *l);
+                        egui::ComboBox::from_id_salt("settings_adv_rec_aenc")
+                            .selected_text(rec_aenc_label)
+                            .width(260.0)
+                            .show_ui(ui, |ui| {
+                                for &(id, label) in ADV_AUDIO_ENCODERS {
+                                    ui.selectable_value(
+                                        &mut adv.rec_audio_encoder,
+                                        id.to_owned(),
+                                        label,
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.checkbox(&mut adv.rec_rescale_enabled, "Rescale Output:");
+                        ui.add_enabled_ui(adv.rec_rescale_enabled, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("W:");
+                                ui.add(
+                                    egui::DragValue::new(&mut adv.rec_rescale_width)
+                                        .speed(8)
+                                        .range(64..=7680),
+                                );
+                                ui.label("H:");
+                                ui.add(
+                                    egui::DragValue::new(&mut adv.rec_rescale_height)
+                                        .speed(8)
+                                        .range(64..=4320),
+                                );
+                            });
+                        });
+                        ui.end_row();
+
+                        ui.label("Custom Muxer Settings:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut adv.custom_muxer_settings)
+                                .desired_width(260.0)
+                                .hint_text("e.g. movflags=faststart"),
+                        );
+                        ui.end_row();
                     });
             });
 
             ui.add_space(8.0);
 
-            section_card(ui, "Replay Buffer", |ui| {
-                ui.checkbox(
-                    &mut profile.simple_output.replay_buffer_enabled,
-                    "Enable Replay Buffer",
-                );
-                ui.add_enabled_ui(profile.simple_output.replay_buffer_enabled, |ui| {
-                    egui::Grid::new("settings_replay_grid")
+            section_card(ui, "Automatic File Splitting", |ui| {
+                ui.checkbox(&mut adv.split_enabled, "Enable Automatic File Splitting");
+                ui.add_enabled_ui(adv.split_enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut adv.split_mode, SplitFileMode::Time, "Split by time");
+                        ui.radio_value(&mut adv.split_mode, SplitFileMode::Size, "Split by size");
+                        ui.radio_value(
+                            &mut adv.split_mode,
+                            SplitFileMode::Manual,
+                            "Split manually only",
+                        );
+                    });
+
+                    ui.add_space(4.0);
+                    match adv.split_mode {
+                        SplitFileMode::Time => {
+                            let secs = adv.split_time_secs.get_or_insert(900);
+                            ui.horizontal(|ui| {
+                                ui.label("Split Time:");
+                                ui.add(
+                                    egui::DragValue::new(secs)
+                                        .speed(10)
+                                        .range(10..=86_400)
+                                        .suffix(" s"),
+                                );
+                            });
+                        }
+                        SplitFileMode::Size => {
+                            let mb = adv.split_size_mb.get_or_insert(2048);
+                            ui.horizontal(|ui| {
+                                ui.label("Split Size:");
+                                ui.add(
+                                    egui::DragValue::new(mb)
+                                        .speed(64)
+                                        .range(16..=1_048_576)
+                                        .suffix(" MB"),
+                                );
+                            });
+                        }
+                        SplitFileMode::Manual => {
+                            ui.label(
+                                RichText::new(
+                                    "Recording splits only when triggered manually via hotkey or Controls.",
+                                )
+                                .small()
+                                .color(TEXT_MUTED),
+                            );
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+
+            let uses_own_encoder = adv.rec_video_encoder != "Use stream encoder";
+            section_card(ui, "Encoder Settings", |ui| {
+                if !uses_own_encoder {
+                    ui.label(
+                        RichText::new("Using the Streaming tab video encoder configuration.")
+                            .small()
+                            .color(TEXT_MUTED),
+                    );
+                }
+                ui.add_enabled_ui(uses_own_encoder, |ui| {
+                    egui::Grid::new("settings_adv_rec_enc_grid")
                         .num_columns(2)
                         .spacing([14.0, 6.0])
                         .show(ui, |ui| {
-                            ui.label("Maximum Replay Time:");
+                            ui.label("Rate Control:");
+                            egui::ComboBox::from_id_salt("settings_adv_rec_rc")
+                                .selected_text(&adv.rec_rate_control)
+                                .width(180.0)
+                                .show_ui(ui, |ui| {
+                                    for &rc in RATE_CONTROL_MODES {
+                                        ui.selectable_value(
+                                            &mut adv.rec_rate_control,
+                                            rc.to_owned(),
+                                            rc,
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            if adv.rec_rate_control == "CQP" || adv.rec_rate_control == "CRF" {
+                                ui.label("CQ / CRF Level:");
+                                ui.add(
+                                    egui::DragValue::new(&mut adv.rec_cq_level)
+                                        .speed(1)
+                                        .range(0..=51),
+                                );
+                            } else {
+                                ui.label("Bitrate:");
+                                ui.add(
+                                    egui::DragValue::new(&mut adv.rec_bitrate_kbps)
+                                        .speed(100)
+                                        .range(500..=200_000)
+                                        .suffix(" Kbps"),
+                                );
+                            }
+                            ui.end_row();
+
+                            ui.label("Keyframe Interval (0=auto):");
                             ui.add(
-                                egui::DragValue::new(&mut profile.simple_output.replay_buffer_secs)
+                                egui::DragValue::new(&mut adv.rec_keyint_sec)
                                     .speed(1)
-                                    .range(5..=3600)
+                                    .range(0..=60)
                                     .suffix(" s"),
                             );
                             ui.end_row();
 
-                            ui.label("Maximum Memory:");
+                            ui.label("Preset:");
+                            egui::ComboBox::from_id_salt("settings_adv_rec_preset")
+                                .selected_text(&adv.rec_preset)
+                                .width(180.0)
+                                .show_ui(ui, |ui| {
+                                    for &preset in ENCODER_PRESETS {
+                                        ui.selectable_value(
+                                            &mut adv.rec_preset,
+                                            preset.to_owned(),
+                                            preset,
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Profile:");
+                            egui::ComboBox::from_id_salt("settings_adv_rec_profile")
+                                .selected_text(&adv.rec_profile)
+                                .width(180.0)
+                                .show_ui(ui, |ui| {
+                                    for &prof in VIDEO_PROFILES {
+                                        ui.selectable_value(
+                                            &mut adv.rec_profile,
+                                            prof.to_owned(),
+                                            prof,
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Tune:");
+                            egui::ComboBox::from_id_salt("settings_adv_rec_tune")
+                                .selected_text(&adv.rec_tune)
+                                .width(180.0)
+                                .show_ui(ui, |ui| {
+                                    for &tune in VIDEO_TUNES {
+                                        ui.selectable_value(
+                                            &mut adv.rec_tune,
+                                            tune.to_owned(),
+                                            tune,
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+
+                            ui.label("Custom Encoder Options:");
                             ui.add(
-                                egui::DragValue::new(
-                                    &mut profile.simple_output.replay_buffer_max_mb,
-                                )
-                                .speed(16)
-                                .range(64..=8192)
-                                .suffix(" MB"),
+                                egui::TextEdit::singleline(&mut adv.rec_custom_opts)
+                                    .desired_width(260.0),
                             );
                             ui.end_row();
                         });
                 });
             });
         }
-        OutputMode::Advanced => {
-            section_card(ui, "Track Routing", |ui| {
-                egui::Grid::new("settings_adv_tracks_grid")
+        AdvancedRecType::CustomFfmpeg => {
+            section_card(ui, "Custom Output (FFmpeg)", |ui| {
+                egui::Grid::new("settings_adv_ffmpeg_grid")
                     .num_columns(2)
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("Stream Audio Track:");
-                        ui.horizontal(|ui| {
-                            for track in 1u8..=6 {
-                                ui.radio_value(
-                                    &mut profile.advanced_output.stream_track,
-                                    track,
-                                    format!("{track}"),
-                                );
-                            }
-                        });
-                        ui.end_row();
-
-                        ui.label("Recording Audio Tracks:");
-                        ui.horizontal(|ui| {
-                            for idx in 0..6usize {
-                                let mut enabled =
-                                    (profile.advanced_output.record_tracks_mask & (1 << idx)) != 0;
-                                if ui.checkbox(&mut enabled, format!("{}", idx + 1)).changed() {
-                                    profile.advanced_output.record_tracks_mask = set_track_bit(
-                                        profile.advanced_output.record_tracks_mask,
-                                        idx,
-                                        enabled,
-                                    );
-                                }
-                            }
-                        });
-                        ui.end_row();
-                    });
-            });
-
-            ui.add_space(8.0);
-
-            section_card(ui, "Per-Track Audio Bitrates & Names", |ui| {
-                egui::Grid::new("settings_adv_per_track_grid")
-                    .num_columns(3)
-                    .striped(true)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.strong("Track");
-                        ui.strong("Audio Bitrate");
-                        ui.strong("Track Name");
-                        ui.end_row();
-
-                        for idx in 0..6usize {
-                            ui.label(format!("Track {}", idx + 1));
-                            egui::ComboBox::from_id_salt(format!("adv_track_bitrate_{idx}"))
-                                .selected_text(format!(
-                                    "{} Kbps",
-                                    profile.advanced_output.track_bitrates[idx]
-                                ))
-                                .show_ui(ui, |ui| {
-                                    for &br in AUDIO_BITRATES_KBPS {
-                                        ui.selectable_value(
-                                            &mut profile.advanced_output.track_bitrates[idx],
-                                            br,
-                                            format!("{br} Kbps"),
-                                        );
-                                    }
-                                });
-                            ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut profile.advanced_output.track_names[idx],
-                                )
-                                .desired_width(180.0),
-                            );
-                            ui.end_row();
-                        }
-                    });
-            });
-
-            ui.add_space(8.0);
-
-            section_card(ui, "Recording & Automatic File Splitting", |ui| {
-                egui::Grid::new("settings_adv_rec_grid")
-                    .num_columns(2)
-                    .spacing([14.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Recording Path:");
+                        ui.label("File Path or URL:");
                         ui.horizontal(|ui| {
                             ui.add(
-                                egui::TextEdit::singleline(
-                                    &mut profile.advanced_output.record_path,
-                                )
-                                .desired_width(220.0),
+                                egui::TextEdit::singleline(&mut adv.ffmpeg_url)
+                                    .desired_width(260.0)
+                                    .hint_text("Output folder or udp:// / rtmp:// URL"),
                             );
                             if ui.button("Browse...").clicked() {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                    profile.advanced_output.record_path = dir.display().to_string();
+                                    adv.ffmpeg_url = dir.display().to_string();
                                 }
                             }
                         });
                         ui.end_row();
 
-                        ui.label("Recording Format:");
-                        egui::ComboBox::from_id_salt("settings_adv_rec_format")
-                            .selected_text(recording_format_label(
-                                &profile.advanced_output.record_format,
-                            ))
+                        ui.label("Container Format:");
+                        egui::ComboBox::from_id_salt("settings_adv_ffmpeg_format")
+                            .selected_text(&adv.ffmpeg_format)
+                            .width(180.0)
                             .show_ui(ui, |ui| {
-                                for &(id, label) in RECORDING_FORMATS {
+                                for &fmt in FFMPEG_FORMATS {
                                     ui.selectable_value(
-                                        &mut profile.advanced_output.record_format,
-                                        id.to_owned(),
-                                        label,
+                                        &mut adv.ffmpeg_format,
+                                        fmt.to_owned(),
+                                        fmt,
                                     );
                                 }
                             });
                         ui.end_row();
 
-                        let mut split_time_on = profile.advanced_output.split_time_secs.is_some();
-                        if ui.checkbox(&mut split_time_on, "Split by time:").changed() {
-                            profile.advanced_output.split_time_secs =
-                                if split_time_on { Some(900) } else { None };
-                        }
-                        if let Some(secs) = &mut profile.advanced_output.split_time_secs {
-                            ui.add(
-                                egui::DragValue::new(secs)
-                                    .speed(10)
-                                    .range(10..=86_400)
-                                    .suffix(" s"),
-                            );
-                        } else {
-                            ui.label(RichText::new("Disabled").color(TEXT_MUTED));
-                        }
+                        ui.label("Muxer Settings (if any):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut adv.custom_muxer_settings)
+                                .desired_width(260.0),
+                        );
                         ui.end_row();
 
-                        let mut split_size_on = profile.advanced_output.split_size_mb.is_some();
-                        if ui.checkbox(&mut split_size_on, "Split by size:").changed() {
-                            profile.advanced_output.split_size_mb =
-                                if split_size_on { Some(2048) } else { None };
-                        }
-                        if let Some(mb) = &mut profile.advanced_output.split_size_mb {
-                            ui.add(
-                                egui::DragValue::new(mb)
-                                    .speed(64)
-                                    .range(16..=1_048_576)
-                                    .suffix(" MB"),
-                            );
-                        } else {
-                            ui.label(RichText::new("Disabled").color(TEXT_MUTED));
-                        }
+                        ui.label("Video Bitrate:");
+                        ui.add(
+                            egui::DragValue::new(&mut adv.ffmpeg_video_bitrate_kbps)
+                                .speed(100)
+                                .range(500..=200_000)
+                                .suffix(" Kbps"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Audio Bitrate:");
+                        ui.add(
+                            egui::DragValue::new(&mut adv.ffmpeg_audio_bitrate_kbps)
+                                .speed(16)
+                                .range(32..=512)
+                                .suffix(" Kbps"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Audio Tracks:");
+                        render_track_bitmask_checkboxes(ui, &mut adv.record_tracks_mask);
                         ui.end_row();
                     });
             });
@@ -888,27 +2237,187 @@ fn render_output_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
     }
 }
 
-/// Tab 5: Global Audio settings.
-fn render_audio_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
-    section_card(ui, "General Audio", |ui| {
+/// Advanced Output Sub-tab 3: Audio (6 tracks with bitrate and custom track name).
+fn render_advanced_audio_subtab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
+    section_card(ui, "Per-Track Audio Bitrates & Names", |ui| {
+        egui::Grid::new("settings_adv_per_track_grid")
+            .num_columns(3)
+            .striped(true)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.strong("Track");
+                ui.strong("Audio Bitrate");
+                ui.strong("Track Name");
+                ui.end_row();
+
+                for idx in 0..6usize {
+                    ui.label(format!("Track {}", idx + 1));
+                    egui::ComboBox::from_id_salt(format!("adv_track_bitrate_{idx}"))
+                        .selected_text(format!(
+                            "{} Kbps",
+                            profile.advanced_output.track_bitrates[idx]
+                        ))
+                        .show_ui(ui, |ui| {
+                            for &br in AUDIO_BITRATES_KBPS {
+                                ui.selectable_value(
+                                    &mut profile.advanced_output.track_bitrates[idx],
+                                    br,
+                                    format!("{br} Kbps"),
+                                );
+                            }
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut profile.advanced_output.track_names[idx])
+                            .desired_width(220.0),
+                    );
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+/// Advanced Output Sub-tab 4: Replay Buffer.
+fn render_advanced_replay_subtab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
+    let adv = &mut profile.advanced_output;
+    section_card(ui, "Replay Buffer", |ui| {
+        ui.checkbox(&mut adv.replay_buffer_enabled, "Enable Replay Buffer");
+        ui.add_enabled_ui(adv.replay_buffer_enabled, |ui| {
+            egui::Grid::new("settings_adv_replay_grid")
+                .num_columns(2)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Maximum Replay Time:");
+                    ui.add(
+                        egui::DragValue::new(&mut adv.replay_buffer_secs)
+                            .speed(1)
+                            .range(5..=3600)
+                            .suffix(" s"),
+                    );
+                    ui.end_row();
+
+                    ui.label("Maximum Memory:");
+                    ui.add(
+                        egui::DragValue::new(&mut adv.replay_buffer_max_mb)
+                            .speed(16)
+                            .range(64..=8192)
+                            .suffix(" MB"),
+                    );
+                    ui.end_row();
+
+                    ui.label("Filename Prefix:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut adv.replay_buffer_prefix)
+                            .desired_width(220.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Filename Suffix:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut adv.replay_buffer_suffix)
+                            .desired_width(220.0),
+                    );
+                    ui.end_row();
+                });
+        });
+    });
+}
+
+/// Renders six inline track checkboxes (`1..=6`) manipulating `mask`.
+fn render_track_bitmask_checkboxes(ui: &mut egui::Ui, mask: &mut u8) {
+    ui.horizontal(|ui| {
+        for idx in 0..6usize {
+            let mut enabled = (*mask & (1 << idx)) != 0;
+            if ui.checkbox(&mut enabled, format!("{}", idx + 1)).changed() {
+                *mask = set_track_bit(*mask, idx, enabled);
+            }
+        }
+    });
+}
+
+/// Helper rendering a global audio device selector preserving any saved/offline custom device ID.
+fn render_audio_device_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    selected_id: &mut String,
+    devices: &[CaptureTarget],
+    allow_disabled: bool,
+) -> Option<String> {
+    let mut selected_display_name: Option<String> = None;
+
+    let current_label: String = if selected_id.eq_ignore_ascii_case("disabled") {
+        "Disabled".to_owned()
+    } else if selected_id.is_empty() || selected_id.eq_ignore_ascii_case("default") {
+        "Default".to_owned()
+    } else if let Some(dev) = devices.iter().find(|d| d.id.as_str() == selected_id) {
+        dev.display_name.clone()
+    } else {
+        format!("{selected_id} (Saved / Offline)")
+    };
+
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(&current_label)
+        .width(300.0)
+        .show_ui(ui, |ui| {
+            if allow_disabled
+                && ui
+                    .selectable_value(selected_id, "disabled".to_owned(), "Disabled")
+                    .changed()
+            {
+                selected_display_name = Some("Disabled".to_owned());
+            }
+            if ui
+                .selectable_value(selected_id, "default".to_owned(), "Default")
+                .changed()
+            {
+                selected_display_name = Some("Default".to_owned());
+            }
+            for dev in devices {
+                if ui
+                    .selectable_value(selected_id, dev.id.as_str().to_owned(), &dev.display_name)
+                    .changed()
+                {
+                    selected_display_name = Some(dev.display_name.clone());
+                }
+            }
+            let is_known = selected_id.is_empty()
+                || selected_id.eq_ignore_ascii_case("default")
+                || selected_id.eq_ignore_ascii_case("disabled")
+                || devices.iter().any(|d| d.id.as_str() == selected_id);
+            if !is_known {
+                let preserved = selected_id.clone();
+                let label = format!("{preserved} (Saved / Offline)");
+                ui.selectable_value(selected_id, preserved, label);
+            }
+        });
+
+    selected_display_name
+}
+
+/// Tab 5: Global Audio settings (General, Global Audio Devices, Meters, Advanced).
+fn render_audio_tab(
+    ui: &mut egui::Ui,
+    profile: &mut ProfileConfig,
+    output_devices: &mut Vec<CaptureTarget>,
+    input_devices: &mut Vec<CaptureTarget>,
+    runtime: &StudioRuntime,
+) {
+    section_card(ui, "General", |ui| {
         egui::Grid::new("settings_audio_grid")
             .num_columns(2)
             .spacing([14.0, 8.0])
             .show(ui, |ui| {
                 ui.label("Sample Rate:");
+                let sr_label = match profile.audio.sample_rate {
+                    44_100 => "44.1 kHz".to_owned(),
+                    48_000 => "48 kHz".to_owned(),
+                    hz => format!("{hz} Hz"),
+                };
                 egui::ComboBox::from_id_salt("settings_audio_sample_rate")
-                    .selected_text(format!("{} Hz", profile.audio.sample_rate))
+                    .selected_text(sr_label)
+                    .width(220.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut profile.audio.sample_rate,
-                            44_100,
-                            "44100 Hz (44.1 kHz)",
-                        );
-                        ui.selectable_value(
-                            &mut profile.audio.sample_rate,
-                            48_000,
-                            "48000 Hz (48 kHz)",
-                        );
+                        ui.selectable_value(&mut profile.audio.sample_rate, 44_100, "44.1 kHz");
+                        ui.selectable_value(&mut profile.audio.sample_rate, 48_000, "48 kHz");
                     });
                 ui.end_row();
 
@@ -924,6 +2433,7 @@ fn render_audio_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                 ];
                 egui::ComboBox::from_id_salt("settings_audio_speakers")
                     .selected_text(profile.audio.speakers.label())
+                    .width(220.0)
                     .show_ui(ui, |ui| {
                         for layout in layouts {
                             ui.selectable_value(
@@ -936,9 +2446,176 @@ fn render_audio_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                 ui.end_row();
             });
     });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Global Audio Devices", |ui| {
+        ui.horizontal(|ui| {
+            if ui.small_button("Refresh Devices").clicked() {
+                *output_devices = runtime.list_capture_targets(CaptureKind::AudioOutput);
+                *input_devices = runtime.list_capture_targets(CaptureKind::AudioInput);
+            }
+            ui.label(
+                RichText::new(format!(
+                    "{} playback, {} capture devices detected",
+                    output_devices.len(),
+                    input_devices.len()
+                ))
+                .small()
+                .color(TEXT_MUTED),
+            );
+        });
+        ui.add_space(4.0);
+
+        let dev_cfg = &mut profile.audio_devices;
+        egui::Grid::new("settings_audio_devices_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Desktop Audio:");
+                render_audio_device_combo(
+                    ui,
+                    "audio_desktop_1",
+                    &mut dev_cfg.desktop_audio_1,
+                    output_devices,
+                    true,
+                );
+                ui.end_row();
+
+                ui.label("Desktop Audio 2:");
+                render_audio_device_combo(
+                    ui,
+                    "audio_desktop_2",
+                    &mut dev_cfg.desktop_audio_2,
+                    output_devices,
+                    true,
+                );
+                ui.end_row();
+
+                ui.label("Mic/Auxiliary Audio:");
+                render_audio_device_combo(
+                    ui,
+                    "audio_mic_1",
+                    &mut dev_cfg.mic_aux_1,
+                    input_devices,
+                    true,
+                );
+                ui.end_row();
+
+                ui.label("Mic/Auxiliary Audio 2:");
+                render_audio_device_combo(
+                    ui,
+                    "audio_mic_2",
+                    &mut dev_cfg.mic_aux_2,
+                    input_devices,
+                    true,
+                );
+                ui.end_row();
+
+                ui.label("Mic/Auxiliary Audio 3:");
+                render_audio_device_combo(
+                    ui,
+                    "audio_mic_3",
+                    &mut dev_cfg.mic_aux_3,
+                    input_devices,
+                    true,
+                );
+                ui.end_row();
+
+                ui.label("Mic/Auxiliary Audio 4:");
+                render_audio_device_combo(
+                    ui,
+                    "audio_mic_4",
+                    &mut dev_cfg.mic_aux_4,
+                    input_devices,
+                    true,
+                );
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Meters", |ui| {
+        let dev_cfg = &mut profile.audio_devices;
+        egui::Grid::new("settings_audio_meters_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Decay Rate:");
+                let decay_opts = [
+                    (MeterDecayRate::Fast, "Fast (23.53 dB/s)"),
+                    (MeterDecayRate::Medium, "Medium (11.76 dB/s)"),
+                    (MeterDecayRate::Slow, "Slow (8.57 dB/s)"),
+                ];
+                let decay_lbl = decay_opts
+                    .iter()
+                    .find(|(r, _)| *r == dev_cfg.meter_decay_rate)
+                    .map_or("Fast (23.53 dB/s)", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("settings_audio_decay_rate")
+                    .selected_text(decay_lbl)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for (rate, label) in decay_opts {
+                            ui.selectable_value(&mut dev_cfg.meter_decay_rate, rate, label);
+                        }
+                    });
+                ui.end_row();
+
+                ui.label("Peak Meter Type:");
+                let peak_opts = [
+                    (PeakMeterType::SamplePeak, "Sample Peak"),
+                    (PeakMeterType::TruePeak, "True Peak (Higher CPU)"),
+                ];
+                let peak_lbl = peak_opts
+                    .iter()
+                    .find(|(p, _)| *p == dev_cfg.peak_meter_type)
+                    .map_or("Sample Peak", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("settings_audio_peak_type")
+                    .selected_text(peak_lbl)
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for (pt, label) in peak_opts {
+                            ui.selectable_value(&mut dev_cfg.peak_meter_type, pt, label);
+                        }
+                    });
+                ui.end_row();
+            });
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Advanced", |ui| {
+        let dev_cfg = &mut profile.audio_devices;
+        egui::Grid::new("settings_audio_adv_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Monitoring Device:");
+                if let Some(new_name) = render_audio_device_combo(
+                    ui,
+                    "audio_monitoring_device",
+                    &mut dev_cfg.monitoring_device_id,
+                    output_devices,
+                    false,
+                ) {
+                    dev_cfg.monitoring_device_name = new_name;
+                }
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut dev_cfg.disable_audio_ducking,
+            "Disable Windows audio ducking",
+        );
+        ui.checkbox(
+            &mut dev_cfg.low_latency_buffering,
+            "Low Latency Audio Buffering Mode",
+        );
+    });
 }
 
-/// Tab 6: Video canvas, output scaling, downscale filter, and FPS settings.
+/// Tab 6: Video canvas, output scaling, aspect ratio, downscale filter, and Common/Integer/Fractional FPS.
 fn render_video_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
     section_card(ui, "Video Resolution & Frame Rate", |ui| {
         egui::Grid::new("settings_video_grid")
@@ -951,7 +2628,7 @@ fn render_video_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                         resolution_label(profile.video.base_width, profile.video.base_height);
                     egui::ComboBox::from_id_salt("settings_video_base_res")
                         .selected_text(current)
-                        .width(220.0)
+                        .width(240.0)
                         .show_ui(ui, |ui| {
                             for &(label, w, h) in RESOLUTION_PRESETS {
                                 let selected =
@@ -975,6 +2652,13 @@ fn render_video_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                                 .speed(8)
                                 .range(64..=4320),
                         );
+                        let ratio =
+                            aspect_ratio_label(profile.video.base_width, profile.video.base_height);
+                        ui.label(
+                            RichText::new(format!("Aspect Ratio: {ratio}"))
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
                     });
                 });
                 ui.end_row();
@@ -985,7 +2669,7 @@ fn render_video_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                         resolution_label(profile.video.output_width, profile.video.output_height);
                     egui::ComboBox::from_id_salt("settings_video_output_res")
                         .selected_text(current)
-                        .width(220.0)
+                        .width(240.0)
                         .show_ui(ui, |ui| {
                             for &(label, w, h) in RESOLUTION_PRESETS {
                                 let selected = profile.video.output_width == w
@@ -1009,6 +2693,15 @@ fn render_video_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                                 .speed(8)
                                 .range(64..=4320),
                         );
+                        let ratio = aspect_ratio_label(
+                            profile.video.output_width,
+                            profile.video.output_height,
+                        );
+                        ui.label(
+                            RichText::new(format!("Aspect Ratio: {ratio}"))
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
                     });
                 });
                 ui.end_row();
@@ -1016,9 +2709,9 @@ fn render_video_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                 ui.label("Downscale Filter:");
                 let filters = [
                     (ScaleType::Bilinear, "Bilinear (Fastest, blurry if scaling)"),
+                    (ScaleType::Area, "Area (Weighted sum, 4/6/9 samples)"),
                     (ScaleType::Bicubic, "Bicubic (Sharpened scaling, 16 samples)"),
                     (ScaleType::Lanczos, "Lanczos (Sharpened scaling, 36 samples)"),
-                    (ScaleType::Area, "Area (Weighted sum, 4/6/9 samples)"),
                 ];
                 let scale_label = filters
                     .iter()
@@ -1026,7 +2719,7 @@ fn render_video_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                     .map_or("Bicubic", |(_, l)| *l);
                 egui::ComboBox::from_id_salt("settings_video_scale_type")
                     .selected_text(scale_label)
-                    .width(240.0)
+                    .width(280.0)
                     .show_ui(ui, |ui| {
                         for (st, label) in filters {
                             ui.selectable_value(&mut profile.video.scale_type, st, label);
@@ -1034,191 +2727,825 @@ fn render_video_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                     });
                 ui.end_row();
 
-                ui.label("Common FPS Values:");
-                let cur_fps = fps_label(profile.video.fps_num, profile.video.fps_den);
-                egui::ComboBox::from_id_salt("settings_video_fps")
-                    .selected_text(cur_fps)
-                    .width(220.0)
+                let fps_types = [
+                    (FpsType::Common, "Common FPS Values"),
+                    (FpsType::Integer, "Integer FPS Value"),
+                    (FpsType::Fractional, "Fractional FPS Value"),
+                ];
+                let fps_type_label = fps_types
+                    .iter()
+                    .find(|(t, _)| *t == profile.video.fps_type)
+                    .map_or("Common FPS Values", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("settings_video_fps_type")
+                    .selected_text(fps_type_label)
+                    .width(175.0)
                     .show_ui(ui, |ui| {
-                        for &(label, num, den) in FPS_PRESETS {
-                            let selected =
-                                profile.video.fps_num == num && profile.video.fps_den == den;
-                            if ui.selectable_label(selected, format!("{label} FPS")).clicked() {
-                                profile.video.fps_num = num;
-                                profile.video.fps_den = den;
+                        for (ft, label) in fps_types {
+                            if ui
+                                .selectable_value(&mut profile.video.fps_type, ft, label)
+                                .changed()
+                                && ft == FpsType::Integer
+                            {
+                                let rounded = profile.video.fps().round().clamp(1.0, 240.0) as u32;
+                                profile.video.fps_num = rounded;
+                                profile.video.fps_den = 1;
                             }
                         }
                     });
+
+                match profile.video.fps_type {
+                    FpsType::Common => {
+                        let cur_fps =
+                            common_fps_label(profile.video.fps_num, profile.video.fps_den);
+                        egui::ComboBox::from_id_salt("settings_video_fps_common")
+                            .selected_text(cur_fps)
+                            .width(240.0)
+                            .show_ui(ui, |ui| {
+                                for &(label, num, den) in COMMON_FPS_VALUES {
+                                    let selected =
+                                        profile.video.fps_num == num && profile.video.fps_den == den;
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        profile.video.fps_num = num;
+                                        profile.video.fps_den = den;
+                                    }
+                                }
+                            });
+                    }
+                    FpsType::Integer => {
+                        let mut int_fps = if profile.video.fps_den == 0 {
+                            60
+                        } else {
+                            (profile.video.fps_num / profile.video.fps_den).clamp(1, 240)
+                        };
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut int_fps)
+                                    .speed(1)
+                                    .range(1..=240)
+                                    .suffix(" FPS"),
+                            )
+                            .changed()
+                        {
+                            profile.video.fps_num = int_fps;
+                            profile.video.fps_den = 1;
+                        }
+                    }
+                    FpsType::Fractional => {
+                        ui.horizontal(|ui| {
+                            ui.label("Num:");
+                            ui.add(
+                                egui::DragValue::new(&mut profile.video.fps_num)
+                                    .speed(1)
+                                    .range(1..=1_000_000),
+                            );
+                            ui.label("Den:");
+                            ui.add(
+                                egui::DragValue::new(&mut profile.video.fps_den)
+                                    .speed(1)
+                                    .range(1..=1_000_000),
+                            );
+                            ui.label(
+                                RichText::new(format!("({:.2} FPS)", profile.video.fps()))
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    }
+                }
                 ui.end_row();
             });
     });
 }
 
-/// Tab 7: Searchable Hotkeys binding list.
+/// Classifies a [`HotkeyAction`] into one of the four OBS Hotkeys tab groups.
+fn classify_hotkey_group(action: &HotkeyAction) -> HotkeyGroup {
+    match action {
+        HotkeyAction::SwitchScene(_)
+        | HotkeyAction::ToggleItemVisible(_, _)
+        | HotkeyAction::ShowSceneItem { .. }
+        | HotkeyAction::HideSceneItem { .. } => HotkeyGroup::Scenes,
+        HotkeyAction::ToggleMute(_)
+        | HotkeyAction::MuteSource(_)
+        | HotkeyAction::UnmuteSource(_)
+        | HotkeyAction::PushToMute(_)
+        | HotkeyAction::PushToTalk(_) => HotkeyGroup::Sources,
+        HotkeyAction::TriggerTransition | HotkeyAction::TriggerSpecificTransition(_) => {
+            HotkeyGroup::Transitions
+        }
+        HotkeyAction::StartStreaming
+        | HotkeyAction::StopStreaming
+        | HotkeyAction::StartRecording
+        | HotkeyAction::StopRecording
+        | HotkeyAction::PauseRecording
+        | HotkeyAction::UnpauseRecording
+        | HotkeyAction::TogglePauseRecording
+        | HotkeyAction::SaveReplayBuffer
+        | HotkeyAction::ToggleStudioMode
+        | HotkeyAction::TogglePreview
+        | HotkeyAction::ScreenshotPreview
+        | HotkeyAction::ScreenshotSource
+        | HotkeyAction::Custom(_) => HotkeyGroup::General,
+    }
+}
+
+/// Builds the complete merged list of hotkey rows from `profile.hotkeys` plus canonical Studio,
+/// scene, source, and transition actions from `snapshot`.
+fn collect_hotkey_rows(
+    profile: &ProfileConfig,
+    snapshot: &HotkeyCollectionSnapshot,
+) -> Vec<HotkeyBinding> {
+    let mut rows: Vec<HotkeyBinding> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    let mut push_or_existing = |id: String, label: String, action: HotkeyAction| {
+        if !seen_ids.insert(id.clone()) {
+            return;
+        }
+        if let Some(existing) = profile.hotkeys.get(&id) {
+            rows.push(existing.clone());
+        } else {
+            rows.push(HotkeyBinding::new(id, label, action));
+        }
+    };
+
+    // 1. Canonical General / Outputs actions.
+    let canonical_general: &[(&str, &str, HotkeyAction)] = &[
+        (
+            "studio.start_streaming",
+            "Start Streaming",
+            HotkeyAction::StartStreaming,
+        ),
+        (
+            "studio.stop_streaming",
+            "Stop Streaming",
+            HotkeyAction::StopStreaming,
+        ),
+        (
+            "studio.start_recording",
+            "Start Recording",
+            HotkeyAction::StartRecording,
+        ),
+        (
+            "studio.stop_recording",
+            "Stop Recording",
+            HotkeyAction::StopRecording,
+        ),
+        (
+            "studio.pause_recording",
+            "Pause Recording",
+            HotkeyAction::PauseRecording,
+        ),
+        (
+            "studio.unpause_recording",
+            "Unpause Recording",
+            HotkeyAction::UnpauseRecording,
+        ),
+        (
+            "studio.toggle_pause_recording",
+            "Toggle Pause Recording",
+            HotkeyAction::TogglePauseRecording,
+        ),
+        (
+            "studio.save_replay_buffer",
+            "Save Replay Buffer",
+            HotkeyAction::SaveReplayBuffer,
+        ),
+        (
+            "studio.toggle_studio_mode",
+            "Toggle Studio Mode",
+            HotkeyAction::ToggleStudioMode,
+        ),
+        (
+            "studio.toggle_preview",
+            "Toggle Preview",
+            HotkeyAction::TogglePreview,
+        ),
+        (
+            "studio.screenshot_preview",
+            "Screenshot Output",
+            HotkeyAction::ScreenshotPreview,
+        ),
+        (
+            "studio.screenshot_source",
+            "Screenshot Selected Source",
+            HotkeyAction::ScreenshotSource,
+        ),
+    ];
+    for (id, label, action) in canonical_general {
+        push_or_existing((*id).to_owned(), (*label).to_owned(), action.clone());
+    }
+
+    // 2. Canonical Transitions actions.
+    push_or_existing(
+        "studio.trigger_transition".to_owned(),
+        "Transition (Studio Mode)".to_owned(),
+        HotkeyAction::TriggerTransition,
+    );
+    for (tr_id, name) in &snapshot.transitions {
+        push_or_existing(
+            format!("transition.{tr_id}"),
+            format!("Transition: {name}"),
+            HotkeyAction::TriggerSpecificTransition(*tr_id),
+        );
+    }
+
+    // 3. Active collection Scenes.
+    for (scene_id, name) in &snapshot.scenes {
+        push_or_existing(
+            format!("scene.switch.{scene_id}"),
+            format!("Switch to scene: {name}"),
+            HotkeyAction::SwitchScene(*scene_id),
+        );
+    }
+
+    // 4. Active collection Sources (Mute / Unmute / Push-to-Mute / Push-to-Talk).
+    for (src_id, name) in &snapshot.sources {
+        push_or_existing(
+            format!("source.mute.{src_id}"),
+            format!("{name}: Mute"),
+            HotkeyAction::MuteSource(*src_id),
+        );
+        push_or_existing(
+            format!("source.unmute.{src_id}"),
+            format!("{name}: Unmute"),
+            HotkeyAction::UnmuteSource(*src_id),
+        );
+        push_or_existing(
+            format!("source.toggle_mute.{src_id}"),
+            format!("{name}: Toggle Mute"),
+            HotkeyAction::ToggleMute(*src_id),
+        );
+        push_or_existing(
+            format!("source.push_to_mute.{src_id}"),
+            format!("{name}: Push-to-Mute"),
+            HotkeyAction::PushToMute(*src_id),
+        );
+        push_or_existing(
+            format!("source.push_to_talk.{src_id}"),
+            format!("{name}: Push-to-Talk"),
+            HotkeyAction::PushToTalk(*src_id),
+        );
+    }
+
+    // 5. Any additional bindings already stored in the profile registry.
+    for binding in profile.hotkeys.bindings() {
+        if seen_ids.insert(binding.id.clone()) {
+            rows.push(binding.clone());
+        }
+    }
+
+    rows
+}
+
+/// Captures the first freshly pressed non-repeat keyboard event from `ui.input`.
+fn poll_captured_key_event(ui: &egui::Ui) -> Option<(egui::Key, egui::Modifiers)> {
+    ui.input(|input| {
+        for ev in &input.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } = ev
+            {
+                return Some((*key, *modifiers));
+            }
+        }
+        None
+    })
+}
+
+/// Tab 7: Grouped interactive Hotkeys recorder with name filter, Filter-by-Hotkey, and conflict badges.
 fn render_hotkeys_tab(
     ui: &mut egui::Ui,
     profile: &mut ProfileConfig,
+    snapshot: &HotkeyCollectionSnapshot,
     search_query: &mut String,
+    recording_hotkey: &mut Option<(String, Option<usize>)>,
+    capturing_filter_hotkey: &mut bool,
+    hotkey_filter_combo: &mut Option<KeyCombination>,
 ) {
-    ui.horizontal(|ui| {
+    let all_rows = collect_hotkey_rows(profile, snapshot);
+
+    // Handle active key capture for either "Filter by Hotkey" or a binding slot.
+    if *capturing_filter_hotkey {
+        if let Some((key, mods)) = poll_captured_key_event(ui) {
+            match key {
+                egui::Key::Escape => {
+                    *capturing_filter_hotkey = false;
+                }
+                egui::Key::Backspace => {
+                    *hotkey_filter_combo = None;
+                    *capturing_filter_hotkey = false;
+                }
+                _ => {
+                    *hotkey_filter_combo = Some(egui_key_to_combo(key, mods));
+                    *capturing_filter_hotkey = false;
+                }
+            }
+        }
+    } else if let Some((target_id, slot_idx)) = recording_hotkey.clone() {
+        if let Some((key, mods)) = poll_captured_key_event(ui) {
+            match key {
+                egui::Key::Escape => {
+                    *recording_hotkey = None;
+                }
+                egui::Key::Backspace => {
+                    if let Some(idx) = slot_idx {
+                        if let Some(mut updated) = profile.hotkeys.get(&target_id).cloned() {
+                            if idx < updated.combos.len() {
+                                updated.combos.remove(idx);
+                                profile.hotkeys.register(updated);
+                            }
+                        }
+                    }
+                    *recording_hotkey = None;
+                }
+                _ => {
+                    let combo = egui_key_to_combo(key, mods);
+                    let mut updated = profile
+                        .hotkeys
+                        .get(&target_id)
+                        .cloned()
+                        .or_else(|| all_rows.iter().find(|r| r.id == target_id).cloned());
+                    if let Some(ref mut binding) = updated {
+                        match slot_idx {
+                            Some(idx) if idx < binding.combos.len() => {
+                                if !binding
+                                    .combos
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(i, c)| i != idx && c.matches(&combo))
+                                {
+                                    binding.combos[idx] = combo;
+                                }
+                            }
+                            _ => {
+                                if !binding.combos.iter().any(|c| c.matches(&combo)) {
+                                    binding.combos.push(combo);
+                                }
+                            }
+                        }
+                        profile.hotkeys.register(binding.clone());
+                    }
+                    *recording_hotkey = None;
+                }
+            }
+        }
+    }
+
+    // Recompute rows after any capture mutation.
+    let rows = collect_hotkey_rows(profile, snapshot);
+
+    // Top Filter bar: Filter by Name + Clear Filter + Filter by Hotkey capture toggle.
+    ui.horizontal_wrapped(|ui| {
         ui.label("Filter:");
-        ui.add(
+        let search_resp = ui.add(
             egui::TextEdit::singleline(search_query)
-                .desired_width(280.0)
-                .hint_text("Search action or key combination..."),
+                .desired_width(220.0)
+                .hint_text("Search action name or key..."),
         );
+        if search_resp.gained_focus() {
+            *recording_hotkey = None;
+            *capturing_filter_hotkey = false;
+        }
         if !search_query.is_empty() && ui.button("Clear Filter").clicked() {
             search_query.clear();
         }
+
+        ui.separator();
+
+        let filter_btn_text = if *capturing_filter_hotkey {
+            "Press key... (Esc)"
+        } else {
+            "Filter by Hotkey"
+        };
+        let mut filter_btn = egui::Button::new(filter_btn_text);
+        if *capturing_filter_hotkey {
+            filter_btn = filter_btn.fill(PRIMARY);
+        }
+        if ui.add(filter_btn).clicked() {
+            *capturing_filter_hotkey = !*capturing_filter_hotkey;
+            *recording_hotkey = None;
+        }
+
+        if let Some(ref combo) = *hotkey_filter_combo {
+            ui.label(
+                RichText::new(format!("Key: {combo}"))
+                    .monospace()
+                    .strong()
+                    .color(YELLOW),
+            );
+            if ui.small_button("x").on_hover_text("Clear key filter").clicked() {
+                *hotkey_filter_combo = None;
+            }
+        }
     });
 
-    ui.add_space(8.0);
+    ui.label(
+        RichText::new(
+            "Click any hotkey slot to record a key chord (Esc cancels, Backspace clears slot).",
+        )
+        .small()
+        .color(TEXT_MUTED),
+    );
+    ui.add_space(6.0);
 
-    let matching: Vec<(String, String, Vec<robs_core::KeyCombination>, bool)> = profile
-        .hotkeys
-        .bindings()
+    let filtered: Vec<&HotkeyBinding> = rows
+        .iter()
         .filter(|b| hotkey_matches_query(&b.id, &b.label, &b.combos, search_query))
-        .map(|b| {
-            let has_conflict = b
-                .combos
-                .iter()
-                .any(|c| profile.hotkeys.find_conflicts(c).len() > 1);
-            (b.id.clone(), b.label.clone(), b.combos.clone(), has_conflict)
+        .filter(|b| match hotkey_filter_combo {
+            Some(fc) => b.combos.iter().any(|c| c.matches(fc)),
+            None => true,
         })
         .collect();
 
-    if matching.is_empty() {
-        section_card(ui, "Registered Hotkeys", |ui| {
-            if profile.hotkeys.is_empty() {
-                ui.label(
-                    RichText::new("No hotkeys registered in the current profile.")
-                        .color(TEXT_MUTED),
-                );
-            } else {
-                ui.label(
-                    RichText::new("No hotkey bindings match the current search filter.")
-                        .color(TEXT_MUTED),
-                );
-            }
+    if filtered.is_empty() {
+        section_card(ui, "Hotkeys", |ui| {
+            ui.label(
+                RichText::new("No hotkey bindings match the current filter.").color(TEXT_MUTED),
+            );
         });
         return;
     }
 
-    let mut ids_to_clear: Vec<String> = Vec::new();
-    section_card(ui, "Registered Hotkeys", |ui| {
-        egui::Grid::new("settings_hotkeys_grid")
-            .num_columns(3)
-            .striped(true)
-            .spacing([14.0, 6.0])
-            .show(ui, |ui| {
-                ui.strong("Action");
-                ui.strong("Binding");
-                ui.strong("");
-                ui.end_row();
+    let groups = [
+        (HotkeyGroup::General, "General / Outputs"),
+        (HotkeyGroup::Scenes, "Scenes"),
+        (HotkeyGroup::Sources, "Sources"),
+        (HotkeyGroup::Transitions, "Transitions"),
+    ];
 
-                for (id, label, combos, has_conflict) in &matching {
-                    ui.label(label);
-                    let combo_text = if combos.is_empty() {
-                        "Unbound".to_owned()
-                    } else {
-                        combos
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    };
-                    let mut rt = RichText::new(combo_text).monospace();
-                    if combos.is_empty() {
-                        rt = rt.color(TEXT_MUTED);
-                    } else if *has_conflict {
-                        rt = rt.color(YELLOW);
-                    }
-                    ui.label(rt);
+    let mut removals: Vec<(String, usize)> = Vec::new();
+    let mut clears: Vec<String> = Vec::new();
 
-                    if ui
-                        .add_enabled(!combos.is_empty(), egui::Button::new("Clear"))
-                        .clicked()
-                    {
-                        ids_to_clear.push(id.clone());
-                    }
+    for (group_kind, group_title) in groups {
+        let group_rows: Vec<&HotkeyBinding> = filtered
+            .iter()
+            .copied()
+            .filter(|b| classify_hotkey_group(&b.action) == group_kind)
+            .collect();
+
+        if group_rows.is_empty() {
+            continue;
+        }
+
+        section_card(ui, group_title, |ui| {
+            egui::Grid::new(format!("settings_hotkeys_group_{group_title}"))
+                .num_columns(3)
+                .striped(true)
+                .spacing([10.0, 6.0])
+                .show(ui, |ui| {
+                    ui.strong("Action");
+                    ui.strong("Key Binding(s)");
+                    ui.strong("Controls");
                     ui.end_row();
-                }
-            });
-    });
 
-    for id in ids_to_clear {
+                    for binding in group_rows {
+                        // Column 1: Action label + conflict badge if any combo collides.
+                        let mut conflict_targets: Vec<String> = Vec::new();
+                        for combo in &binding.combos {
+                            let hits = profile.hotkeys.find_conflicts(combo);
+                            if hits.len() > 1 {
+                                for h in hits {
+                                    if h.id != binding.id && !conflict_targets.contains(&h.label) {
+                                        conflict_targets.push(h.label.clone());
+                                    }
+                                }
+                            }
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.label(&binding.label);
+                            if !conflict_targets.is_empty() {
+                                ui.label(RichText::new("[Conflict]").small().strong().color(YELLOW))
+                                    .on_hover_text(format!(
+                                        "Shares a hotkey with: {}",
+                                        conflict_targets.join(", ")
+                                    ));
+                            }
+                        });
+
+                        // Column 2: Interactive OBSHotkeyEdit recorder slots.
+                        ui.vertical(|ui| {
+                            if binding.combos.is_empty() {
+                                let is_recording = matches!(
+                                    recording_hotkey,
+                                    Some((id, None)) if id == &binding.id
+                                );
+                                let slot_text = if is_recording {
+                                    RichText::new("Press keys...").strong()
+                                } else {
+                                    RichText::new("Unbound").monospace().color(TEXT_MUTED)
+                                };
+                                let mut btn =
+                                    egui::Button::new(slot_text).min_size(Vec2::new(160.0, 22.0));
+                                if is_recording {
+                                    btn = btn.fill(PRIMARY);
+                                }
+                                if ui.add(btn).clicked() {
+                                    *capturing_filter_hotkey = false;
+                                    *recording_hotkey = Some((binding.id.clone(), None));
+                                }
+                            } else {
+                                for (idx, combo) in binding.combos.iter().enumerate() {
+                                    let is_recording = matches!(
+                                        recording_hotkey,
+                                        Some((id, Some(slot))) if id == &binding.id && *slot == idx
+                                    );
+                                    let combo_conflict =
+                                        profile.hotkeys.find_conflicts(combo).len() > 1;
+                                    ui.horizontal(|ui| {
+                                        let slot_text = if is_recording {
+                                            RichText::new("Press keys...").strong()
+                                        } else if combo_conflict {
+                                            RichText::new(combo.to_string())
+                                                .monospace()
+                                                .color(YELLOW)
+                                        } else {
+                                            RichText::new(combo.to_string()).monospace()
+                                        };
+                                        let mut btn = egui::Button::new(slot_text)
+                                            .min_size(Vec2::new(160.0, 22.0));
+                                        if is_recording {
+                                            btn = btn.fill(PRIMARY);
+                                        }
+                                        if ui.add(btn).clicked() {
+                                            *capturing_filter_hotkey = false;
+                                            *recording_hotkey =
+                                                Some((binding.id.clone(), Some(idx)));
+                                        }
+                                        if ui
+                                            .small_button("-")
+                                            .on_hover_text("Remove this binding")
+                                            .clicked()
+                                        {
+                                            removals.push((binding.id.clone(), idx));
+                                        }
+                                    });
+                                }
+
+                                // If user clicked '+' to append a new slot on an already-bound action.
+                                if matches!(
+                                    recording_hotkey,
+                                    Some((id, None)) if id == &binding.id
+                                ) {
+                                    let btn = egui::Button::new(
+                                        RichText::new("Press keys...").strong(),
+                                    )
+                                    .fill(PRIMARY)
+                                    .min_size(Vec2::new(160.0, 22.0));
+                                    if ui.add(btn).clicked() {
+                                        *recording_hotkey = None;
+                                    }
+                                }
+                            }
+                        });
+
+                        // Column 3: '+' Add Binding and Clear buttons.
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button("+")
+                                .on_hover_text("Add additional key binding")
+                                .clicked()
+                            {
+                                *capturing_filter_hotkey = false;
+                                *recording_hotkey = Some((binding.id.clone(), None));
+                            }
+                            if ui
+                                .add_enabled(!binding.combos.is_empty(), egui::Button::new("Clear"))
+                                .clicked()
+                            {
+                                clears.push(binding.id.clone());
+                            }
+                        });
+                        ui.end_row();
+                    }
+                });
+        });
+        ui.add_space(8.0);
+    }
+
+    for (id, idx) in removals.into_iter().rev() {
+        if let Some(mut updated) = profile.hotkeys.get(&id).cloned() {
+            if idx < updated.combos.len() {
+                updated.combos.remove(idx);
+                profile.hotkeys.register(updated);
+            }
+        }
+    }
+    for id in clears {
         profile.hotkeys.clear_combos(&id);
     }
 }
 
-/// Tab 8: Accessibility visual color swatches.
-fn render_accessibility_tab(ui: &mut egui::Ui) {
-    section_card(ui, "Studio Indicator & Meter Color Swatches", |ui| {
+/// Renders a single labeled sRGB color picker row with hex readout, marking `preset` as `Custom` on edit.
+fn render_accessibility_color_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    rgb: &mut [u8; 3],
+    preset: &mut AccessibilityPreset,
+) {
+    ui.label(label);
+    ui.horizontal(|ui| {
+        if ui.color_edit_button_srgb(rgb).changed() {
+            *preset = AccessibilityPreset::Custom;
+        }
         ui.label(
-            RichText::new(
-                "High-contrast color assignments used across the preview canvas and audio volmeters.",
-            )
-            .small()
-            .color(TEXT_MUTED),
+            RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
+                .monospace()
+                .small()
+                .color(TEXT_MUTED),
         );
-        ui.add_space(6.0);
+    });
+    ui.end_row();
+}
 
-        let swatches: &[(&str, Color32, &str)] = &[
-            ("Selection Border", SELECT_RED, "Selected item outline & handles"),
-            ("Hover / Focus Border", HOVER_BLUE, "Hovered source & interactive focus"),
-            ("Crop Border", CROP_GREEN, "Active edge crop indicator"),
-            ("Audio Meter - Nominal", GREEN, "-60 dB to -20 dB safe level"),
-            ("Audio Meter - Warning", YELLOW, "-20 dB to -9 dB high level"),
-            ("Audio Meter - Peak / Clip", RED, "-9 dB to 0 dB peak warning"),
-        ];
+/// Tab 8: Full 9-color editable OBS Accessibility settings page.
+fn render_accessibility_tab(ui: &mut egui::Ui, acc: &mut AccessibilityConfig) {
+    section_card(ui, "Colors", |ui| {
+        ui.checkbox(&mut acc.override_colors, "Use different colors");
+        ui.add_space(4.0);
 
-        egui::Grid::new("settings_accessibility_swatches")
-            .num_columns(3)
-            .striped(true)
-            .spacing([14.0, 8.0])
-            .show(ui, |ui| {
-                ui.strong("Element");
-                ui.strong("Color");
-                ui.strong("Usage");
-                ui.end_row();
+        ui.horizontal(|ui| {
+            ui.label("Color Preset:");
+            let presets = [
+                (AccessibilityPreset::Default, "Default"),
+                (AccessibilityPreset::ColorBlind, "Color Blind"),
+                (AccessibilityPreset::Custom, "Custom"),
+            ];
+            let cur_lbl = presets
+                .iter()
+                .find(|(p, _)| *p == acc.preset)
+                .map_or("Default", |(_, l)| *l);
+            let mut chosen = acc.preset;
+            egui::ComboBox::from_id_salt("settings_accessibility_preset")
+                .selected_text(cur_lbl)
+                .width(180.0)
+                .show_ui(ui, |ui| {
+                    for (preset, label) in presets {
+                        ui.selectable_value(&mut chosen, preset, label);
+                    }
+                });
+            if chosen != acc.preset {
+                apply_accessibility_preset(acc, chosen);
+            }
 
-                for &(name, color, usage) in swatches {
-                    ui.label(name);
-                    ui.horizontal(|ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::new(36.0, 16.0), Sense::hover());
-                        ui.painter().rect_filled(rect, 3.0, color);
-                        ui.label(
-                            RichText::new(format!(
-                                "#{:02X}{:02X}{:02X}",
-                                color.r(),
-                                color.g(),
-                                color.b()
-                            ))
-                            .monospace()
-                            .small(),
-                        );
-                    });
-                    ui.label(RichText::new(usage).small().color(TEXT_MUTED));
-                    ui.end_row();
-                }
-            });
+            if ui.button("Reset to Default").clicked() {
+                apply_accessibility_preset(acc, AccessibilityPreset::Default);
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    ui.add_enabled_ui(acc.override_colors, |ui| {
+        section_card(ui, "Source Borders", |ui| {
+            egui::Grid::new("settings_acc_borders_grid")
+                .num_columns(2)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    render_accessibility_color_row(
+                        ui,
+                        "Select:",
+                        &mut acc.select_red,
+                        &mut acc.preset,
+                    );
+                    render_accessibility_color_row(
+                        ui,
+                        "Crop:",
+                        &mut acc.select_green,
+                        &mut acc.preset,
+                    );
+                    render_accessibility_color_row(
+                        ui,
+                        "Hover:",
+                        &mut acc.select_blue,
+                        &mut acc.preset,
+                    );
+                });
+        });
+
+        ui.add_space(8.0);
+
+        section_card(ui, "Audio Mixer (Inactive)", |ui| {
+            egui::Grid::new("settings_acc_mixer_inactive_grid")
+                .num_columns(2)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    render_accessibility_color_row(
+                        ui,
+                        "Volume Meter Nominal:",
+                        &mut acc.mixer_green,
+                        &mut acc.preset,
+                    );
+                    render_accessibility_color_row(
+                        ui,
+                        "Volume Meter Warning:",
+                        &mut acc.mixer_yellow,
+                        &mut acc.preset,
+                    );
+                    render_accessibility_color_row(
+                        ui,
+                        "Volume Meter Peak:",
+                        &mut acc.mixer_red,
+                        &mut acc.preset,
+                    );
+                });
+        });
+
+        ui.add_space(8.0);
+
+        section_card(ui, "Audio Mixer (Active)", |ui| {
+            egui::Grid::new("settings_acc_mixer_active_grid")
+                .num_columns(2)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    render_accessibility_color_row(
+                        ui,
+                        "Active Volume Meter Nominal:",
+                        &mut acc.mixer_green_active,
+                        &mut acc.preset,
+                    );
+                    render_accessibility_color_row(
+                        ui,
+                        "Active Volume Meter Warning:",
+                        &mut acc.mixer_yellow_active,
+                        &mut acc.preset,
+                    );
+                    render_accessibility_color_row(
+                        ui,
+                        "Active Volume Meter Peak:",
+                        &mut acc.mixer_red_active,
+                        &mut acc.preset,
+                    );
+                });
+        });
     });
 }
 
-/// Tab 9: Advanced color pipeline, stream delay, auto-reconnect, network, and WebSocket v5 server.
+/// Tab 9: Advanced settings (General, Video, Recording, Stream Delay, Reconnect, Network, Sources, Hotkeys, WebSocket v5).
 fn render_advanced_tab(
     ui: &mut egui::Ui,
+    global: &mut GlobalConfig,
     profile: &mut ProfileConfig,
     show_ws_password: &mut bool,
     ws_status_message: &mut Option<String>,
     runtime: &mut StudioRuntime,
 ) {
-    section_card(ui, "Video Color Pipeline", |ui| {
+    section_card(ui, "General", |ui| {
+        egui::Grid::new("settings_adv_general_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Process Priority:");
+                let priorities = [
+                    (ProcessPriority::High, "High"),
+                    (ProcessPriority::AboveNormal, "Above Normal"),
+                    (ProcessPriority::Normal, "Normal"),
+                    (ProcessPriority::BelowNormal, "Below Normal"),
+                    (ProcessPriority::Idle, "Idle"),
+                ];
+                let prio_lbl = priorities
+                    .iter()
+                    .find(|(p, _)| *p == global.process_priority)
+                    .map_or("Normal", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("settings_adv_process_priority")
+                    .selected_text(prio_lbl)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for (prio, label) in priorities {
+                            ui.selectable_value(&mut global.process_priority, prio, label);
+                        }
+                    });
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut global.confirm_on_exit,
+            "Confirm when exiting while outputs are active",
+        );
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Video", |ui| {
         egui::Grid::new("settings_adv_color_grid")
             .num_columns(2)
             .spacing([14.0, 6.0])
             .show(ui, |ui| {
+                ui.label("Renderer:");
+                egui::ComboBox::from_id_salt("settings_adv_renderer")
+                    .selected_text(&profile.video.renderer)
+                    .width(260.0)
+                    .show_ui(ui, |ui| {
+                        for &r in RENDERER_OPTIONS {
+                            ui.selectable_value(&mut profile.video.renderer, r.to_owned(), r);
+                        }
+                    });
+                ui.end_row();
+
                 ui.label("Color Format:");
                 let formats = [
                     (ColorFormat::Nv12, "NV12 (8-bit, 4:2:0, 2 planes)"),
@@ -1228,6 +3555,8 @@ fn render_advanced_tab(
                     (ColorFormat::Bgra, "BGRA (8-bit, packed)"),
                     (ColorFormat::P010, "P010 (10-bit, 4:2:0, 2 planes)"),
                     (ColorFormat::I010, "I010 (10-bit, 4:2:0, 3 planes)"),
+                    (ColorFormat::P216, "P216 (16-bit, 4:2:2, 2 planes)"),
+                    (ColorFormat::P416, "P416 (16-bit, 4:4:4, 2 planes)"),
                 ];
                 let fmt_label = formats
                     .iter()
@@ -1235,7 +3564,7 @@ fn render_advanced_tab(
                     .map_or("NV12", |(_, l)| *l);
                 egui::ComboBox::from_id_salt("settings_adv_color_format")
                     .selected_text(fmt_label)
-                    .width(240.0)
+                    .width(260.0)
                     .show_ui(ui, |ui| {
                         for (fmt, label) in formats {
                             ui.selectable_value(&mut profile.video.color_format, fmt, label);
@@ -1259,7 +3588,7 @@ fn render_advanced_tab(
                     .map_or("Rec. 709", |(_, l)| *l);
                 egui::ComboBox::from_id_salt("settings_adv_color_space")
                     .selected_text(space_label)
-                    .width(240.0)
+                    .width(260.0)
                     .show_ui(ui, |ui| {
                         for (sp, label) in spaces {
                             ui.selectable_value(&mut profile.video.color_space, sp, label);
@@ -1273,7 +3602,7 @@ fn render_advanced_tab(
                         ColorRange::Partial => "Limited (Partial)",
                         ColorRange::Full => "Full",
                     })
-                    .width(240.0)
+                    .width(260.0)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut profile.video.color_range,
@@ -1287,30 +3616,107 @@ fn render_advanced_tab(
                         );
                     });
                 ui.end_row();
+
+                ui.label("SDR White Level:");
+                ui.add(
+                    egui::DragValue::new(&mut profile.video.sdr_white_level)
+                        .speed(5.0)
+                        .range(80.0..=1000.0)
+                        .fixed_decimals(0)
+                        .suffix(" nits"),
+                );
+                ui.end_row();
+
+                ui.label("HDR Nominal Peak Level:");
+                ui.add(
+                    egui::DragValue::new(&mut profile.video.hdr_nominal_peak_level)
+                        .speed(25.0)
+                        .range(80.0..=10_000.0)
+                        .fixed_decimals(0)
+                        .suffix(" nits"),
+                );
+                ui.end_row();
             });
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Recording", |ui| {
+        egui::Grid::new("settings_adv_recording_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Filename Formatting:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut profile.advanced_output.filename_formatting)
+                        .desired_width(260.0)
+                        .hint_text("%CCYY-%MM-%DD %hh-%mm-%ss"),
+                );
+                ui.end_row();
+
+                ui.label("Replay Buffer Filename Prefix:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut profile.advanced_output.replay_buffer_prefix)
+                        .desired_width(220.0),
+                );
+                ui.end_row();
+
+                ui.label("Replay Buffer Filename Suffix:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut profile.advanced_output.replay_buffer_suffix)
+                        .desired_width(220.0),
+                );
+                ui.end_row();
+            });
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut profile.advanced_output.overwrite_if_exists,
+            "Overwrite if file exists",
+        );
+        ui.checkbox(
+            &mut profile.advanced_output.auto_remux_mp4,
+            "Automatically remux to mp4",
+        );
     });
 
     ui.add_space(8.0);
 
     section_card(ui, "Stream Delay", |ui| {
+        let est_mb = estimate_stream_delay_mb(profile);
         ui.checkbox(&mut profile.network.stream_delay_enabled, "Enable");
         ui.add_enabled_ui(profile.network.stream_delay_enabled, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Duration:");
-                ui.add(
-                    egui::DragValue::new(&mut profile.network.stream_delay_secs)
-                        .speed(1)
-                        .range(0..=1800)
-                        .suffix(" s"),
-                );
-            });
+            egui::Grid::new("settings_adv_delay_grid")
+                .num_columns(2)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Duration:");
+                    ui.add(
+                        egui::DragValue::new(&mut profile.network.stream_delay_secs)
+                            .speed(1)
+                            .range(0..=1800)
+                            .suffix(" s"),
+                    );
+                    ui.end_row();
+
+                    ui.label("Estimated Memory Usage:");
+                    ui.label(
+                        RichText::new(format!("{est_mb:.1} MB"))
+                            .monospace()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.end_row();
+                });
+            ui.checkbox(
+                &mut profile.network.stream_delay_preserve,
+                "Preserve cutoff point (increase delay) when reconnecting",
+            );
         });
     });
 
     ui.add_space(8.0);
 
-    section_card(ui, "Automatically Reconnect & Network", |ui| {
-        ui.checkbox(&mut profile.network.auto_reconnect, "Enable Auto Reconnect");
+    section_card(ui, "Automatically Reconnect", |ui| {
+        ui.checkbox(&mut profile.network.auto_reconnect, "Enable");
         ui.add_enabled_ui(profile.network.auto_reconnect, |ui| {
             egui::Grid::new("settings_adv_reconnect_grid")
                 .num_columns(2)
@@ -1334,15 +3740,128 @@ fn render_advanced_tab(
                     ui.end_row();
                 });
         });
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Network", |ui| {
+        egui::Grid::new("settings_adv_network_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Bind to IP:");
+                ui.horizontal(|ui| {
+                    let is_default = profile.network.bind_ip == "default";
+                    let combo_lbl = if is_default {
+                        "Default"
+                    } else {
+                        profile.network.bind_ip.as_str()
+                    };
+                    egui::ComboBox::from_id_salt("settings_adv_bind_ip")
+                        .selected_text(combo_lbl)
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut profile.network.bind_ip,
+                                "default".to_owned(),
+                                "Default",
+                            );
+                            ui.selectable_value(
+                                &mut profile.network.bind_ip,
+                                "0.0.0.0".to_owned(),
+                                "0.0.0.0 (Any IPv4)",
+                            );
+                            ui.selectable_value(
+                                &mut profile.network.bind_ip,
+                                "127.0.0.1".to_owned(),
+                                "127.0.0.1 (Loopback)",
+                            );
+                        });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut profile.network.bind_ip)
+                            .desired_width(140.0)
+                            .hint_text("default or IP"),
+                    );
+                });
+                ui.end_row();
+
+                ui.label("IP Family:");
+                let ip_families = [
+                    (IpFamily::Both, "IPv4 and IPv6"),
+                    (IpFamily::Ipv4Only, "IPv4 only"),
+                    (IpFamily::Ipv6Only, "IPv6 only"),
+                ];
+                let ip_lbl = ip_families
+                    .iter()
+                    .find(|(f, _)| *f == profile.network.ip_family)
+                    .map_or("IPv4 and IPv6", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("settings_adv_ip_family")
+                    .selected_text(ip_lbl)
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for (fam, label) in ip_families {
+                            ui.selectable_value(&mut profile.network.ip_family, fam, label);
+                        }
+                    });
+                ui.end_row();
+            });
         ui.add_space(4.0);
         ui.checkbox(
             &mut profile.network.dynamic_bitrate,
-            "Dynamically change bitrate to manage congestion (Beta)",
+            "Dynamically change bitrate to manage congestion",
+        );
+        ui.checkbox(
+            &mut profile.network.new_socket_loop_enabled,
+            "Enable network optimizations",
         );
         ui.checkbox(
             &mut profile.network.low_latency_mode,
-            "Enable Low Latency Mode (TCP pacing optimizations)",
+            "Enable TCP pacing",
         );
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Sources", |ui| {
+        ui.checkbox(
+            &mut global.browser_hw_accel,
+            "Enable Browser Source Hardware Acceleration",
+        );
+    });
+
+    ui.add_space(8.0);
+
+    section_card(ui, "Hotkeys", |ui| {
+        egui::Grid::new("settings_adv_hotkeys_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("Hotkey Focus Behavior:");
+                let focus_opts = [
+                    (HotkeyFocusType::NeverDisable, "Never disable hotkeys"),
+                    (
+                        HotkeyFocusType::DisableInFocus,
+                        "Disable hotkeys when main window is in focus",
+                    ),
+                    (
+                        HotkeyFocusType::DisableOutOfFocus,
+                        "Disable hotkeys when main window is not in focus",
+                    ),
+                ];
+                let focus_lbl = focus_opts
+                    .iter()
+                    .find(|(f, _)| *f == global.hotkey_focus_type)
+                    .map_or("Never disable hotkeys", |(_, l)| *l);
+                egui::ComboBox::from_id_salt("settings_adv_hotkey_focus")
+                    .selected_text(focus_lbl)
+                    .width(300.0)
+                    .show_ui(ui, |ui| {
+                        for (ft, label) in focus_opts {
+                            ui.selectable_value(&mut global.hotkey_focus_type, ft, label);
+                        }
+                    });
+                ui.end_row();
+            });
     });
 
     ui.add_space(8.0);
@@ -1486,7 +4005,6 @@ fn section_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use robs_core::{KeyCombination, KeyModifiers};
 
     #[test]
     fn resolution_and_fps_labels_handle_presets_and_custom_values() {
@@ -1499,12 +4017,35 @@ mod tests {
         assert_eq!(fps_label(30_000, 1001), "29.97 FPS");
         assert_eq!(fps_label(48, 1), "48.00 FPS");
         assert_eq!(fps_label(60, 0), "Invalid FPS");
+
+        assert_eq!(common_fps_label(24_000, 1001), "24 NTSC");
+        assert_eq!(common_fps_label(25, 1), "25 PAL");
+        assert_eq!(common_fps_label(50, 1), "50 PAL");
+        assert_eq!(common_fps_label(48, 1), "48");
+        assert_eq!(common_fps_label(240, 1), "240");
+    }
+
+    #[test]
+    fn aspect_ratio_label_computes_reduced_ratios_and_handles_zero() {
+        assert_eq!(aspect_ratio_label(1920, 1080), "16:9");
+        assert_eq!(aspect_ratio_label(2560, 1440), "16:9");
+        assert_eq!(aspect_ratio_label(3840, 2160), "16:9");
+        assert_eq!(aspect_ratio_label(1080, 1920), "9:16");
+        assert_eq!(aspect_ratio_label(640, 480), "4:3");
+        assert_eq!(aspect_ratio_label(1080, 1080), "1:1");
+        assert_eq!(aspect_ratio_label(2560, 1080), "64:27");
+        assert_eq!(aspect_ratio_label(0, 1080), "N/A");
+        assert_eq!(aspect_ratio_label(1920, 0), "N/A");
     }
 
     #[test]
     fn recording_format_and_track_bit_helpers_work() {
+        assert_eq!(RECORDING_FORMATS.len(), 9);
+        assert_eq!(ADVANCED_RECORDING_FORMATS.len(), 10);
         assert_eq!(recording_format_label("hybrid_mp4"), "Hybrid MP4 (.mp4)");
         assert_eq!(recording_format_label("flv"), "Flash Video (.flv)");
+        assert_eq!(recording_format_label("hls"), "HLS (.m3u8)");
+        assert_eq!(recording_format_label("mpegts"), "MPEG-TS (.ts)");
         assert_eq!(recording_format_label("unknown"), "Hybrid MP4 (.mp4)");
 
         let mut mask = 0u8;
@@ -1515,6 +4056,81 @@ mod tests {
         mask = set_track_bit(mask, 2, false);
         assert_eq!(mask, 0b0011_1011);
         assert_eq!(set_track_bit(mask, 7, true), 0b0011_1011);
+    }
+
+    #[test]
+    fn accessibility_preset_switching_updates_all_nine_colors_and_preserves_override_flag() {
+        let mut cfg = AccessibilityConfig::default();
+        cfg.override_colors = true;
+
+        apply_accessibility_preset(&mut cfg, AccessibilityPreset::ColorBlind);
+        let cb = AccessibilityConfig::color_blind_preset();
+        assert!(cfg.override_colors);
+        assert_eq!(cfg.preset, AccessibilityPreset::ColorBlind);
+        assert_eq!(cfg.select_red, cb.select_red);
+        assert_eq!(cfg.select_green, cb.select_green);
+        assert_eq!(cfg.select_blue, cb.select_blue);
+        assert_eq!(cfg.mixer_green, cb.mixer_green);
+        assert_eq!(cfg.mixer_yellow, cb.mixer_yellow);
+        assert_eq!(cfg.mixer_red, cb.mixer_red);
+        assert_eq!(cfg.mixer_green_active, cb.mixer_green_active);
+        assert_eq!(cfg.mixer_yellow_active, cb.mixer_yellow_active);
+        assert_eq!(cfg.mixer_red_active, cb.mixer_red_active);
+
+        // Switching to Custom preserves current RGB values.
+        cfg.select_red = [10, 20, 30];
+        apply_accessibility_preset(&mut cfg, AccessibilityPreset::Custom);
+        assert_eq!(cfg.preset, AccessibilityPreset::Custom);
+        assert_eq!(cfg.select_red, [10, 20, 30]);
+
+        // Switching back to Default restores all 9 defaults while keeping override_colors=true.
+        apply_accessibility_preset(&mut cfg, AccessibilityPreset::Default);
+        let def = AccessibilityConfig::default();
+        assert!(cfg.override_colors);
+        assert_eq!(cfg.preset, AccessibilityPreset::Default);
+        assert_eq!(cfg.select_red, def.select_red);
+        assert_eq!(cfg.mixer_red_active, def.mixer_red_active);
+    }
+
+    #[test]
+    fn advanced_output_tab_switching_covers_all_four_subtabs() {
+        assert_eq!(AdvancedOutputTab::default(), AdvancedOutputTab::Streaming);
+        assert_eq!(AdvancedOutputTab::ALL.len(), 4);
+        let labels: Vec<&str> = AdvancedOutputTab::ALL.iter().map(|t| t.label()).collect();
+        assert_eq!(labels, vec!["Streaming", "Recording", "Audio", "Replay Buffer"]);
+
+        let mut profile = ProfileConfig::default();
+        profile.output_mode = OutputMode::Advanced;
+        let ctx = egui::Context::default();
+
+        for &tab in &AdvancedOutputTab::ALL {
+            let mut active = tab;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                render_output_tab(ui, &mut profile, &mut active);
+            });
+            out.textures_delta.clear();
+            assert_eq!(active, tab);
+        }
+    }
+
+    #[test]
+    fn stream_delay_memory_estimate_scales_with_bitrate_and_duration() {
+        let mut profile = ProfileConfig::default();
+        profile.output_mode = OutputMode::Simple;
+        profile.simple_output.video_bitrate_kbps = 6_000;
+        profile.simple_output.audio_bitrate_kbps = 160;
+        profile.network.stream_delay_secs = 20;
+
+        let expected = (6160.0 * 20.0) / (8.0 * 1024.0);
+        assert!((estimate_stream_delay_mb(&profile) - expected).abs() < 1e-6);
+
+        profile.output_mode = OutputMode::Advanced;
+        profile.advanced_output.bitrate_kbps = 8_000;
+        profile.advanced_output.stream_track = 2;
+        profile.advanced_output.track_bitrates[1] = 320;
+        profile.network.stream_delay_secs = 30;
+        let expected_adv = (8320.0 * 30.0) / (8.0 * 1024.0);
+        assert!((estimate_stream_delay_mb(&profile) - expected_adv).abs() < 1e-6);
     }
 
     #[test]
@@ -1553,7 +4169,6 @@ mod tests {
         let ctx = egui::Context::default();
         let mut sizes: Vec<Vec2> = Vec::new();
         let mut global = GlobalConfig::default();
-        let mut swap_scenes = true;
 
         for _ in 0..8 {
             let mut raw = egui::RawInput::default();
@@ -1567,8 +4182,8 @@ mod tests {
                     .resizable(true)
                     .constrain(true)
                     .collapsible(false)
-                    .default_size(Vec2::new(840.0, 580.0))
-                    .min_size(Vec2::new(660.0, 440.0))
+                    .default_size(Vec2::new(880.0, 620.0))
+                    .min_size(Vec2::new(680.0, 460.0))
                     .show(root_ui.ctx(), |ui| {
                         let footer_h = crate::dialogs::dialog_footer_height(ui);
                         egui::Panel::bottom("test_settings_footer")
@@ -1607,7 +4222,7 @@ mod tests {
                                     .id_salt("test_settings_scroll")
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
-                                        render_general_tab(ui, &mut global, &mut swap_scenes);
+                                        render_general_tab(ui, &mut global);
                                     });
                             });
                     });

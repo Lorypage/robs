@@ -1,21 +1,145 @@
-//! Top-level 8-menu OBS Studio menu bar and global keyboard shortcut dispatcher.
+//! Top-level 8-menu OBS Studio 32.0.2 menu bar, clipboard helpers, and global keyboard shortcut dispatcher.
 //!
 //! Provides the complete OBS-compatible menu hierarchy (`File`, `Edit`, `View`, `Docks`,
-//! `Profile`, `Scene Collection`, `Tools`, `Help`) as well as non-intrusive global keyboard
+//! `Profile`, `Scene Collection`, `Tools`, `Help`), shared clipboard operations for scene items,
+//! transforms, and filters, OS folder-reveal utilities, and non-intrusive global keyboard
 //! shortcuts that automatically yield when any text field has keyboard focus.
 
+use std::path::Path;
+use std::process::Command;
+
 use glam::Vec2;
-use robs_core::{OrderMove, SceneId, SceneItemId, StudioEngine};
+use robs_core::{
+    FilterId, FilterRecord, OrderMove, ProfileConfig, SceneCollection, SceneId, SceneItem,
+    SceneItemId, SourceCaps, SourceId, StudioEngine, load_json, load_toml, save_json_atomic,
+    save_toml_atomic,
+};
+use robs_sources::SourceRegistry;
 
 use crate::docks::default_dock_state;
 use crate::icons::{Icon, paint_icon};
 use crate::preview::{MAX_ZOOM_LEVEL, MIN_ZOOM_LEVEL};
 use crate::runtime::StudioRuntime;
 use crate::state::{DockKind, PreviewScaleMode, SettingsTab, UiState};
-use crate::theme::{PRIMARY, PRIMARY_LIGHTER, TEXT, TEXT_MUTED};
+use crate::theme::{PRIMARY, PRIMARY_LIGHTER, TEXT};
 
 /// Discrete zoom exponent step applied by `Edit -> Preview Scaling -> Zoom In / Out`.
 const MENU_ZOOM_STEP: i32 = 4;
+
+/// `egui::Context` temp-data key for the inline Profile / Scene Collection name prompt modal.
+pub(crate) const NAME_PROMPT_DATA_KEY: &str = "robs_profile_collection_name_prompt";
+
+/// Target operation for the inline Profile / Scene Collection name prompt modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NamePromptKind {
+    /// Create a brand-new Profile with default settings.
+    NewProfile,
+    /// Duplicate the active Profile under a new name.
+    DuplicateProfile,
+    /// Rename the active Profile.
+    RenameProfile,
+    /// Create a brand-new Scene Collection with a default empty scene.
+    NewCollection,
+    /// Duplicate the active Scene Collection under a new name.
+    DuplicateCollection,
+    /// Rename the active Scene Collection.
+    RenameCollection,
+}
+
+impl NamePromptKind {
+    /// Window title displayed by the inline name prompt modal.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::NewProfile => "Add Profile",
+            Self::DuplicateProfile => "Duplicate Profile",
+            Self::RenameProfile => "Rename Profile",
+            Self::NewCollection => "New Scene Collection",
+            Self::DuplicateCollection => "Duplicate Scene Collection",
+            Self::RenameCollection => "Rename Scene Collection",
+        }
+    }
+
+    /// Descriptive prompt caption displayed above the text input.
+    #[must_use]
+    pub const fn prompt_label(self) -> &'static str {
+        match self {
+            Self::NewProfile | Self::DuplicateProfile => "Profile Name:",
+            Self::RenameProfile => "New Profile Name:",
+            Self::NewCollection | Self::DuplicateCollection => "Scene Collection Name:",
+            Self::RenameCollection => "New Scene Collection Name:",
+        }
+    }
+}
+
+/// Transient state for the inline Profile / Scene Collection name prompt modal.
+#[derive(Clone, Debug)]
+pub struct NamePromptState {
+    /// Operation to perform upon confirmation.
+    pub kind: NamePromptKind,
+    /// Editable name draft string.
+    pub draft_name: String,
+    /// Validation or runtime error message displayed inside the modal, if any.
+    pub error: Option<String>,
+    /// Whether the input field should request keyboard focus on its first frame.
+    pub needs_focus: bool,
+}
+
+/// Opens the inline Profile / Scene Collection name prompt modal in `ctx`.
+pub fn open_name_prompt(ctx: &egui::Context, kind: NamePromptKind, initial_name: impl Into<String>) {
+    let state = NamePromptState {
+        kind,
+        draft_name: initial_name.into(),
+        error: None,
+        needs_focus: true,
+    };
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::unique(NAME_PROMPT_DATA_KEY), Some(state));
+    });
+}
+
+/// Opens `path` in the host operating system's native file manager without spawning a console window.
+///
+/// Creates the directory first if it does not yet exist.
+///
+/// # Errors
+///
+/// Returns a human-readable error message if the OS file manager could not be launched.
+pub fn open_folder_in_os(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        let _ = std::fs::create_dir_all(path);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("explorer")
+            .arg(path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|err| format!("Failed to open folder {}: {err}", path.display()))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|err| format!("Failed to open folder {}: {err}", path.display()))?;
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|err| format!("Failed to open folder {}: {err}", path.display()))?;
+        Ok(())
+    }
+}
 
 /// Discrete 2D transform operation triggered from `Edit -> Transform` or global hotkeys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,14 +169,14 @@ pub enum TransformAction {
 }
 
 impl TransformAction {
-    /// Human-readable status description for this transform action.
+    /// Human-readable ASCII status description for this transform action.
     #[must_use]
     pub const fn status_label(self) -> &'static str {
         match self {
             Self::Reset => "Transform reset",
-            Self::RotateCw90 => "Rotated 90° CW",
-            Self::RotateCcw90 => "Rotated 90° CCW",
-            Self::Rotate180 => "Rotated 180°",
+            Self::RotateCw90 => "Rotated 90 deg CW",
+            Self::RotateCcw90 => "Rotated 90 deg CCW",
+            Self::Rotate180 => "Rotated 180 deg",
             Self::FlipHorizontal => "Flipped horizontally",
             Self::FlipVertical => "Flipped vertically",
             Self::FitToScreen => "Fit to screen",
@@ -64,7 +188,7 @@ impl TransformAction {
     }
 }
 
-/// Renders the full 8-menu OBS Studio top menu bar.
+/// Renders the full 8-menu OBS Studio 32.0.2 top menu bar.
 ///
 /// Menus rendered left-to-right:
 /// 1. **File**
@@ -86,10 +210,10 @@ pub fn render_menu_bar(
         render_edit_menu(ui, runtime, ui_state);
         render_view_menu(ctx, ui, runtime, ui_state);
         render_docks_menu(ui, runtime, ui_state);
-        render_profile_menu(ui, runtime, ui_state);
-        render_scene_collection_menu(ui, runtime, ui_state);
+        render_profile_menu(ctx, ui, runtime, ui_state);
+        render_scene_collection_menu(ctx, ui, runtime, ui_state);
         render_tools_menu(ui, runtime, ui_state);
-        render_help_menu(ui, ui_state);
+        render_help_menu(ctx, ui, runtime, ui_state);
 
         // Non-intrusive right-aligned update pill whenever a newer release or hotfix is available.
         if let Some(tag) = ui_state
@@ -132,17 +256,42 @@ pub fn render_menu_bar(
     });
 }
 
+/// Snapshot of global shortcut triggers captured in a single `ctx.input` pass.
+#[derive(Default)]
+struct GlobalShortcuts {
+    toggle_fullscreen: bool,
+    redo: bool,
+    undo: bool,
+    copy_items: bool,
+    paste_reference: bool,
+    copy_transform: bool,
+    paste_transform: bool,
+    fit: bool,
+    stretch: bool,
+    center: bool,
+    reset: bool,
+    edit_transform: bool,
+    order_move: Option<OrderMove>,
+    delete_selected: bool,
+}
+
 /// Handles global Studio keyboard shortcuts when no text input owns keyboard focus.
 ///
 /// Supported shortcuts:
-/// - `Ctrl+Z` — Undo
-/// - `Ctrl+Shift+Z` / `Ctrl+Y` — Redo
-/// - `Ctrl+F` — Fit selected source(s) to screen
-/// - `Ctrl+S` — Stretch selected source(s) to screen
-/// - `Ctrl+D` — Center selected source(s) to screen
-/// - `Ctrl+R` — Reset selected source(s) transform
-/// - `Ctrl+E` — Open Edit Transform dialog
-/// - `F11` — Toggle Fullscreen Interface
+/// - `Ctrl+Z` - Undo
+/// - `Ctrl+Shift+Z` / `Ctrl+Y` - Redo
+/// - `Ctrl+C` - Copy selected scene item(s)
+/// - `Ctrl+V` - Paste (Reference)
+/// - `Ctrl+Shift+C` - Copy Transform
+/// - `Ctrl+Shift+V` - Paste Transform
+/// - `Ctrl+F` - Fit selected source(s) to screen
+/// - `Ctrl+S` - Stretch selected source(s) to screen
+/// - `Ctrl+D` - Center selected source(s) to screen
+/// - `Ctrl+R` - Reset selected source(s) transform
+/// - `Ctrl+E` - Open Edit Transform dialog
+/// - `Ctrl+Up` / `Ctrl+Down` / `Ctrl+Home` / `Ctrl+End` - Layer order controls
+/// - `Delete` - Remove selected scene item(s)
+/// - `F11` - Toggle Fullscreen Interface
 pub fn handle_global_shortcuts(
     ctx: &egui::Context,
     runtime: &mut StudioRuntime,
@@ -152,54 +301,86 @@ pub fn handle_global_shortcuts(
         return;
     }
 
-    let (
-        toggle_fullscreen,
-        do_redo,
-        do_undo,
-        do_fit,
-        do_stretch,
-        do_center,
-        do_reset,
-        do_edit_transform,
-    ) = ctx.input(|i| {
+    let keys = ctx.input(|i| {
         let cmd = i.modifiers.command;
         let shift = i.modifiers.shift;
         let alt = i.modifiers.alt;
 
-        let f11 = !cmd && !alt && i.key_pressed(egui::Key::F11);
-        let redo = cmd
-            && !alt
-            && ((shift && i.key_pressed(egui::Key::Z)) || (!shift && i.key_pressed(egui::Key::Y)));
-        let undo = cmd && !shift && !alt && i.key_pressed(egui::Key::Z);
-        let fit = cmd && !shift && !alt && i.key_pressed(egui::Key::F);
-        let stretch = cmd && !shift && !alt && i.key_pressed(egui::Key::S);
-        let center = cmd && !shift && !alt && i.key_pressed(egui::Key::D);
-        let reset = cmd && !shift && !alt && i.key_pressed(egui::Key::R);
-        let edit_tf = cmd && !shift && !alt && i.key_pressed(egui::Key::E);
+        let order_move = if cmd && !shift && !alt {
+            if i.key_pressed(egui::Key::ArrowUp) {
+                Some(OrderMove::Up)
+            } else if i.key_pressed(egui::Key::ArrowDown) {
+                Some(OrderMove::Down)
+            } else if i.key_pressed(egui::Key::Home) {
+                Some(OrderMove::Top)
+            } else if i.key_pressed(egui::Key::End) {
+                Some(OrderMove::Bottom)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        (f11, redo, undo, fit, stretch, center, reset, edit_tf)
+        GlobalShortcuts {
+            toggle_fullscreen: !cmd && !alt && i.key_pressed(egui::Key::F11),
+            redo: cmd
+                && !alt
+                && ((shift && i.key_pressed(egui::Key::Z))
+                    || (!shift && i.key_pressed(egui::Key::Y))),
+            undo: cmd && !shift && !alt && i.key_pressed(egui::Key::Z),
+            copy_items: cmd && !shift && !alt && i.key_pressed(egui::Key::C),
+            paste_reference: cmd && !shift && !alt && i.key_pressed(egui::Key::V),
+            copy_transform: cmd && shift && !alt && i.key_pressed(egui::Key::C),
+            paste_transform: cmd && shift && !alt && i.key_pressed(egui::Key::V),
+            fit: cmd && !shift && !alt && i.key_pressed(egui::Key::F),
+            stretch: cmd && !shift && !alt && i.key_pressed(egui::Key::S),
+            center: cmd && !shift && !alt && i.key_pressed(egui::Key::D),
+            reset: cmd && !shift && !alt && i.key_pressed(egui::Key::R),
+            edit_transform: cmd && !shift && !alt && i.key_pressed(egui::Key::E),
+            order_move,
+            delete_selected: !cmd && !shift && !alt && i.key_pressed(egui::Key::Delete),
+        }
     });
 
-    if toggle_fullscreen {
+    if keys.toggle_fullscreen {
         toggle_fullscreen_interface(ctx, ui_state);
     }
 
-    if do_redo {
+    if keys.redo {
         execute_redo(runtime, ui_state);
-    } else if do_undo {
+    } else if keys.undo {
         execute_undo(runtime, ui_state);
     }
 
-    if do_fit {
+    if keys.copy_transform {
+        copy_selected_transform(runtime, ui_state);
+    } else if keys.paste_transform {
+        paste_transform_to_selected(runtime, ui_state);
+    } else if keys.copy_items {
+        copy_selected_items(runtime, ui_state);
+    } else if keys.paste_reference {
+        paste_items_reference(runtime, ui_state);
+    }
+
+    if keys.fit {
         execute_transform(runtime, ui_state, TransformAction::FitToScreen);
-    } else if do_stretch {
+    } else if keys.stretch {
         execute_transform(runtime, ui_state, TransformAction::StretchToScreen);
-    } else if do_center {
+    } else if keys.center {
         execute_transform(runtime, ui_state, TransformAction::CenterToScreen);
-    } else if do_reset {
+    } else if keys.reset {
         execute_transform(runtime, ui_state, TransformAction::Reset);
-    } else if do_edit_transform && has_selected_scene_items(runtime) {
+    } else if keys.edit_transform && has_selected_scene_items(runtime) {
         ui_state.show_transform_dialog = true;
+    }
+
+    if let Some(movement) = keys.order_move {
+        execute_order_move(runtime, ui_state, movement);
+    }
+
+    if keys.delete_selected && has_selected_scene_items(runtime) {
+        remove_selected_items(runtime, ui_state);
     }
 }
 
@@ -211,12 +392,16 @@ fn render_file_menu(
     ui_state: &mut UiState,
 ) {
     ui.menu_button("File", |ui| {
-        if ui.button("Import Legacy OBS Settings...").clicked() {
-            ui_state.show_obs_import = true;
+        if ui.button("Show Recordings").clicked() {
+            let dir = runtime.recordings_dir();
+            match open_folder_in_os(&dir) {
+                Ok(()) => ui_state.set_status(format!("Opened recordings folder: {}", dir.display())),
+                Err(err) => ui_state.set_status(err),
+            }
             ui.close();
         }
-        if ui.button("Save Scene Collection").clicked() {
-            save_with_status(runtime, ui_state, "Scene collection saved");
+        if ui.button("Remux Recordings...").clicked() {
+            ui_state.show_remux = true;
             ui.close();
         }
 
@@ -224,6 +409,33 @@ fn render_file_menu(
 
         if ui.button("Settings...").clicked() {
             ui_state.show_settings = true;
+            ui.close();
+        }
+        if ui.button("Show Settings Folder").clicked() {
+            let dir = runtime.config_dir.clone();
+            match open_folder_in_os(&dir) {
+                Ok(()) => ui_state.set_status(format!("Opened settings folder: {}", dir.display())),
+                Err(err) => ui_state.set_status(err),
+            }
+            ui.close();
+        }
+        if ui.button("Show Profile Folder").clicked() {
+            let dir = runtime.active_profile_dir();
+            match open_folder_in_os(&dir) {
+                Ok(()) => ui_state.set_status(format!("Opened profile folder: {}", dir.display())),
+                Err(err) => ui_state.set_status(err),
+            }
+            ui.close();
+        }
+
+        ui.separator();
+
+        if ui.button("Import Legacy OBS Settings...").clicked() {
+            ui_state.show_obs_import = true;
+            ui.close();
+        }
+        if ui.button("Save Scene Collection").clicked() {
+            save_with_status(runtime, ui_state, "Scene collection saved");
             ui.close();
         }
 
@@ -242,9 +454,21 @@ fn render_edit_menu(
     runtime: &mut StudioRuntime,
     ui_state: &mut UiState,
 ) {
-    let (can_undo, undo_label, can_redo, redo_label, has_selection, mut preview_locked) = {
+    let (
+        can_undo,
+        undo_label,
+        can_redo,
+        redo_label,
+        has_selection,
+        mut preview_locked,
+        base_w,
+        base_h,
+        out_w,
+        out_h,
+    ) = {
         let engine = runtime.engine.read();
         let has_sel = active_scene_has_selection(&engine);
+        let v = &engine.profile.video;
         (
             engine.undo_stack.can_undo(),
             engine.undo_stack.undo_label().map(str::to_owned),
@@ -252,8 +476,16 @@ fn render_edit_menu(
             engine.undo_stack.redo_label().map(str::to_owned),
             has_sel,
             engine.global.ui.preview_locked,
+            v.base_width.max(1),
+            v.base_height.max(1),
+            v.output_width.max(1),
+            v.output_height.max(1),
         )
     };
+
+    let has_copied_items = !ui_state.copied_items.is_empty();
+    let has_copied_transform = ui_state.copied_transform.is_some();
+    let has_copied_filters = !ui_state.copied_filters.is_empty();
 
     ui.menu_button("Edit", |ui| {
         let undo_text = match &undo_label {
@@ -285,6 +517,58 @@ fn render_edit_menu(
 
         ui.separator();
 
+        if ui
+            .add_enabled(
+                has_selection,
+                egui::Button::new("Copy").shortcut_text("Ctrl+C"),
+            )
+            .clicked()
+        {
+            copy_selected_items(runtime, ui_state);
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                has_copied_items,
+                egui::Button::new("Paste (Reference)").shortcut_text("Ctrl+V"),
+            )
+            .clicked()
+        {
+            paste_items_reference(runtime, ui_state);
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_copied_items, egui::Button::new("Paste (Duplicate)"))
+            .clicked()
+        {
+            paste_items_duplicate(runtime, ui_state);
+            ui.close();
+        }
+        if ui
+            .add_enabled(has_selection, egui::Button::new("Copy Filters"))
+            .clicked()
+        {
+            if let Some(src_id) = first_selected_source_id(&runtime.engine.read()) {
+                copy_source_filters(runtime, ui_state, src_id);
+            }
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                has_selection && has_copied_filters,
+                egui::Button::new("Paste Filters"),
+            )
+            .clicked()
+        {
+            let target_ids = selected_unique_source_ids(&runtime.engine.read());
+            for src_id in target_ids {
+                paste_source_filters(runtime, ui_state, src_id);
+            }
+            ui.close();
+        }
+
+        ui.separator();
+
         // Transform submenu
         ui.menu_button("Transform", |ui| {
             if ui
@@ -295,6 +579,26 @@ fn render_edit_menu(
                 .clicked()
             {
                 ui_state.show_transform_dialog = true;
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    has_selection,
+                    egui::Button::new("Copy Transform").shortcut_text("Ctrl+Shift+C"),
+                )
+                .clicked()
+            {
+                copy_selected_transform(runtime, ui_state);
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    has_selection && has_copied_transform,
+                    egui::Button::new("Paste Transform").shortcut_text("Ctrl+Shift+V"),
+                )
+                .clicked()
+            {
+                paste_transform_to_selected(runtime, ui_state);
                 ui.close();
             }
             if ui
@@ -400,14 +704,20 @@ fn render_edit_menu(
         // Order submenu
         ui.menu_button("Order", |ui| {
             if ui
-                .add_enabled(has_selection, egui::Button::new("Move Up"))
+                .add_enabled(
+                    has_selection,
+                    egui::Button::new("Move Up").shortcut_text("Ctrl+Up"),
+                )
                 .clicked()
             {
                 execute_order_move(runtime, ui_state, OrderMove::Up);
                 ui.close();
             }
             if ui
-                .add_enabled(has_selection, egui::Button::new("Move Down"))
+                .add_enabled(
+                    has_selection,
+                    egui::Button::new("Move Down").shortcut_text("Ctrl+Down"),
+                )
                 .clicked()
             {
                 execute_order_move(runtime, ui_state, OrderMove::Down);
@@ -417,14 +727,20 @@ fn render_edit_menu(
             ui.separator();
 
             if ui
-                .add_enabled(has_selection, egui::Button::new("Move to Top"))
+                .add_enabled(
+                    has_selection,
+                    egui::Button::new("Move to Top").shortcut_text("Ctrl+Home"),
+                )
                 .clicked()
             {
                 execute_order_move(runtime, ui_state, OrderMove::Top);
                 ui.close();
             }
             if ui
-                .add_enabled(has_selection, egui::Button::new("Move to Bottom"))
+                .add_enabled(
+                    has_selection,
+                    egui::Button::new("Move to Bottom").shortcut_text("Ctrl+End"),
+                )
                 .clicked()
             {
                 execute_order_move(runtime, ui_state, OrderMove::Bottom);
@@ -452,7 +768,7 @@ fn render_edit_menu(
                 .radio_value(
                     &mut ui_state.preview.scale_mode,
                     PreviewScaleMode::Canvas,
-                    "Canvas",
+                    format!("Canvas ({base_w}x{base_h})"),
                 )
                 .clicked()
             {
@@ -462,7 +778,7 @@ fn render_edit_menu(
                 .radio_value(
                     &mut ui_state.preview.scale_mode,
                     PreviewScaleMode::Output,
-                    "Output",
+                    format!("Output ({out_w}x{out_h})"),
                 )
                 .clicked()
             {
@@ -515,17 +831,22 @@ fn render_view_menu(
     ui_state: &mut UiState,
 ) {
     let (
+        mut always_on_top,
         mut scenes_grid_mode,
         mut show_context_bar,
+        mut show_dock_toolbars,
         mut show_source_icons,
         mut show_status_bar,
         mut show_safe_areas,
         mut show_spacing_helpers,
     ) = {
-        let ui_cfg = &runtime.engine.read().global.ui;
+        let eng = runtime.engine.read();
+        let ui_cfg = &eng.global.ui;
         (
+            eng.global.always_on_top,
             ui_cfg.scenes_grid_mode,
             ui_cfg.show_context_bar,
+            ui_cfg.show_dock_toolbars,
             ui_cfg.show_source_icons,
             ui_cfg.show_status_bar,
             ui_cfg.show_safe_areas,
@@ -544,51 +865,113 @@ fn render_view_menu(
                 engine.global.ui.docks_locked = false;
                 engine.global.ui.preview_locked = false;
                 engine.global.ui.show_context_bar = true;
+                engine.global.ui.show_dock_toolbars = true;
                 engine.global.ui.show_source_icons = true;
                 engine.global.ui.show_status_bar = true;
                 engine.global.ui.scenes_grid_mode = false;
+                engine.global.ui.side_docks = false;
             }
             ui_state.set_status("UI layout reset to defaults");
             ui.close();
         }
 
         let mut fullscreen = ui_state.fullscreen;
-        if ui.checkbox(&mut fullscreen, "Fullscreen Interface (F11)").changed() {
+        if ui
+            .checkbox(&mut fullscreen, "Fullscreen Interface (F11)")
+            .changed()
+        {
             toggle_fullscreen_interface(ctx, ui_state);
             ui.close();
         }
 
+        if ui.checkbox(&mut always_on_top, "Always On Top").changed() {
+            runtime.engine.write().global.always_on_top = always_on_top;
+            let level = if always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+            ui_state.set_status(if always_on_top {
+                "Window pinned Always On Top"
+            } else {
+                "Window Always On Top disabled"
+            });
+            ui.close();
+        }
+
         ui.separator();
 
-        if ui.checkbox(&mut scenes_grid_mode, "Scenes Grid Mode").changed() {
-            runtime.engine.write().global.ui.scenes_grid_mode = scenes_grid_mode;
-            ui.close();
-        }
-        if ui.checkbox(&mut show_context_bar, "Source Context Bar").changed() {
-            runtime.engine.write().global.ui.show_context_bar = show_context_bar;
-            ui.close();
-        }
-        if ui.checkbox(&mut show_source_icons, "Source Icons").changed() {
+        // Docks submenu shortcut inside View
+        ui.menu_button("Docks", |ui| {
+            render_docks_menu_entries(ui, runtime, ui_state);
+        });
+
+        // Toolbars submenu
+        ui.menu_button("Toolbars", |ui| {
+            if ui
+                .checkbox(&mut show_context_bar, "Source Toolbar")
+                .changed()
+            {
+                runtime.engine.write().global.ui.show_context_bar = show_context_bar;
+                ui.close();
+            }
+            if ui
+                .checkbox(&mut show_dock_toolbars, "Dock Toolbars")
+                .changed()
+            {
+                runtime.engine.write().global.ui.show_dock_toolbars = show_dock_toolbars;
+                ui.close();
+            }
+            if ui.checkbox(&mut show_status_bar, "Status Bar").changed() {
+                runtime.engine.write().global.ui.show_status_bar = show_status_bar;
+                ui.close();
+            }
+        });
+
+        if ui
+            .checkbox(&mut show_source_icons, "Source Icons")
+            .changed()
+        {
             runtime.engine.write().global.ui.show_source_icons = show_source_icons;
             ui.close();
         }
-        if ui.checkbox(&mut show_status_bar, "Status Bar").changed() {
-            runtime.engine.write().global.ui.show_status_bar = show_status_bar;
-            ui.close();
-        }
 
-        ui.separator();
+        ui.menu_button("Scene List Mode", |ui| {
+            if ui
+                .radio_value(&mut scenes_grid_mode, false, "List")
+                .clicked()
+            {
+                runtime.engine.write().global.ui.scenes_grid_mode = false;
+                ui.close();
+            }
+            if ui
+                .radio_value(&mut scenes_grid_mode, true, "Grid")
+                .clicked()
+            {
+                runtime.engine.write().global.ui.scenes_grid_mode = true;
+                ui.close();
+            }
+        });
 
         if ui.checkbox(&mut show_safe_areas, "Safe Areas").changed() {
             runtime.engine.write().global.ui.show_safe_areas = show_safe_areas;
             ui.close();
         }
-        if ui.checkbox(&mut show_spacing_helpers, "Spacing Helpers").changed() {
+        if ui
+            .checkbox(&mut show_spacing_helpers, "Spacing Helpers")
+            .changed()
+        {
             runtime.engine.write().global.ui.show_spacing_helpers = show_spacing_helpers;
             ui.close();
         }
 
         ui.separator();
+
+        if ui.button("Open Multiview (Window)").clicked() {
+            ui_state.show_multiview = true;
+            ui.close();
+        }
 
         if ui.button("Stats").clicked() {
             ensure_dock_visible(&mut ui_state.dock_state, DockKind::Stats);
@@ -597,100 +980,240 @@ fn render_view_menu(
     });
 }
 
+/// Renders the shared Docks menu items for both the top-level **Docks** menu and `View -> Docks`.
+fn render_docks_menu_entries(
+    ui: &mut egui::Ui,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+) {
+    let (mut docks_locked, mut side_docks) = {
+        let ui_cfg = &runtime.engine.read().global.ui;
+        (ui_cfg.docks_locked, ui_cfg.side_docks)
+    };
+
+    if ui.button("Reset Docks").clicked() {
+        ui_state.dock_state = default_dock_state();
+        runtime.engine.write().global.ui.dock_layout.placements.clear();
+        ui_state.set_status("Dock layout reset to defaults");
+        ui.close();
+    }
+    if ui.checkbox(&mut docks_locked, "Lock Docks").changed() {
+        runtime.engine.write().global.ui.docks_locked = docks_locked;
+        ui_state.set_status(if docks_locked {
+            "Docks locked"
+        } else {
+            "Docks unlocked"
+        });
+        ui.close();
+    }
+    if ui.checkbox(&mut side_docks, "Full-Height Docks").changed() {
+        runtime.engine.write().global.ui.side_docks = side_docks;
+        ui_state.set_status(if side_docks {
+            "Full-Height side docks enabled"
+        } else {
+            "Full-Height side docks disabled"
+        });
+        ui.close();
+    }
+
+    ui.separator();
+
+    for kind in DockKind::ALL {
+        let mut is_open = ui_state.dock_state.find_tab(&kind).is_some();
+        if ui.checkbox(&mut is_open, kind.title()).changed() {
+            toggle_dock(&mut ui_state.dock_state, kind);
+            ui.close();
+        }
+    }
+}
+
 /// Renders the **Docks** menu.
 fn render_docks_menu(
     ui: &mut egui::Ui,
     runtime: &mut StudioRuntime,
     ui_state: &mut UiState,
 ) {
-    let mut docks_locked = runtime.engine.read().global.ui.docks_locked;
-
     ui.menu_button("Docks", |ui| {
-        if ui.checkbox(&mut docks_locked, "Lock Docks").changed() {
-            runtime.engine.write().global.ui.docks_locked = docks_locked;
-            ui_state.set_status(if docks_locked {
-                "Docks locked"
-            } else {
-                "Docks unlocked"
-            });
+        render_docks_menu_entries(ui, runtime, ui_state);
+    });
+}
+
+/// Renders the **Profile** menu with full CRUD, import/export, and dynamic 1-click radio switcher.
+fn render_profile_menu(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+) {
+    let active_profile = runtime.engine.read().profile.name.clone();
+    let profiles = runtime.list_profiles();
+    let can_remove = profiles.len() > 1;
+
+    ui.menu_button("Profile", |ui| {
+        if ui.button("New...").clicked() {
+            open_name_prompt(ctx, NamePromptKind::NewProfile, "");
             ui.close();
         }
-        if ui.button("Reset Docks").clicked() {
-            ui_state.dock_state = default_dock_state();
-            ui_state.set_status("Dock layout reset to defaults");
+        if ui.button("Duplicate...").clicked() {
+            open_name_prompt(
+                ctx,
+                NamePromptKind::DuplicateProfile,
+                format!("{active_profile} Copy"),
+            );
+            ui.close();
+        }
+        if ui.button("Rename...").clicked() {
+            open_name_prompt(ctx, NamePromptKind::RenameProfile, active_profile.clone());
+            ui.close();
+        }
+        if ui
+            .add_enabled(can_remove, egui::Button::new("Remove"))
+            .clicked()
+        {
+            match runtime.remove_current_profile() {
+                Ok(()) => {
+                    let next_name = runtime.engine.read().profile.name.clone();
+                    ui_state.set_status(format!(
+                        "Removed profile '{active_profile}', switched to '{next_name}'"
+                    ));
+                }
+                Err(err) => ui_state.set_status(format!("Failed to remove profile: {err}")),
+            }
             ui.close();
         }
 
         ui.separator();
 
-        for kind in DockKind::ALL {
-            let mut is_open = ui_state.dock_state.find_tab(&kind).is_some();
-            if ui.checkbox(&mut is_open, kind.title()).changed() {
-                toggle_dock(&mut ui_state.dock_state, kind);
+        if ui.button("Import...").clicked() {
+            if let Some(src_path) = rfd::FileDialog::new()
+                .add_filter("ROBS Profile (TOML)", &["toml"])
+                .pick_file()
+            {
+                match import_profile_from_file(runtime, &src_path) {
+                    Ok(name) => ui_state.set_status(format!("Imported profile '{name}'")),
+                    Err(err) => ui_state.set_status(format!("Profile import failed: {err}")),
+                }
+            }
+            ui.close();
+        }
+        if ui.button("Export...").clicked() {
+            let suggested = format!("{}.toml", sanitize_export_stem(&active_profile));
+            if let Some(dst_path) = rfd::FileDialog::new()
+                .add_filter("ROBS Profile (TOML)", &["toml"])
+                .set_file_name(&suggested)
+                .save_file()
+            {
+                let res = runtime.engine.read().save_profile(&dst_path);
+                match res {
+                    Ok(()) => ui_state.set_status(format!(
+                        "Exported profile '{active_profile}' to {}",
+                        dst_path.display()
+                    )),
+                    Err(err) => ui_state.set_status(format!("Profile export failed: {err}")),
+                }
+            }
+            ui.close();
+        }
+
+        ui.separator();
+
+        for name in &profiles {
+            let is_active = *name == active_profile;
+            if ui.radio(is_active, name).clicked() {
+                if !is_active {
+                    match runtime.switch_profile(name) {
+                        Ok(()) => ui_state.set_status(format!("Switched to profile '{name}'")),
+                        Err(err) => {
+                            ui_state.set_status(format!("Failed to switch profile: {err}"));
+                        }
+                    }
+                }
                 ui.close();
             }
         }
     });
 }
 
-/// Renders the **Profile** menu.
-fn render_profile_menu(
-    ui: &mut egui::Ui,
-    runtime: &mut StudioRuntime,
-    ui_state: &mut UiState,
-) {
-    let profile_name = runtime.engine.read().profile.name.clone();
-
-    ui.menu_button("Profile", |ui| {
-        ui.label(
-            egui::RichText::new(format!("Active Profile: {profile_name}")).color(TEXT_MUTED),
-        );
-        ui.separator();
-        if ui.button("Save Profile").clicked() {
-            save_with_status(runtime, ui_state, format!("Profile '{profile_name}' saved"));
-            ui.close();
-        }
-    });
-}
-
-/// Renders the **Scene Collection** menu.
+/// Renders the **Scene Collection** menu with full CRUD, import/export, Missing Files, and dynamic 1-click radio switcher.
 fn render_scene_collection_menu(
+    ctx: &egui::Context,
     ui: &mut egui::Ui,
     runtime: &mut StudioRuntime,
     ui_state: &mut UiState,
 ) {
-    let collection_name = runtime.engine.read().collection.name.clone();
+    let active_collection = runtime.engine.read().collection.name.clone();
+    let collections = runtime.list_scene_collections();
+    let can_remove = collections.len() > 1;
 
     ui.menu_button("Scene Collection", |ui| {
-        ui.label(
-            egui::RichText::new(format!("Active Collection: {collection_name}"))
-                .color(TEXT_MUTED),
-        );
-        ui.separator();
-
-        if ui.button("New Scene").clicked() {
-            let created = {
-                let mut engine = runtime.engine.write();
-                let next_name = next_scene_name(&engine);
-                match engine.create_scene(next_name.clone()) {
-                    Ok(id) => {
-                        if engine.global.ui.studio_mode {
-                            let _ = engine.set_preview_scene(id);
-                        } else {
-                            let _ = engine.set_program_scene(id);
-                        }
-                        Ok(next_name)
-                    }
-                    Err(err) => Err(err.to_string()),
+        if ui.button("New...").clicked() {
+            open_name_prompt(ctx, NamePromptKind::NewCollection, "");
+            ui.close();
+        }
+        if ui.button("Duplicate...").clicked() {
+            open_name_prompt(
+                ctx,
+                NamePromptKind::DuplicateCollection,
+                format!("{active_collection} Copy"),
+            );
+            ui.close();
+        }
+        if ui.button("Rename...").clicked() {
+            open_name_prompt(
+                ctx,
+                NamePromptKind::RenameCollection,
+                active_collection.clone(),
+            );
+            ui.close();
+        }
+        if ui
+            .add_enabled(can_remove, egui::Button::new("Remove"))
+            .clicked()
+        {
+            match runtime.remove_current_collection() {
+                Ok(()) => {
+                    let next_name = runtime.engine.read().collection.name.clone();
+                    ui_state.set_status(format!(
+                        "Removed collection '{active_collection}', switched to '{next_name}'"
+                    ));
                 }
-            };
-            match created {
-                Ok(name) => ui_state.set_status(format!("Created scene '{name}'")),
-                Err(err) => ui_state.set_status(format!("Failed to create scene: {err}")),
+                Err(err) => ui_state.set_status(format!("Failed to remove collection: {err}")),
             }
             ui.close();
         }
 
+        ui.separator();
+
+        if ui.button("Import...").clicked() {
+            if let Some(src_path) = rfd::FileDialog::new()
+                .add_filter("ROBS Scene Collection (JSON)", &["json"])
+                .pick_file()
+            {
+                match import_collection_from_file(runtime, &src_path) {
+                    Ok(name) => ui_state.set_status(format!("Imported scene collection '{name}'")),
+                    Err(err) => ui_state.set_status(format!("Collection import failed: {err}")),
+                }
+            }
+            ui.close();
+        }
+        if ui.button("Export...").clicked() {
+            let suggested = format!("{}.json", sanitize_export_stem(&active_collection));
+            if let Some(dst_path) = rfd::FileDialog::new()
+                .add_filter("ROBS Scene Collection (JSON)", &["json"])
+                .set_file_name(&suggested)
+                .save_file()
+            {
+                let res = runtime.engine.read().save_collection(&dst_path);
+                match res {
+                    Ok(()) => ui_state.set_status(format!(
+                        "Exported collection '{active_collection}' to {}",
+                        dst_path.display()
+                    )),
+                    Err(err) => ui_state.set_status(format!("Collection export failed: {err}")),
+                }
+            }
+            ui.close();
+        }
         if ui.button("Import from OBS Studio...").clicked() {
             ui_state.show_obs_import = true;
             ui.close();
@@ -698,13 +1221,36 @@ fn render_scene_collection_menu(
 
         ui.separator();
 
+        if ui.button("Show Missing Files").clicked() {
+            ui_state.show_missing_files = true;
+            ui.close();
+        }
         if ui.button("Save Collection").clicked() {
             save_with_status(
                 runtime,
                 ui_state,
-                format!("Collection '{collection_name}' saved"),
+                format!("Collection '{active_collection}' saved"),
             );
             ui.close();
+        }
+
+        ui.separator();
+
+        for name in &collections {
+            let is_active = *name == active_collection;
+            if ui.radio(is_active, name).clicked() {
+                if !is_active {
+                    match runtime.switch_scene_collection(name) {
+                        Ok(()) => ui_state.set_status(format!(
+                            "Switched to scene collection '{name}'"
+                        )),
+                        Err(err) => {
+                            ui_state.set_status(format!("Failed to switch collection: {err}"));
+                        }
+                    }
+                }
+                ui.close();
+            }
         }
     });
 }
@@ -716,7 +1262,22 @@ fn render_tools_menu(
     ui_state: &mut UiState,
 ) {
     ui.menu_button("Tools", |ui| {
-        if ui.button("WebSocket Server Settings").clicked() {
+        if ui.button("Auto-Configuration Wizard...").clicked() {
+            ui_state.show_auto_config = true;
+            ui.close();
+        }
+        if ui.button("Output Timer...").clicked() {
+            ui_state.show_output_timer = true;
+            ui.close();
+        }
+        if ui.button("Automatic Scene Switcher...").clicked() {
+            ui_state.show_scene_switcher = true;
+            ui.close();
+        }
+
+        ui.separator();
+
+        if ui.button("WebSocket Server Settings...").clicked() {
             ui_state.settings_tab = SettingsTab::Advanced;
             ui_state.show_settings = true;
             ui.close();
@@ -757,20 +1318,653 @@ fn render_tools_menu(
 }
 
 /// Renders the **Help** menu.
-fn render_help_menu(ui: &mut egui::Ui, ui_state: &mut UiState) {
+fn render_help_menu(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    runtime: &StudioRuntime,
+    ui_state: &mut UiState,
+) {
     ui.menu_button("Help", |ui| {
+        if ui.button("Help Portal").clicked() {
+            ctx.open_url(egui::OpenUrl::new_tab(
+                "https://github.com/robs-foundation/robs#readme",
+            ));
+            ui.close();
+        }
+        if ui.button("Visit Website").clicked() {
+            ctx.open_url(egui::OpenUrl::new_tab(
+                "https://github.com/robs-foundation/robs",
+            ));
+            ui.close();
+        }
+
+        ui.menu_button("Log Files", |ui| {
+            if ui.button("Show Log Files").clicked() {
+                let logs_dir = runtime.config_dir.join("logs");
+                match open_folder_in_os(&logs_dir) {
+                    Ok(()) => {
+                        ui_state.set_status(format!("Opened log folder: {}", logs_dir.display()));
+                    }
+                    Err(err) => ui_state.set_status(err),
+                }
+                ui.close();
+            }
+            if ui.button("View Current Log").clicked() {
+                ui_state.show_log_viewer = true;
+                ui.close();
+            }
+        });
+
         if ui.button("Check for Updates...").clicked() {
             ui_state.show_updater = true;
             ui_state.updater.check_for_updates(false);
             ui.close();
         }
+
         ui.separator();
+
         if ui.button("About ROBS").clicked() {
             ui_state.show_about = true;
             ui.close();
         }
     });
 }
+
+// =============================================================================
+// Public Shared Clipboard Helpers (shared by menubar, preview, and sources dock)
+// =============================================================================
+
+/// Copies all currently selected [`SceneItem`]s in the active edit scene into
+/// `ui_state.copied_items` and returns the number of items copied.
+pub fn copy_selected_items(runtime: &StudioRuntime, ui_state: &mut UiState) -> usize {
+    let copied: Vec<SceneItem> = {
+        let engine = runtime.engine.read();
+        let Some(scene_id) = engine.active_edit_scene_id() else {
+            return 0;
+        };
+        let Some(scene) = engine.get_scene(scene_id) else {
+            return 0;
+        };
+        scene
+            .items
+            .iter()
+            .filter(|item| item.selected)
+            .cloned()
+            .collect()
+    };
+
+    let count = copied.len();
+    if count > 0 {
+        ui_state.copied_items = copied;
+        ui_state.set_status(format!(
+            "Copied {count} {}",
+            if count == 1 { "source" } else { "sources" }
+        ));
+    }
+    count
+}
+
+/// Pastes `ui_state.copied_items` into the active edit scene as **references** to the
+/// original underlying sources, preserving transforms, crop, blend, and color tags.
+///
+/// Returns the number of scene items pasted.
+pub fn paste_items_reference(runtime: &mut StudioRuntime, ui_state: &mut UiState) -> usize {
+    if ui_state.copied_items.is_empty() {
+        return 0;
+    }
+
+    let items_to_paste = ui_state.copied_items.clone();
+    let pasted = {
+        let mut engine = runtime.engine.write();
+        paste_items_reference_in_engine(&mut engine, &items_to_paste)
+    };
+
+    if pasted > 0 {
+        ui_state.set_status(format!(
+            "Pasted {pasted} {} (Reference)",
+            if pasted == 1 { "source" } else { "sources" }
+        ));
+    }
+    pasted
+}
+
+/// Core engine-level reference paste implementation (also directly unit-testable).
+fn paste_items_reference_in_engine(engine: &mut StudioEngine, copied: &[SceneItem]) -> usize {
+    let Some(scene_id) = engine.active_edit_scene_id() else {
+        return 0;
+    };
+
+    let mut new_item_ids: Vec<SceneItemId> = Vec::new();
+    for template in copied {
+        if engine.get_source(template.source_id).is_none() {
+            continue;
+        }
+        if let Ok(new_id) = engine.add_source_to_scene(scene_id, template.source_id) {
+            if let Some(scene) = engine.get_scene_mut(scene_id) {
+                if let Some(item) = scene.get_item_mut(new_id) {
+                    apply_copied_item_attributes(item, template);
+                }
+            }
+            new_item_ids.push(new_id);
+        }
+    }
+
+    if !new_item_ids.is_empty() {
+        if let Some(scene) = engine.get_scene_mut(scene_id) {
+            scene.clear_selection();
+            for &id in &new_item_ids {
+                scene.select_item(id, true);
+            }
+        }
+    }
+
+    new_item_ids.len()
+}
+
+/// Pastes `ui_state.copied_items` into the active edit scene as independent **duplicated**
+/// sources (cloning settings, audio config, and filters), falling back to reference paste for
+/// sources marked [`SourceCaps::DO_NOT_DUPLICATE`].
+///
+/// Returns the number of scene items pasted.
+pub fn paste_items_duplicate(runtime: &mut StudioRuntime, ui_state: &mut UiState) -> usize {
+    if ui_state.copied_items.is_empty() {
+        return 0;
+    }
+
+    let items_to_paste = ui_state.copied_items.clone();
+    let (pasted, newly_created_sources) = {
+        let mut engine = runtime.engine.write();
+        paste_items_duplicate_in_engine(&mut engine, &items_to_paste)
+    };
+
+    // Instantiate live runtimes and audio/filter chains for each duplicated source.
+    for new_source_id in newly_created_sources {
+        let maybe_meta = runtime
+            .engine
+            .read()
+            .get_source(new_source_id)
+            .map(|r| (r.type_id.clone(), r.settings.clone(), r.has_audio()));
+
+        if let Some((type_id, settings, has_audio)) = maybe_meta {
+            if let Some(rt) = SourceRegistry::create_with_settings(&type_id, &settings) {
+                if let Some(frame) = rt.video_frame() {
+                    if frame.is_valid() {
+                        if let Some(rec) = runtime.engine.write().get_source_mut(new_source_id) {
+                            rec.width = frame.width;
+                            rec.height = frame.height;
+                        }
+                        if let Some(compositor) = &mut runtime.compositor {
+                            let _ = compositor.upload_source_rgba(
+                                new_source_id,
+                                frame.width,
+                                frame.height,
+                                frame.generation,
+                                &frame.data,
+                            );
+                        }
+                    }
+                }
+                runtime.source_runtimes.insert(new_source_id, rt);
+            } else {
+                runtime.sync_source_settings(new_source_id);
+            }
+            if has_audio {
+                runtime.sync_source_audio(new_source_id);
+                runtime.sync_source_filters(new_source_id);
+            }
+        }
+    }
+
+    if pasted > 0 {
+        ui_state.set_status(format!(
+            "Pasted {pasted} {} (Duplicate)",
+            if pasted == 1 { "source" } else { "sources" }
+        ));
+    }
+    pasted
+}
+
+/// Core engine-level duplicate paste implementation returning `(pasted_count, new_source_ids)`.
+fn paste_items_duplicate_in_engine(
+    engine: &mut StudioEngine,
+    copied: &[SceneItem],
+) -> (usize, Vec<SourceId>) {
+    let Some(scene_id) = engine.active_edit_scene_id() else {
+        return (0, Vec::new());
+    };
+
+    let mut new_item_ids: Vec<SceneItemId> = Vec::new();
+    let mut new_source_ids: Vec<SourceId> = Vec::new();
+
+    for template in copied {
+        let Some(orig_source) = engine.get_source(template.source_id).cloned() else {
+            continue;
+        };
+
+        // Respect OBS DO_NOT_DUPLICATE capability (e.g. hardware capture devices).
+        let target_source_id = if orig_source.caps.contains(SourceCaps::DO_NOT_DUPLICATE) {
+            orig_source.id
+        } else {
+            let unique_name = next_unique_source_name_in_engine(engine, &orig_source.name);
+            let Ok(new_src_id) = engine.create_source(
+                orig_source.type_id.clone(),
+                unique_name,
+                orig_source.kind,
+                orig_source.caps,
+            ) else {
+                continue;
+            };
+            if let Some(new_rec) = engine.get_source_mut(new_src_id) {
+                new_rec.width = orig_source.width;
+                new_rec.height = orig_source.height;
+                new_rec.enabled = orig_source.enabled;
+                new_rec.deinterlace = orig_source.deinterlace;
+                new_rec.settings = orig_source.settings.clone();
+                new_rec.audio = orig_source.audio.clone();
+                new_rec.filters = orig_source
+                    .filters
+                    .iter()
+                    .map(|f| {
+                        let mut cloned = f.clone();
+                        cloned.id = FilterId::new();
+                        cloned
+                    })
+                    .collect();
+            }
+            new_source_ids.push(new_src_id);
+            new_src_id
+        };
+
+        if let Ok(new_id) = engine.add_source_to_scene(scene_id, target_source_id) {
+            if let Some(scene) = engine.get_scene_mut(scene_id) {
+                if let Some(item) = scene.get_item_mut(new_id) {
+                    apply_copied_item_attributes(item, template);
+                }
+            }
+            new_item_ids.push(new_id);
+        }
+    }
+
+    if !new_item_ids.is_empty() {
+        if let Some(scene) = engine.get_scene_mut(scene_id) {
+            scene.clear_selection();
+            for &id in &new_item_ids {
+                scene.select_item(id, true);
+            }
+        }
+    }
+
+    (new_item_ids.len(), new_source_ids)
+}
+
+/// Copies the [`robs_core::Transform2D`] of the first selected scene item into
+/// `ui_state.copied_transform`. Returns `true` if a transform was copied.
+pub fn copy_selected_transform(runtime: &StudioRuntime, ui_state: &mut UiState) -> bool {
+    let tf = {
+        let engine = runtime.engine.read();
+        let Some(scene_id) = engine.active_edit_scene_id() else {
+            return false;
+        };
+        let Some(scene) = engine.get_scene(scene_id) else {
+            return false;
+        };
+        scene
+            .items
+            .iter()
+            .find(|item| item.selected)
+            .map(|item| item.transform.clone())
+    };
+
+    if let Some(transform) = tf {
+        ui_state.copied_transform = Some(transform);
+        ui_state.set_status("Copied transform");
+        true
+    } else {
+        false
+    }
+}
+
+/// Applies `ui_state.copied_transform` to every unlocked selected item in the active edit scene.
+///
+/// Returns the number of scene items whose transform was updated.
+pub fn paste_transform_to_selected(runtime: &mut StudioRuntime, ui_state: &mut UiState) -> usize {
+    let Some(tf) = ui_state.copied_transform.clone() else {
+        return 0;
+    };
+
+    let updated = {
+        let mut engine = runtime.engine.write();
+        paste_transform_in_engine(&mut engine, &tf)
+    };
+
+    if updated > 0 {
+        ui_state.set_status("Pasted transform");
+    }
+    updated
+}
+
+/// Core engine-level transform paste implementation respecting item locks.
+fn paste_transform_in_engine(
+    engine: &mut StudioEngine,
+    transform: &robs_core::Transform2D,
+) -> usize {
+    let Some(scene_id) = engine.active_edit_scene_id() else {
+        return 0;
+    };
+    let targets: Vec<SceneItemId> = {
+        let Some(scene) = engine.get_scene(scene_id) else {
+            return 0;
+        };
+        scene
+            .items
+            .iter()
+            .filter(|item| item.selected && !item.locked)
+            .map(|item| item.id)
+            .collect()
+    };
+
+    let mut updated = 0;
+    for item_id in targets {
+        if engine
+            .set_item_transform(scene_id, item_id, transform.clone())
+            .is_ok()
+        {
+            updated += 1;
+        }
+    }
+    updated
+}
+
+/// Copies all filters attached to `source_id` into `ui_state.copied_filters`.
+///
+/// Returns the number of filters copied.
+pub fn copy_source_filters(
+    runtime: &StudioRuntime,
+    ui_state: &mut UiState,
+    source_id: SourceId,
+) -> usize {
+    let filters: Vec<FilterRecord> = {
+        let engine = runtime.engine.read();
+        engine
+            .get_source(source_id)
+            .map(|src| src.filters.clone())
+            .unwrap_or_default()
+    };
+
+    let count = filters.len();
+    ui_state.copied_filters = filters;
+    if count > 0 {
+        ui_state.set_status(format!(
+            "Copied {count} {}",
+            if count == 1 { "filter" } else { "filters" }
+        ));
+    } else {
+        ui_state.set_status("Source has no filters to copy");
+    }
+    count
+}
+
+/// Pastes `ui_state.copied_filters` onto `source_id`, assigning fresh [`FilterId`]s and
+/// avoiding filter name collisions.
+///
+/// Returns the total number of filters appended.
+pub fn paste_source_filters(
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+    source_id: SourceId,
+) -> usize {
+    if ui_state.copied_filters.is_empty() {
+        return 0;
+    }
+
+    let filters_to_paste = ui_state.copied_filters.clone();
+    let (added, touched_sources) = {
+        let mut engine = runtime.engine.write();
+        paste_filters_in_engine(&mut engine, Some(source_id), &filters_to_paste)
+    };
+
+    for id in touched_sources {
+        runtime.sync_source_filters(id);
+    }
+
+    if added > 0 {
+        ui_state.set_status(format!(
+            "Pasted {added} {}",
+            if added == 1 { "filter" } else { "filters" }
+        ));
+    }
+    added
+}
+
+/// Core engine-level filter paste returning `(filters_added, touched_source_ids)`.
+fn paste_filters_in_engine(
+    engine: &mut StudioEngine,
+    explicit_source: Option<SourceId>,
+    copied: &[FilterRecord],
+) -> (usize, Vec<SourceId>) {
+    let target_sources: Vec<SourceId> = if let Some(id) = explicit_source {
+        vec![id]
+    } else {
+        selected_unique_source_ids(engine)
+    };
+
+    let mut total_added = 0;
+    let mut touched = Vec::new();
+
+    for target_id in target_sources {
+        let Some(existing_names) = engine
+            .get_source(target_id)
+            .map(|src| src.filters.iter().map(|f| f.name.clone()).collect::<Vec<_>>())
+        else {
+            continue;
+        };
+
+        let mut names = existing_names;
+        let mut added_for_source = 0;
+        for tmpl in copied {
+            let mut cloned = tmpl.clone();
+            cloned.id = FilterId::new();
+            cloned.name = next_unique_label(&names, &tmpl.name);
+            names.push(cloned.name.clone());
+            if engine.add_filter(target_id, cloned).is_ok() {
+                added_for_source += 1;
+                total_added += 1;
+            }
+        }
+        if added_for_source > 0 {
+            touched.push(target_id);
+        }
+    }
+
+    (total_added, touched)
+}
+
+/// Removes all currently selected scene items in the active edit scene and reports status.
+///
+/// Returns the number of scene items removed.
+pub fn remove_selected_items(runtime: &mut StudioRuntime, ui_state: &mut UiState) -> usize {
+    let removed = {
+        let mut engine = runtime.engine.write();
+        remove_selected_items_in_engine(&mut engine)
+    };
+
+    if removed > 0 {
+        ui_state.set_status(format!(
+            "Removed {removed} {}",
+            if removed == 1 { "source" } else { "sources" }
+        ));
+    }
+    removed
+}
+
+/// Core engine-level removal of all selected items in the active edit scene.
+fn remove_selected_items_in_engine(engine: &mut StudioEngine) -> usize {
+    let Some(scene_id) = engine.active_edit_scene_id() else {
+        return 0;
+    };
+    let selected_ids: Vec<SceneItemId> = {
+        let Some(scene) = engine.get_scene(scene_id) else {
+            return 0;
+        };
+        scene
+            .items
+            .iter()
+            .filter(|item| item.selected)
+            .map(|item| item.id)
+            .collect()
+    };
+
+    let mut removed = 0;
+    for item_id in selected_ids {
+        if engine.remove_scene_item(scene_id, item_id).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Copies transform, visibility, blend, scale filter, transitions, and color tag from `src` onto `dst`.
+fn apply_copied_item_attributes(dst: &mut SceneItem, src: &SceneItem) {
+    dst.visible = src.visible;
+    dst.color_tag = src.color_tag;
+    dst.transform = src.transform.clone();
+    dst.scale_filter = src.scale_filter;
+    dst.blend_mode = src.blend_mode;
+    dst.blend_method = src.blend_method;
+    dst.show_transition = src.show_transition.clone();
+    dst.hide_transition = src.hide_transition.clone();
+}
+
+/// Returns the first selected item's [`SourceId`] in `engine`'s active edit scene.
+fn first_selected_source_id(engine: &StudioEngine) -> Option<SourceId> {
+    let scene_id = engine.active_edit_scene_id()?;
+    let scene = engine.get_scene(scene_id)?;
+    scene.items.iter().find(|item| item.selected).map(|i| i.source_id)
+}
+
+/// Collects deduplicated [`SourceId`]s for all selected items in `engine`'s active edit scene.
+fn selected_unique_source_ids(engine: &StudioEngine) -> Vec<SourceId> {
+    let Some(scene_id) = engine.active_edit_scene_id() else {
+        return Vec::new();
+    };
+    let Some(scene) = engine.get_scene(scene_id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in &scene.items {
+        if item.selected && !out.contains(&item.source_id) {
+            out.push(item.source_id);
+        }
+    }
+    out
+}
+
+/// Generates a unique source name in `engine` based on `base` (`"Base"`, `"Base 2"`, ...).
+fn next_unique_source_name_in_engine(engine: &StudioEngine, base: &str) -> String {
+    let names: Vec<String> = engine
+        .collection
+        .sources
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    next_unique_label(&names, base)
+}
+
+/// Deduplicates `base` against `existing` using `"<base> 2"`, `"<base> 3"`, ...
+fn next_unique_label(existing: &[String], base: &str) -> String {
+    if !existing.iter().any(|n| n == base) {
+        return base.to_owned();
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base} {n}");
+        if !existing.iter().any(|existing_name| existing_name == &candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Sanitizes a profile or collection name for use as a default exported filename stem.
+fn sanitize_export_stem(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Untitled".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Imports a ROBS TOML profile file into `runtime.config_dir/profiles/` and activates it.
+fn import_profile_from_file(runtime: &mut StudioRuntime, src_path: &Path) -> Result<String, String> {
+    let mut profile =
+        load_toml::<ProfileConfig>(src_path).map_err(|e| format!("Invalid profile TOML: {e}"))?;
+    if profile.name.trim().is_empty() {
+        profile.name = src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Imported Profile")
+            .to_owned();
+    }
+
+    let existing = runtime.list_profiles();
+    if existing.iter().any(|n| n == &profile.name) {
+        profile.name = next_unique_label(&existing, &profile.name);
+    }
+
+    let name = profile.name.clone();
+    let dst_dir = runtime.config_dir.join("profiles");
+    std::fs::create_dir_all(&dst_dir).map_err(|e| format!("Failed to create profiles dir: {e}"))?;
+    let dst_path = dst_dir.join(format!("{}.toml", sanitize_export_stem(&name)));
+    save_toml_atomic(&dst_path, &profile).map_err(|e| format!("Failed to write profile: {e}"))?;
+    runtime.switch_profile(&name)?;
+    Ok(name)
+}
+
+/// Imports a ROBS JSON scene collection file into `runtime.config_dir/scenes/` and activates it.
+fn import_collection_from_file(
+    runtime: &mut StudioRuntime,
+    src_path: &Path,
+) -> Result<String, String> {
+    let mut collection = load_json::<SceneCollection>(src_path)
+        .map_err(|e| format!("Invalid scene collection JSON: {e}"))?;
+    if collection.name.trim().is_empty() {
+        collection.name = src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Imported Collection")
+            .to_owned();
+    }
+
+    let existing = runtime.list_scene_collections();
+    if existing.iter().any(|n| n == &collection.name) {
+        collection.name = next_unique_label(&existing, &collection.name);
+    }
+
+    let name = collection.name.clone();
+    let dst_dir = runtime.config_dir.join("scenes");
+    std::fs::create_dir_all(&dst_dir).map_err(|e| format!("Failed to create scenes dir: {e}"))?;
+    let dst_path = dst_dir.join(format!("{}.json", sanitize_export_stem(&name)));
+    save_json_atomic(&dst_path, &collection)
+        .map_err(|e| format!("Failed to write scene collection: {e}"))?;
+    runtime.switch_scene_collection(&name)?;
+    Ok(name)
+}
+
+// =============================================================================
+// Internal Menu / Shortcut Helpers
+// =============================================================================
 
 /// Toggles fullscreen viewport state and updates `ui_state.fullscreen`.
 fn toggle_fullscreen_interface(ctx: &egui::Context, ui_state: &mut UiState) {
@@ -922,6 +2116,9 @@ fn resolve_source_size(
         if w > 0 && h > 0 {
             return Vec2::new(w as f32, h as f32);
         }
+        if source.width > 0 && source.height > 0 {
+            return Vec2::new(source.width as f32, source.height as f32);
+        }
     }
     canvas_size
 }
@@ -1013,9 +2210,12 @@ fn active_scene_id(engine: &StudioEngine) -> Option<SceneId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use robs_core::{BoundsType, SourceCaps, SourceKind};
+    use robs_core::{BoundsType, SourceCaps, SourceKind, Transform2D};
 
-    fn engine_with_single_selected_item(width: i64, height: i64) -> (StudioEngine, SceneId, SceneItemId) {
+    fn engine_with_single_selected_item(
+        width: i64,
+        height: i64,
+    ) -> (StudioEngine, SceneId, SceneItemId) {
         let mut engine = StudioEngine::new_default();
         let scene_id = engine.active_edit_scene_id().expect("default scene");
         let src_id = engine
@@ -1057,8 +2257,14 @@ mod tests {
         );
 
         // Flip horizontal & vertical.
-        assert_eq!(apply_transform_action(&mut engine, TransformAction::FlipHorizontal), 1);
-        assert_eq!(apply_transform_action(&mut engine, TransformAction::FlipVertical), 1);
+        assert_eq!(
+            apply_transform_action(&mut engine, TransformAction::FlipHorizontal),
+            1
+        );
+        assert_eq!(
+            apply_transform_action(&mut engine, TransformAction::FlipVertical),
+            1
+        );
         let tf = &engine.get_scene(scene_id).unwrap().get_item(item_id).unwrap().transform;
         assert_eq!(tf.scale, Vec2::new(-1.0, -1.0));
 
@@ -1070,12 +2276,18 @@ mod tests {
         assert_eq!(tf.scale, Vec2::ONE);
 
         // Center horizontally, vertically, and to screen on 1920x1080 canvas with 640x360 source.
-        assert_eq!(apply_transform_action(&mut engine, TransformAction::CenterHorizontally), 1);
+        assert_eq!(
+            apply_transform_action(&mut engine, TransformAction::CenterHorizontally),
+            1
+        );
         let tf = &engine.get_scene(scene_id).unwrap().get_item(item_id).unwrap().transform;
         assert!((tf.pos.x - 640.0).abs() < 1e-3);
         assert!((tf.pos.y - 0.0).abs() < 1e-3);
 
-        assert_eq!(apply_transform_action(&mut engine, TransformAction::CenterVertically), 1);
+        assert_eq!(
+            apply_transform_action(&mut engine, TransformAction::CenterVertically),
+            1
+        );
         let tf = &engine.get_scene(scene_id).unwrap().get_item(item_id).unwrap().transform;
         assert!((tf.pos.x - 640.0).abs() < 1e-3);
         assert!((tf.pos.y - 360.0).abs() < 1e-3);
@@ -1083,12 +2295,27 @@ mod tests {
         // Fit & Stretch set expected bounds types.
         assert_eq!(apply_transform_action(&mut engine, TransformAction::FitToScreen), 1);
         assert_eq!(
-            engine.get_scene(scene_id).unwrap().get_item(item_id).unwrap().transform.bounds_type,
+            engine
+                .get_scene(scene_id)
+                .unwrap()
+                .get_item(item_id)
+                .unwrap()
+                .transform
+                .bounds_type,
             BoundsType::ScaleInner
         );
-        assert_eq!(apply_transform_action(&mut engine, TransformAction::StretchToScreen), 1);
         assert_eq!(
-            engine.get_scene(scene_id).unwrap().get_item(item_id).unwrap().transform.bounds_type,
+            apply_transform_action(&mut engine, TransformAction::StretchToScreen),
+            1
+        );
+        assert_eq!(
+            engine
+                .get_scene(scene_id)
+                .unwrap()
+                .get_item(item_id)
+                .unwrap()
+                .transform
+                .bounds_type,
             BoundsType::Stretch
         );
 
@@ -1096,9 +2323,38 @@ mod tests {
         engine.set_item_locked(scene_id, item_id, true).expect("lock");
         assert_eq!(apply_transform_action(&mut engine, TransformAction::Reset), 0);
         assert_eq!(
-            engine.get_scene(scene_id).unwrap().get_item(item_id).unwrap().transform.bounds_type,
+            engine
+                .get_scene(scene_id)
+                .unwrap()
+                .get_item(item_id)
+                .unwrap()
+                .transform
+                .bounds_type,
             BoundsType::Stretch
         );
+    }
+
+    #[test]
+    fn transform_status_labels_are_strictly_ascii() {
+        let actions = [
+            TransformAction::Reset,
+            TransformAction::RotateCw90,
+            TransformAction::RotateCcw90,
+            TransformAction::Rotate180,
+            TransformAction::FlipHorizontal,
+            TransformAction::FlipVertical,
+            TransformAction::FitToScreen,
+            TransformAction::StretchToScreen,
+            TransformAction::CenterToScreen,
+            TransformAction::CenterHorizontally,
+            TransformAction::CenterVertically,
+        ];
+        for action in actions {
+            assert!(
+                action.status_label().is_ascii(),
+                "status label for {action:?} must be ASCII"
+            );
+        }
     }
 
     #[test]
@@ -1122,22 +2378,46 @@ mod tests {
         // Select bottommost item (id1) and move it up -> [id2, id1, id3].
         engine.get_scene_mut(scene_id).unwrap().select_item(id1, false);
         assert_eq!(apply_order_move(&mut engine, OrderMove::Up), 1);
-        let ids: Vec<_> = engine.get_scene(scene_id).unwrap().items.iter().map(|i| i.id).collect();
+        let ids: Vec<_> = engine
+            .get_scene(scene_id)
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.id)
+            .collect();
         assert_eq!(ids, vec![id2, id1, id3]);
 
         // Move to Top -> [id2, id3, id1].
         assert_eq!(apply_order_move(&mut engine, OrderMove::Top), 1);
-        let ids: Vec<_> = engine.get_scene(scene_id).unwrap().items.iter().map(|i| i.id).collect();
+        let ids: Vec<_> = engine
+            .get_scene(scene_id)
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.id)
+            .collect();
         assert_eq!(ids, vec![id2, id3, id1]);
 
         // Move Down -> [id2, id1, id3].
         assert_eq!(apply_order_move(&mut engine, OrderMove::Down), 1);
-        let ids: Vec<_> = engine.get_scene(scene_id).unwrap().items.iter().map(|i| i.id).collect();
+        let ids: Vec<_> = engine
+            .get_scene(scene_id)
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.id)
+            .collect();
         assert_eq!(ids, vec![id2, id1, id3]);
 
         // Move to Bottom -> [id1, id2, id3].
         assert_eq!(apply_order_move(&mut engine, OrderMove::Bottom), 1);
-        let ids: Vec<_> = engine.get_scene(scene_id).unwrap().items.iter().map(|i| i.id).collect();
+        let ids: Vec<_> = engine
+            .get_scene(scene_id)
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.id)
+            .collect();
         assert_eq!(ids, vec![id1, id2, id3]);
     }
 
@@ -1182,8 +2462,141 @@ mod tests {
         engine.create_scene("Scene 2").unwrap();
         assert_eq!(next_scene_name(&engine), "Scene 3");
         engine.create_scene("Scene 4").unwrap();
-        // Still picks "Scene 3" or next unused slot cleanly without collision.
         let candidate = next_scene_name(&engine);
         assert!(!engine.collection.scenes.iter().any(|s| s.name == candidate));
+    }
+
+    #[test]
+    fn clipboard_reference_and_duplicate_paste_preserve_attributes_and_respect_caps() {
+        let (mut engine, scene_id, item_id) = engine_with_single_selected_item(800, 450);
+        let orig_source_id = engine
+            .get_scene(scene_id)
+            .unwrap()
+            .get_item(item_id)
+            .unwrap()
+            .source_id;
+
+        // Attach a custom transform and a filter to the original item/source.
+        let mut custom_tf = Transform2D::default();
+        custom_tf.pos = Vec2::new(120.0, 80.0);
+        custom_tf.rot_deg = 15.0;
+        engine
+            .set_item_transform(scene_id, item_id, custom_tf.clone())
+            .unwrap();
+
+        let mut gain = FilterRecord::new("gain_filter", "Boost", true);
+        gain.settings.set_f64("db", 4.5);
+        engine.add_filter(orig_source_id, gain).unwrap();
+
+        let copied = vec![
+            engine
+                .get_scene(scene_id)
+                .unwrap()
+                .get_item(item_id)
+                .unwrap()
+                .clone(),
+        ];
+
+        // 1. Paste (Reference) shares the same SourceId and copies transform.
+        let ref_count = paste_items_reference_in_engine(&mut engine, &copied);
+        assert_eq!(ref_count, 1);
+        assert_eq!(engine.collection.sources.len(), 1);
+        assert_eq!(engine.get_scene(scene_id).unwrap().items.len(), 2);
+        let pasted_ref = &engine.get_scene(scene_id).unwrap().items[1];
+        assert_eq!(pasted_ref.source_id, orig_source_id);
+        assert_eq!(pasted_ref.transform.pos, Vec2::new(120.0, 80.0));
+        assert!(pasted_ref.selected);
+
+        // 2. Paste (Duplicate) creates a distinct SourceRecord with cloned filters and fresh FilterId.
+        let (dup_count, new_sources) = paste_items_duplicate_in_engine(&mut engine, &copied);
+        assert_eq!(dup_count, 1);
+        assert_eq!(new_sources.len(), 1);
+        let dup_src_id = new_sources[0];
+        assert_ne!(dup_src_id, orig_source_id);
+        assert_eq!(engine.collection.sources.len(), 2);
+        let dup_src = engine.get_source(dup_src_id).unwrap();
+        assert_eq!(dup_src.name, "Color 2");
+        assert_eq!(dup_src.filters.len(), 1);
+        assert_eq!(dup_src.filters[0].name, "Boost");
+        assert_ne!(
+            dup_src.filters[0].id,
+            engine.get_source(orig_source_id).unwrap().filters[0].id
+        );
+
+        // 3. DO_NOT_DUPLICATE source falls back to reference paste.
+        let locked_src = engine
+            .create_source(
+                "display_capture",
+                "Monitor",
+                SourceKind::Input,
+                SourceCaps::VIDEO | SourceCaps::DO_NOT_DUPLICATE,
+            )
+            .unwrap();
+        let locked_item_id = engine.add_source_to_scene(scene_id, locked_src).unwrap();
+        let locked_copy = vec![
+            engine
+                .get_scene(scene_id)
+                .unwrap()
+                .get_item(locked_item_id)
+                .unwrap()
+                .clone(),
+        ];
+        let (dup2_count, new_sources2) = paste_items_duplicate_in_engine(&mut engine, &locked_copy);
+        assert_eq!(dup2_count, 1);
+        assert!(new_sources2.is_empty());
+    }
+
+    #[test]
+    fn clipboard_transform_and_filter_paste_and_delete_selected() {
+        let (mut engine, scene_id, item1_id) = engine_with_single_selected_item(640, 360);
+        let src1 = engine
+            .get_scene(scene_id)
+            .unwrap()
+            .get_item(item1_id)
+            .unwrap()
+            .source_id;
+        let src2 = engine
+            .create_source("color_source", "Color B", SourceKind::Input, SourceCaps::VIDEO)
+            .unwrap();
+        let item2_id = engine.add_source_to_scene(scene_id, src2).unwrap();
+
+        // Paste transform to unlocked item2, skipping locked item1.
+        engine.set_item_locked(scene_id, item1_id, true).unwrap();
+        engine.get_scene_mut(scene_id).unwrap().select_item(item1_id, true);
+        engine.get_scene_mut(scene_id).unwrap().select_item(item2_id, true);
+
+        let mut tf = Transform2D::default();
+        tf.pos = Vec2::new(333.0, 222.0);
+        tf.scale = Vec2::new(1.5, 1.5);
+        assert_eq!(paste_transform_in_engine(&mut engine, &tf), 1);
+        assert_eq!(
+            engine.get_scene(scene_id).unwrap().get_item(item1_id).unwrap().transform.pos,
+            Vec2::ZERO
+        );
+        assert_eq!(
+            engine.get_scene(scene_id).unwrap().get_item(item2_id).unwrap().transform.pos,
+            Vec2::new(333.0, 222.0)
+        );
+
+        // Paste filters onto src2 twice -> verifies fresh FilterId and deduplicated names.
+        let mut f = FilterRecord::new("color_filter", "Color Correction", false);
+        f.settings.set_f64("gamma", 0.5);
+        let orig_fid = f.id;
+        let (added1, touched1) = paste_filters_in_engine(&mut engine, Some(src2), &[f.clone()]);
+        assert_eq!(added1, 1);
+        assert_eq!(touched1, vec![src2]);
+        let (added2, _) = paste_filters_in_engine(&mut engine, Some(src2), &[f]);
+        assert_eq!(added2, 1);
+        let src2_filters = &engine.get_source(src2).unwrap().filters;
+        assert_eq!(src2_filters.len(), 2);
+        assert_ne!(src2_filters[0].id, orig_fid);
+        assert_ne!(src2_filters[0].id, src2_filters[1].id);
+        assert_eq!(src2_filters[0].name, "Color Correction");
+        assert_eq!(src2_filters[1].name, "Color Correction 2");
+
+        // Remove all selected items (both item1 and item2 are selected).
+        let _ = src1;
+        assert_eq!(remove_selected_items_in_engine(&mut engine), 2);
+        assert!(engine.get_scene(scene_id).unwrap().items.is_empty());
     }
 }

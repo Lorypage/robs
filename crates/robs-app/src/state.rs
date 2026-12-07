@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use egui_dock::DockState;
 use glam::Vec2;
-use robs_core::{HandleKind, SceneId, SceneItemId, SnapGuide, SourceId, Transform2D};
+use robs_core::{
+    FilterRecord, HandleKind, SceneId, SceneItem, SceneItemId, SnapGuide, SourceId, Transform2D,
+};
 use robs_migrate::MigrationReport;
 
 use crate::updater::{DEFAULT_UPDATE_REPO, UpdateManager};
@@ -163,6 +165,75 @@ pub struct PreviewState {
     pub last_canvas_rect: Option<egui::Rect>,
 }
 
+/// Live state for the OBS-compatible Output Timer tool (`Tools -> Output Timer`).
+#[derive(Clone, Debug)]
+pub struct OutputTimerState {
+    /// Whether stopping streaming on a timer is enabled.
+    pub stream_enabled: bool,
+    /// Stream auto-stop duration in seconds.
+    pub stream_secs: u32,
+    /// Whether stopping recording on a timer is enabled.
+    pub record_enabled: bool,
+    /// Recording auto-stop duration in seconds.
+    pub record_secs: u32,
+    /// Automatically start the stream timer whenever streaming begins.
+    pub auto_start_stream: bool,
+    /// Automatically start the recording timer whenever recording begins.
+    pub auto_start_record: bool,
+    /// Pause the recording countdown whenever recording is paused.
+    pub pause_with_record: bool,
+    /// Active countdown seconds remaining for streaming (`None` when stopped).
+    pub stream_remaining_secs: Option<f64>,
+    /// Active countdown seconds remaining for recording (`None` when stopped).
+    pub record_remaining_secs: Option<f64>,
+}
+
+impl Default for OutputTimerState {
+    fn default() -> Self {
+        Self {
+            stream_enabled: false,
+            stream_secs: 0,
+            record_enabled: false,
+            record_secs: 0,
+            auto_start_stream: false,
+            auto_start_record: false,
+            pause_with_record: true,
+            stream_remaining_secs: None,
+            record_remaining_secs: None,
+        }
+    }
+}
+
+/// Live state for the OBS-compatible Automatic Scene Switcher tool.
+#[derive(Clone, Debug)]
+pub struct AutoSceneSwitcherState {
+    /// Whether automatic window-title scene switching is currently active.
+    pub active: bool,
+    /// Poll interval in milliseconds (default `300`).
+    pub check_interval_ms: u32,
+    /// Ordered list of `(window_title_pattern, target_scene_name)` rules.
+    pub rules: Vec<(String, String)>,
+    /// Optional fallback scene when no rule matches.
+    pub default_scene: Option<String>,
+    /// Most recently observed active window title.
+    pub last_matched_title: String,
+    /// Accumulated seconds since last poll.
+    pub poll_accum_secs: f32,
+}
+
+impl Default for AutoSceneSwitcherState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            check_interval_ms: 300,
+            rules: Vec::new(),
+            default_scene: None,
+            last_matched_title: String::new(),
+            poll_accum_secs: 0.0,
+        }
+    }
+}
+
 /// Top-level transient UI state shared across docks, menus, preview, and modal dialogs.
 pub struct UiState {
     /// `egui_dock` tree describing the position and visibility of all docks.
@@ -219,6 +290,30 @@ pub struct UiState {
     pub quick_transitions: Vec<(String, String, u32)>,
     /// Whether Studio Mode swaps Preview and Program scenes after a transition finishes.
     pub studio_swap_scenes: bool,
+    /// Clipboard buffer holding copied [`SceneItem`]s for Copy/Paste (Reference or Duplicate).
+    pub copied_items: Vec<SceneItem>,
+    /// Clipboard buffer holding a copied [`Transform2D`] for Copy/Paste Transform.
+    pub copied_transform: Option<Transform2D>,
+    /// Clipboard buffer holding copied [`FilterRecord`]s for Copy/Paste Filters.
+    pub copied_filters: Vec<FilterRecord>,
+    /// Whether the Remux Recordings dialog (`File -> Remux Recordings`) is open.
+    pub show_remux: bool,
+    /// Whether the Output Timer tool dialog (`Tools -> Output Timer`) is open.
+    pub show_output_timer: bool,
+    /// Whether the Auto-Configuration Wizard dialog (`Tools -> Auto-Configuration Wizard`) is open.
+    pub show_auto_config: bool,
+    /// Whether the Automatic Scene Switcher dialog (`Tools -> Automatic Scene Switcher`) is open.
+    pub show_scene_switcher: bool,
+    /// Whether the Missing Files dialog is open.
+    pub show_missing_files: bool,
+    /// Whether the Multiview window (`View -> Multiview`) is open.
+    pub show_multiview: bool,
+    /// Whether the Log Viewer dialog (`Help -> Log Files`) is open.
+    pub show_log_viewer: bool,
+    /// Live state and countdowns for the Output Timer tool.
+    pub output_timer: OutputTimerState,
+    /// Live rules and polling state for the Automatic Scene Switcher tool.
+    pub scene_switcher: AutoSceneSwitcherState,
 }
 
 impl UiState {
@@ -262,6 +357,18 @@ impl UiState {
                 ),
             ],
             studio_swap_scenes: true,
+            copied_items: Vec::new(),
+            copied_transform: None,
+            copied_filters: Vec::new(),
+            show_remux: false,
+            show_output_timer: false,
+            show_auto_config: false,
+            show_scene_switcher: false,
+            show_missing_files: false,
+            show_multiview: false,
+            show_log_viewer: false,
+            output_timer: OutputTimerState::default(),
+            scene_switcher: AutoSceneSwitcherState::default(),
         }
     }
 
@@ -351,5 +458,28 @@ mod tests {
                 .expect("instant subtraction"),
         ));
         assert!(ui.current_status_text().is_none());
+
+        // Verify clipboard and tool state defaults.
+        assert!(ui.copied_items.is_empty());
+        assert!(ui.copied_transform.is_none());
+        assert!(ui.copied_filters.is_empty());
+        assert!(!ui.show_remux);
+        assert!(!ui.show_output_timer);
+        assert!(!ui.show_auto_config);
+        assert!(!ui.show_scene_switcher);
+        assert!(!ui.show_missing_files);
+        assert!(!ui.show_multiview);
+        assert!(!ui.show_log_viewer);
+        assert!(!ui.output_timer.stream_enabled);
+        assert!(!ui.output_timer.record_enabled);
+        assert!(ui.output_timer.pause_with_record);
+        assert!(ui.output_timer.stream_remaining_secs.is_none());
+        assert!(ui.output_timer.record_remaining_secs.is_none());
+        assert!(!ui.scene_switcher.active);
+        assert_eq!(ui.scene_switcher.check_interval_ms, 300);
+        assert!(ui.scene_switcher.rules.is_empty());
+        assert!(ui.scene_switcher.default_scene.is_none());
+        assert!(ui.scene_switcher.last_matched_title.is_empty());
+        assert_eq!(ui.scene_switcher.poll_accum_secs, 0.0);
     }
 }

@@ -11,7 +11,10 @@ use robs_core::hotkeys::{
 use robs_core::persistence::{
     DockAreaPosition, DockLayoutConfig, DockPlacement, GlobalConfig, OutputMode, ProfileConfig,
 };
-use robs_core::types::{ColorFormat, ColorRange, ColorSpace, ScaleType, SpeakerLayout};
+use robs_core::types::{
+    AccessibilityPreset, ColorFormat, ColorRange, ColorSpace, FpsType, ScaleType, SpeakerLayout,
+    SplitFileMode,
+};
 use serde::Deserialize;
 
 use crate::detect::detect_obs_installation;
@@ -109,6 +112,72 @@ pub fn import_global_config(
     }
     if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "DrawSpacingHelpers") {
         cfg.ui.show_spacing_helpers = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "SideDocks") {
+        cfg.ui.side_docks = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "RecordWhenStreaming")
+        .or_else(|| lookup_bool(user_ini, global_ini, "General", "RecordWhenStreaming"))
+    {
+        cfg.record_when_streaming = v;
+    }
+    if let Some(v) = lookup_bool(
+        user_ini,
+        global_ini,
+        "BasicWindow",
+        "KeepRecordingWhenStreamStops",
+    )
+    .or_else(|| {
+        lookup_bool(
+            user_ini,
+            global_ini,
+            "General",
+            "KeepRecordingWhenStreamStops",
+        )
+    }) {
+        cfg.keep_recording_when_stream_stops = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "StudioModeLabels")
+        .or_else(|| lookup_bool(user_ini, global_ini, "General", "StudioModeLabels"))
+    {
+        cfg.studio_mode_labels = v;
+    }
+
+    // [Accessibility] RGB color overrides & preset
+    if let Some(v) = lookup_bool(user_ini, global_ini, "Accessibility", "OverrideColors") {
+        cfg.accessibility.override_colors = v;
+    }
+    if let Some(raw_preset) = lookup_ini(user_ini, global_ini, "Accessibility", "ColorPreset") {
+        if let Some(preset) = parse_accessibility_preset(raw_preset) {
+            cfg.accessibility.preset = preset;
+        }
+    }
+    if let Some(rgb) = lookup_rgb(user_ini, global_ini, "Accessibility", "SelectRed") {
+        cfg.accessibility.select_red = rgb;
+    }
+    if let Some(rgb) = lookup_rgb(user_ini, global_ini, "Accessibility", "SelectGreen") {
+        cfg.accessibility.select_green = rgb;
+    }
+    if let Some(rgb) = lookup_rgb(user_ini, global_ini, "Accessibility", "SelectBlue") {
+        cfg.accessibility.select_blue = rgb;
+    }
+    if let Some(rgb) = lookup_rgb(user_ini, global_ini, "Accessibility", "MixerGreen") {
+        cfg.accessibility.mixer_green = rgb;
+    }
+    if let Some(rgb) = lookup_rgb(user_ini, global_ini, "Accessibility", "MixerYellow") {
+        cfg.accessibility.mixer_yellow = rgb;
+    }
+    if let Some(rgb) = lookup_rgb(user_ini, global_ini, "Accessibility", "MixerRed") {
+        cfg.accessibility.mixer_red = rgb;
+    }
+    if let Some(rgb) = lookup_rgb(user_ini, global_ini, "Accessibility", "MixerGreenActive") {
+        cfg.accessibility.mixer_green_active = rgb;
+    }
+    if let Some(rgb) = lookup_rgb(user_ini, global_ini, "Accessibility", "MixerYellowActive") {
+        cfg.accessibility.mixer_yellow_active = rgb;
+    }
+    if let Some(rgb) = lookup_rgb(user_ini, global_ini, "Accessibility", "MixerRedActive") {
+        cfg.accessibility.mixer_red_active = rgb;
     }
 
     // [General] confirmation prompts (falling back to [BasicWindow] where some OBS versions store them)
@@ -874,6 +943,7 @@ fn import_video_section(ini: &ObsIni, profile: &mut ProfileConfig, warnings: &mu
     let fps_type = ini.get_u32("Video", "FPSType", 0);
     match fps_type {
         0 => {
+            profile.video.fps_type = FpsType::Common;
             if let Some(common) = ini.get("Video", "FPSCommon") {
                 if let Some((num, den)) = parse_common_fps(common) {
                     profile.video.fps_num = num;
@@ -886,6 +956,7 @@ fn import_video_section(ini: &ObsIni, profile: &mut ProfileConfig, warnings: &mu
             }
         }
         1 => {
+            profile.video.fps_type = FpsType::Integer;
             let fps_int = ini.get_u32("Video", "FPSInt", 0);
             if fps_int > 0 {
                 profile.video.fps_num = fps_int;
@@ -898,6 +969,7 @@ fn import_video_section(ini: &ObsIni, profile: &mut ProfileConfig, warnings: &mu
             }
         }
         2 => {
+            profile.video.fps_type = FpsType::Fractional;
             let num = ini.get_u32("Video", "FPSNum", 0);
             let den = ini.get_u32("Video", "FPSDen", 0);
             if num > 0 && den > 0 {
@@ -1005,6 +1077,13 @@ fn import_output_section(ini: &ObsIni, profile: &mut ProfileConfig, warnings: &m
         profile.network.stream_delay_secs =
             ini.get_u32("Output", "DelaySec", profile.network.stream_delay_secs);
     }
+    if ini.get("Output", "DelayPreserve").is_some() {
+        profile.network.stream_delay_preserve = ini.get_bool(
+            "Output",
+            "DelayPreserve",
+            profile.network.stream_delay_preserve,
+        );
+    }
     if ini.get("Output", "Reconnect").is_some() {
         profile.network.auto_reconnect =
             ini.get_bool("Output", "Reconnect", profile.network.auto_reconnect);
@@ -1027,6 +1106,29 @@ fn import_output_section(ini: &ObsIni, profile: &mut ProfileConfig, warnings: &m
     if ini.get("Output", "DynamicBitrate").is_some() {
         profile.network.dynamic_bitrate =
             ini.get_bool("Output", "DynamicBitrate", profile.network.dynamic_bitrate);
+    }
+    if let Some(bind_ip) = ini.get("Output", "BindIP").filter(|s| !s.is_empty()) {
+        profile.network.bind_ip = bind_ip.to_owned();
+    }
+    if ini.get("Output", "NewSocketLoopEnable").is_some() {
+        profile.network.new_socket_loop_enabled = ini.get_bool(
+            "Output",
+            "NewSocketLoopEnable",
+            profile.network.new_socket_loop_enabled,
+        );
+    }
+    if let Some(fmt) = ini
+        .get("Output", "FilenameFormatting")
+        .filter(|s| !s.is_empty())
+    {
+        profile.advanced_output.filename_formatting = fmt.to_owned();
+    }
+    if ini.get("Output", "AutoRemux").is_some() {
+        profile.advanced_output.auto_remux_mp4 =
+            ini.get_bool("Output", "AutoRemux", profile.advanced_output.auto_remux_mp4);
+    } else if ini.get("Video", "AutoRemux").is_some() {
+        profile.advanced_output.auto_remux_mp4 =
+            ini.get_bool("Video", "AutoRemux", profile.advanced_output.auto_remux_mp4);
     }
     if ini.get("Output", "IgnoreServiceLimits").is_some() {
         profile.stream.ignore_service_recommendations = ini.get_bool(
@@ -1180,11 +1282,31 @@ fn import_advanced_output_section(ini: &ObsIni, profile: &mut ProfileConfig) {
         adv.record_format = fmt.to_owned();
     }
 
-    let split_enabled = ini
-        .get("AdvOut", "RecSplitFile")
-        .and_then(parse_bool_str)
-        .unwrap_or(true);
+    let split_enabled_explicit = ini.get("AdvOut", "RecSplitFile").and_then(parse_bool_str);
+    if let Some(enabled) = split_enabled_explicit {
+        adv.split_enabled = enabled;
+    }
+    let split_enabled = split_enabled_explicit.unwrap_or(true);
     let split_type = ini.get("AdvOut", "RecSplitFileType");
+    if let Some(raw_type) = split_type {
+        if raw_type.eq_ignore_ascii_case("Time") {
+            adv.split_mode = SplitFileMode::Time;
+        } else if raw_type.eq_ignore_ascii_case("Size") {
+            adv.split_mode = SplitFileMode::Size;
+        } else if raw_type.eq_ignore_ascii_case("Manual") {
+            adv.split_mode = SplitFileMode::Manual;
+        }
+    }
+
+    if let Some(fmt) = ini
+        .get("AdvOut", "FilenameFormatting")
+        .filter(|s| !s.is_empty())
+    {
+        adv.filename_formatting = fmt.to_owned();
+    }
+    if ini.get("AdvOut", "AutoRemux").is_some() {
+        adv.auto_remux_mp4 = ini.get_bool("AdvOut", "AutoRemux", adv.auto_remux_mp4);
+    }
 
     if split_enabled {
         let allow_time = split_type
@@ -1470,6 +1592,7 @@ fn import_service_json(path: &Path, profile: &mut ProfileConfig, warnings: &mut 
         infer_stream_protocol(stype, &profile.stream.service, &profile.stream.server);
 
     if parsed.settings.bwtest == Some(true) {
+        profile.stream.bandwidth_test = true;
         warnings.push(
             "OBS bandwidth test mode (bwtest=true) was enabled in service.json".to_owned(),
         );
@@ -1585,6 +1708,8 @@ fn parse_color_format(raw: &str) -> Option<ColorFormat> {
         "BGRA" => Some(ColorFormat::Bgra),
         "P010" => Some(ColorFormat::P010),
         "I010" => Some(ColorFormat::I010),
+        "P216" => Some(ColorFormat::P216),
+        "P416" => Some(ColorFormat::P416),
         _ => None,
     }
 }
@@ -1658,6 +1783,62 @@ fn lookup_f64(
     lookup_ini(primary, fallback, section, key)
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite())
+}
+
+/// Looks up an OBS RGB color value across `primary` then `fallback`.
+fn lookup_rgb(
+    primary: Option<&ObsIni>,
+    fallback: Option<&ObsIni>,
+    section: &str,
+    key: &str,
+) -> Option<[u8; 3]> {
+    lookup_ini(primary, fallback, section, key).and_then(parse_obs_rgb_color)
+}
+
+/// Parses an OBS Studio `[Accessibility]` color token into `[r, g, b]`.
+///
+/// Supports `#RRGGBB`, `#AARRGGBB`, `0xRRGGBB`, `0xAARRGGBB`, and decimal `u32`
+/// (`QRgb` `0xFFRRGGBB` or `0x00RRGGBB` as written by OBS Studio's Qt settings dialog).
+fn parse_obs_rgb_color(raw: &str) -> Option<[u8; 3]> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(hex) = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        if hex.len() == 6 || hex.len() == 8 {
+            let val = u32::from_str_radix(hex, 16).ok()?;
+            return Some([
+                ((val >> 16) & 0xFF) as u8,
+                ((val >> 8) & 0xFF) as u8,
+                (val & 0xFF) as u8,
+            ]);
+        }
+        return None;
+    }
+
+    let val = trimmed.parse::<u32>().ok()?;
+    Some([
+        ((val >> 16) & 0xFF) as u8,
+        ((val >> 8) & 0xFF) as u8,
+        (val & 0xFF) as u8,
+    ])
+}
+
+/// Parses an OBS `[Accessibility] ColorPreset` value into [`AccessibilityPreset`].
+fn parse_accessibility_preset(raw: &str) -> Option<AccessibilityPreset> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "default" => Some(AccessibilityPreset::Default),
+        "1" | "colorblind" | "color_blind" | "color-blind" => {
+            Some(AccessibilityPreset::ColorBlind)
+        }
+        "2" | "custom" => Some(AccessibilityPreset::Custom),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -2024,6 +2205,8 @@ mod tests {
         assert_eq!(parse_color_format("BGRA"), Some(ColorFormat::Bgra));
         assert_eq!(parse_color_format("P010"), Some(ColorFormat::P010));
         assert_eq!(parse_color_format("I010"), Some(ColorFormat::I010));
+        assert_eq!(parse_color_format("P216"), Some(ColorFormat::P216));
+        assert_eq!(parse_color_format("P416"), Some(ColorFormat::P416));
 
         assert_eq!(parse_color_space("601"), Some(ColorSpace::Bt601));
         assert_eq!(parse_color_space("709"), Some(ColorSpace::Bt709));
@@ -2293,6 +2476,73 @@ mod tests {
             load_obs_ui_layout_from_dir(&dir).expect("load ui layout from dir");
         assert!(loaded_vertical);
         assert_eq!(loaded_layout, cfg.ui.dock_layout);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_obs32_accessibility_global_and_profile_fields() {
+        let user_ini = ObsIni::parse_str(
+            "[BasicWindow]\n\
+             SideDocks=true\n\
+             RecordWhenStreaming=true\n\
+             KeepRecordingWhenStreamStops=true\n\
+             StudioModeLabels=false\n\
+             [Accessibility]\n\
+             OverrideColors=true\n\
+             ColorPreset=2\n\
+             MixerGreen=#112233\n\
+             MixerYellow=#FF445566\n\
+             MixerRed=0x778899\n\
+             MixerGreenActive=4281848391\n\
+             MixerYellowActive=15052580\n\
+             MixerRedActive=#E33B57\n",
+        );
+
+        let global = import_global_config(None, Some(&user_ini));
+        assert!(global.ui.side_docks);
+        assert!(global.record_when_streaming);
+        assert!(global.keep_recording_when_stream_stops);
+        assert!(!global.studio_mode_labels);
+        assert!(global.accessibility.override_colors);
+        assert_eq!(global.accessibility.preset, AccessibilityPreset::Custom);
+        assert_eq!(global.accessibility.mixer_green, [0x11, 0x22, 0x33]);
+        assert_eq!(global.accessibility.mixer_yellow, [0x44, 0x55, 0x66]);
+        assert_eq!(global.accessibility.mixer_red, [0x77, 0x88, 0x99]);
+        // 4281848391 == 0xFF37D247
+        assert_eq!(global.accessibility.mixer_green_active, [0x37, 0xD2, 0x47]);
+        // 15052580 == 0x00E5AF24
+        assert_eq!(global.accessibility.mixer_yellow_active, [0xE5, 0xAF, 0x24]);
+        assert_eq!(global.accessibility.mixer_red_active, [0xE3, 0x3B, 0x57]);
+
+        let dir = unique_temp_dir("obs32_profile_fields");
+        let basic_ini = "[General]\n\
+            Name=OBS 32 Full\n\
+            [Video]\n\
+            FPSType=1\n\
+            FPSInt=60\n\
+            ColorFormat=P416\n\
+            [Output]\n\
+            FilenameFormatting=%CCYY-%MM-%DD_%hh-%mm-%ss\n\
+            AutoRemux=true\n\
+            BindIP=10.0.0.5\n\
+            NewSocketLoopEnable=true\n\
+            DelayPreserve=false\n";
+        fs::write(dir.join("basic.ini"), basic_ini).unwrap();
+
+        let imported = import_profile_dir(&dir).expect("import obs32 profile");
+        assert!(imported.warnings.is_empty());
+        let p = &imported.profile;
+        assert_eq!(p.video.fps_type, FpsType::Integer);
+        assert_eq!(p.video.color_format, ColorFormat::P416);
+        assert_eq!(
+            p.advanced_output.filename_formatting,
+            "%CCYY-%MM-%DD_%hh-%mm-%ss"
+        );
+        assert!(p.advanced_output.auto_remux_mp4);
+        assert_eq!(p.network.bind_ip, "10.0.0.5");
+        assert!(p.network.new_socket_loop_enabled);
+        assert!(!p.network.stream_delay_preserve);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

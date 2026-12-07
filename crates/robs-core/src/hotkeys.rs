@@ -9,7 +9,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{SceneId, SceneItemId, SourceId};
+use crate::ids::{SceneId, SceneItemId, SourceId, TransitionId};
 
 /// Modifier keys held simultaneously with a primary key in a [`KeyCombination`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,24 +116,54 @@ pub enum HotkeyAction {
     StartRecording,
     /// Stop local recording output.
     StopRecording,
-    /// Pause or resume local recording output.
+    /// Pause local recording output.
     PauseRecording,
+    /// Resume a paused local recording output.
+    UnpauseRecording,
+    /// Toggle local recording output between paused and running.
+    TogglePauseRecording,
     /// Flush the current replay buffer to disk.
     SaveReplayBuffer,
     /// Toggle Studio Mode (dual preview/program).
     ToggleStudioMode,
     /// Trigger the active scene transition in Studio Mode.
     TriggerTransition,
+    /// Trigger a specific scene transition preset by identifier.
+    TriggerSpecificTransition(TransitionId),
+    /// Toggle preview canvas rendering on or off.
+    TogglePreview,
+    /// Capture a screenshot of the current preview output.
+    ScreenshotPreview,
+    /// Capture a screenshot of the currently selected source.
+    ScreenshotSource,
     /// Switch to the specified scene.
     SwitchScene(SceneId),
     /// Toggle audio mute on the specified source.
     ToggleMute(SourceId),
+    /// Explicitly mute audio on the specified source.
+    MuteSource(SourceId),
+    /// Explicitly unmute audio on the specified source.
+    UnmuteSource(SourceId),
     /// Hold-to-mute on the specified source.
     PushToMute(SourceId),
     /// Hold-to-unmute (talk) on the specified source.
     PushToTalk(SourceId),
     /// Toggle visibility of a scene item inside a scene.
     ToggleItemVisible(SceneId, SceneItemId),
+    /// Explicitly show a scene item inside a scene.
+    ShowSceneItem {
+        /// Identifier of the parent scene.
+        scene_id: SceneId,
+        /// Identifier of the scene item to show.
+        item_id: SceneItemId,
+    },
+    /// Explicitly hide a scene item inside a scene.
+    HideSceneItem {
+        /// Identifier of the parent scene.
+        scene_id: SceneId,
+        /// Identifier of the scene item to hide.
+        item_id: SceneItemId,
+    },
     /// Extension or user-defined custom action identifier.
     Custom(String),
 }
@@ -425,5 +455,58 @@ mod tests {
         let json = reg.to_json().expect("serialize registry");
         let parsed = HotkeyRegistry::from_json(&json).expect("deserialize registry");
         assert_eq!(reg, parsed);
+    }
+
+    #[test]
+    fn obs32_hotkey_action_variants_roundtrip() {
+        let source_id = SourceId::new();
+        let scene_id = SceneId::new();
+        let item_id = SceneItemId::new(7);
+        let transition_id = TransitionId::new();
+
+        let actions = [
+            ("mute", HotkeyAction::MuteSource(source_id)),
+            ("unmute", HotkeyAction::UnmuteSource(source_id)),
+            (
+                "show_item",
+                HotkeyAction::ShowSceneItem { scene_id, item_id },
+            ),
+            (
+                "hide_item",
+                HotkeyAction::HideSceneItem { scene_id, item_id },
+            ),
+            ("transition_active", HotkeyAction::TriggerTransition),
+            (
+                "transition_id",
+                HotkeyAction::TriggerSpecificTransition(transition_id),
+            ),
+            ("rec_pause", HotkeyAction::PauseRecording),
+            ("rec_unpause", HotkeyAction::UnpauseRecording),
+            ("rec_toggle_pause", HotkeyAction::TogglePauseRecording),
+            ("replay_save", HotkeyAction::SaveReplayBuffer),
+            ("preview_toggle", HotkeyAction::TogglePreview),
+            ("screenshot_preview", HotkeyAction::ScreenshotPreview),
+            ("screenshot_source", HotkeyAction::ScreenshotSource),
+        ];
+
+        let mut reg = HotkeyRegistry::new();
+        for (idx, (id, action)) in actions.iter().enumerate() {
+            reg.register(HotkeyBinding::new(*id, *id, action.clone()));
+            reg.bind(id, KeyCombination::key_only(format!("F{}", idx + 1)));
+        }
+
+        assert_eq!(reg.len(), actions.len());
+        let json = reg.to_json().expect("serialize OBS 32 hotkeys");
+        let back = HotkeyRegistry::from_json(&json).expect("deserialize OBS 32 hotkeys");
+        assert_eq!(back, reg);
+
+        assert_eq!(
+            back.match_combo(&KeyCombination::key_only("F1")),
+            vec![&HotkeyAction::MuteSource(source_id)]
+        );
+        assert_eq!(
+            back.match_combo(&KeyCombination::key_only("F6")),
+            vec![&HotkeyAction::TriggerSpecificTransition(transition_id)]
+        );
     }
 }

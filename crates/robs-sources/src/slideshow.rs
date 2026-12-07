@@ -116,6 +116,8 @@ pub struct SlideshowSource {
     active_transition: Option<ActiveTransition>,
     /// Whether `Once` playback has reached the end of the slideshow.
     finished: bool,
+    /// Whether automatic playback is currently paused or stopped.
+    paused: bool,
     /// Whether the slideshow is currently hidden to transparent.
     hidden: bool,
     /// Current composited output frame returned by [`SourceRuntime::video_frame`].
@@ -150,6 +152,7 @@ impl SlideshowSource {
             slide_elapsed_ms: 0.0,
             active_transition: None,
             finished: false,
+            paused: false,
             hidden: false,
             output_frame: None,
             generation: 0,
@@ -196,6 +199,57 @@ impl SlideshowSource {
     #[must_use]
     pub fn is_transitioning(&self) -> bool {
         self.active_transition.is_some()
+    }
+
+    /// Returns `true` if slideshow playback is currently paused or stopped.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Returns `true` if the slideshow has loaded slides and is actively playing.
+    #[must_use]
+    pub fn is_playing(&self) -> bool {
+        !self.slides.is_empty()
+            && !self.paused
+            && !self.finished
+            && self.advance_mode == SlideAdvanceMode::Auto
+    }
+
+    /// Starts or resumes automatic slideshow playback.
+    ///
+    /// If playback had finished in [`SlidePlaybackMode::Once`], this restarts from the first slide.
+    pub fn play(&mut self) {
+        if self.slides.is_empty() {
+            return;
+        }
+        if self.finished {
+            self.restart();
+        } else {
+            self.paused = false;
+        }
+    }
+
+    /// Pauses automatic slideshow advancement and any active fade transition.
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    /// Stops slideshow playback and resets to the first slide.
+    pub fn stop(&mut self) {
+        self.paused = true;
+        self.finished = false;
+        self.hidden = false;
+        self.slide_elapsed_ms = 0.0;
+        self.active_transition = None;
+        if self.slides.is_empty() {
+            self.current_index = 0;
+            self.output_frame = None;
+        } else {
+            self.current_index = 0;
+            self.align_random_cursor_to_current();
+            self.set_output_to_slide(0);
+        }
     }
 
     /// Appends an in-memory slide from straight (non-premultiplied) RGBA8 pixel data.
@@ -285,9 +339,10 @@ impl SlideshowSource {
         self.begin_transition(from, Some(target), 0.0);
     }
 
-    /// Restarts the slideshow from the beginning, clearing any finished/hidden state.
+    /// Restarts the slideshow from the beginning, clearing any finished/hidden/paused state.
     pub fn restart(&mut self) {
         self.finished = false;
+        self.paused = false;
         self.hidden = false;
         self.slide_elapsed_ms = 0.0;
         self.active_transition = None;
@@ -736,7 +791,7 @@ impl SourceRuntime for SlideshowSource {
     }
 
     fn tick(&mut self, dt_sec: f32) {
-        if !dt_sec.is_finite() || dt_sec <= 0.0 || self.slides.is_empty() {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 || self.slides.is_empty() || self.paused {
             return;
         }
 
@@ -778,6 +833,38 @@ impl SourceRuntime for SlideshowSource {
 
     fn video_frame(&self) -> Option<&VideoFrameRgba> {
         self.output_frame.as_ref()
+    }
+
+    fn media_play(&mut self) {
+        self.play();
+    }
+
+    fn media_pause(&mut self) {
+        self.pause();
+    }
+
+    fn media_restart(&mut self) {
+        self.restart();
+    }
+
+    fn media_stop(&mut self) {
+        self.stop();
+    }
+
+    fn media_next(&mut self) {
+        self.next_slide();
+    }
+
+    fn media_previous(&mut self) {
+        self.prev_slide();
+    }
+
+    fn media_is_playing(&self) -> bool {
+        self.is_playing()
+    }
+
+    fn media_slide_status(&self) -> Option<(usize, usize)> {
+        (!self.slides.is_empty()).then_some((self.current_index, self.slides.len()))
     }
 }
 
@@ -1170,5 +1257,59 @@ mod tests {
         // Center pixel (1, 1) has both red & green @ 50%: [100, 100, 0, 255].
         let center_idx = (1 * 4 + 1) * 4;
         assert_eq!(&mid.data[center_idx..center_idx + 4], &[100, 100, 0, 255]);
+    }
+
+    #[test]
+    fn source_runtime_transport_controls_drive_slideshow() {
+        let mut ss = SlideshowSource::new();
+        let rt: &mut dyn SourceRuntime = &mut ss;
+        assert!(!rt.media_is_playing());
+        assert_eq!(rt.media_slide_status(), None);
+
+        ss.add_in_memory_slide(2, 2, solid_rgba(2, 2, [255, 0, 0, 255]));
+        ss.add_in_memory_slide(2, 2, solid_rgba(2, 2, [0, 255, 0, 255]));
+        ss.add_in_memory_slide(2, 2, solid_rgba(2, 2, [0, 0, 255, 255]));
+
+        let mut settings = ss.default_settings();
+        settings.set_str("slide_mode", "mode_auto");
+        settings.set_str("transition", "cut");
+        settings.set_i64("slide_time", 1000);
+        ss.apply_settings(&settings);
+
+        let rt: &mut dyn SourceRuntime = &mut ss;
+        assert!(rt.media_is_playing());
+        assert_eq!(rt.media_slide_status(), Some((0, 3)));
+
+        // Pause freezes auto-advance.
+        rt.media_pause();
+        assert!(!rt.media_is_playing());
+        rt.tick(5.0);
+        assert_eq!(rt.media_slide_status(), Some((0, 3)));
+
+        // Next / previous navigate slides through trait object.
+        rt.media_next();
+        assert_eq!(rt.media_slide_status(), Some((1, 3)));
+        rt.media_next();
+        assert_eq!(rt.media_slide_status(), Some((2, 3)));
+        rt.media_previous();
+        assert_eq!(rt.media_slide_status(), Some((1, 3)));
+
+        // Play resumes auto-advance.
+        rt.media_play();
+        assert!(rt.media_is_playing());
+        rt.tick(1.0);
+        assert_eq!(rt.media_slide_status(), Some((2, 3)));
+
+        // Stop pauses and rewinds to slide 0.
+        rt.media_stop();
+        assert!(!rt.media_is_playing());
+        assert_eq!(rt.media_slide_status(), Some((0, 3)));
+
+        // Restart rewinds and resumes playing.
+        rt.media_next();
+        assert_eq!(rt.media_slide_status(), Some((1, 3)));
+        rt.media_restart();
+        assert!(rt.media_is_playing());
+        assert_eq!(rt.media_slide_status(), Some((0, 3)));
     }
 }

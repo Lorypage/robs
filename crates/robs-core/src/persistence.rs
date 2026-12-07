@@ -18,7 +18,10 @@ use crate::ids::{SceneId, TransitionId};
 use crate::scene::Scene;
 use crate::source::{SourceRecord, TransitionRecord};
 use crate::transform::SnapConfig;
-use crate::types::{AudioInfo, VideoInfo};
+use crate::types::{
+    AccessibilityPreset, AdvancedRecType, AudioInfo, HotkeyFocusType, IpFamily, MeterDecayRate,
+    PeakMeterType, ProcessPriority, ScaleType, SplitFileMode, UiDensity, VideoInfo,
+};
 
 /// Current schema version for serialized [`SceneCollection`] files.
 pub const SCENE_COLLECTION_VERSION: u32 = 1;
@@ -99,6 +102,30 @@ pub struct StreamConfig {
     pub protocol: String,
     /// Ignore service-enforced bitrate/keyframe/encoder recommendations.
     pub ignore_service_recommendations: bool,
+    /// Explicit custom ingest server URL when `service == "Custom"`.
+    pub custom_server: String,
+    /// Enable username/password authentication for RTMP/custom servers.
+    pub use_auth: bool,
+    /// Authentication username when [`Self::use_auth`] is enabled.
+    pub auth_username: String,
+    /// Authentication password when [`Self::use_auth`] is enabled.
+    pub auth_password: String,
+    /// Enable Twitch / ingest bandwidth test mode (does not go live).
+    pub bandwidth_test: bool,
+    /// Selected Twitch chat add-on integration (`"None"`, `"BTTV"`, `"FFZ"`, `"BTTV + FFZ"`).
+    pub twitch_addon: String,
+    /// Enable Enhanced Broadcasting / Multitrack Video encoding.
+    pub multitrack_video_enabled: bool,
+    /// Automatically choose maximum aggregate bitrate for Multitrack Video.
+    pub multitrack_max_bitrate_auto: bool,
+    /// Manual maximum aggregate bitrate in kbps for Multitrack Video.
+    pub multitrack_max_bitrate_kbps: u32,
+    /// Automatically choose maximum simultaneous video tracks for Multitrack Video.
+    pub multitrack_max_tracks_auto: bool,
+    /// Manual maximum number of simultaneous video tracks for Multitrack Video.
+    pub multitrack_max_tracks: u32,
+    /// Number of WHIP simulcast video layers (`1` = single layer).
+    pub whip_simulcast_layers: u32,
 }
 
 impl Default for StreamConfig {
@@ -109,6 +136,18 @@ impl Default for StreamConfig {
             stream_key: String::new(),
             protocol: "RTMP".to_owned(),
             ignore_service_recommendations: false,
+            custom_server: String::new(),
+            use_auth: false,
+            auth_username: String::new(),
+            auth_password: String::new(),
+            bandwidth_test: false,
+            twitch_addon: "None".to_owned(),
+            multitrack_video_enabled: false,
+            multitrack_max_bitrate_auto: true,
+            multitrack_max_bitrate_kbps: 10_000,
+            multitrack_max_tracks_auto: true,
+            multitrack_max_tracks: 5,
+            whip_simulcast_layers: 1,
         }
     }
 }
@@ -139,6 +178,26 @@ pub struct SimpleOutputConfig {
     pub replay_buffer_secs: u32,
     /// Maximum memory footprint for the replay buffer in megabytes.
     pub replay_buffer_max_mb: u32,
+    /// Expose advanced encoder preset and custom option fields in Simple mode.
+    pub use_advanced_encoder: bool,
+    /// Custom space-separated encoder options passed to x264/encoder in Simple mode.
+    pub custom_encoder_settings: String,
+    /// Enable separate Twitch VOD audio track in Simple streaming mode.
+    pub vod_track_enabled: bool,
+    /// Replace spaces with underscores in automatically generated recording filenames.
+    pub filename_without_space: bool,
+    /// Recording video encoder override in Simple mode (e.g. `"Same as stream"`).
+    pub rec_encoder: String,
+    /// Recording audio encoder identifier in Simple mode (e.g. `"aac"`).
+    pub rec_audio_encoder: String,
+    /// 6-bit bitmask of audio tracks recorded in Simple mode (bit 0 = track 1).
+    pub rec_tracks_mask: u8,
+    /// Custom muxer key/value options for Simple mode recordings.
+    pub custom_muxer_settings: String,
+    /// Filename prefix prepended to saved Simple replay buffer clips.
+    pub replay_buffer_prefix: String,
+    /// Filename suffix appended to saved Simple replay buffer clips.
+    pub replay_buffer_suffix: String,
 }
 
 impl Default for SimpleOutputConfig {
@@ -155,11 +214,21 @@ impl Default for SimpleOutputConfig {
             replay_buffer_enabled: false,
             replay_buffer_secs: 20,
             replay_buffer_max_mb: 512,
+            use_advanced_encoder: false,
+            custom_encoder_settings: String::new(),
+            vod_track_enabled: false,
+            filename_without_space: false,
+            rec_encoder: "Same as stream".to_owned(),
+            rec_audio_encoder: "aac".to_owned(),
+            rec_tracks_mask: 1,
+            custom_muxer_settings: String::new(),
+            replay_buffer_prefix: "Replay".to_owned(),
+            replay_buffer_suffix: String::new(),
         }
     }
 }
 
-/// Advanced-mode multi-track audio and recording configuration.
+/// Advanced-mode streaming, recording, multi-track audio, and replay buffer configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdvancedOutputConfig {
@@ -179,6 +248,108 @@ pub struct AdvancedOutputConfig {
     pub split_time_secs: Option<u32>,
     /// Optional automatic file split threshold in megabytes.
     pub split_size_mb: Option<u64>,
+
+    // --- Streaming sub-tab ---
+    /// Video encoder identifier for Advanced streaming (e.g. `"obs_x264"`).
+    pub video_encoder: String,
+    /// Audio encoder identifier for Advanced streaming (e.g. `"ffmpeg_aac"`).
+    pub audio_encoder: String,
+    /// 6-bit bitmask of audio tracks enabled for multi-track streaming.
+    pub stream_multi_tracks_mask: u8,
+    /// Enable separate VOD audio track for Advanced streaming.
+    pub vod_track_enabled: bool,
+    /// 1-based audio track index used for the separate VOD track (`1..=6`).
+    pub vod_track: u8,
+    /// Enable encoder-level output rescaling for Advanced streaming.
+    pub rescale_enabled: bool,
+    /// Scaling filter used when [`Self::rescale_enabled`] is active.
+    pub rescale_filter: ScaleType,
+    /// Target width in pixels when streaming rescale is enabled.
+    pub rescale_width: u32,
+    /// Target height in pixels when streaming rescale is enabled.
+    pub rescale_height: u32,
+    /// Streaming video encoder rate control mode (e.g. `"CBR"`, `"VBR"`, `"CRF"`).
+    pub rate_control: String,
+    /// Streaming video target bitrate in kilobits per second.
+    pub bitrate_kbps: u32,
+    /// Override the encoder VBV buffer size with [`Self::bufsize_kbps`].
+    pub use_custom_bufsize: bool,
+    /// Custom VBV buffer size in kilobits per second.
+    pub bufsize_kbps: u32,
+    /// Streaming keyframe interval in seconds (`0` = auto).
+    pub keyint_sec: u32,
+    /// Streaming video encoder preset (e.g. `"veryfast"`, `"p5"`).
+    pub preset: String,
+    /// Streaming video codec profile (e.g. `"high"`, `"main"`, `"baseline"`).
+    pub profile: String,
+    /// Streaming video encoder tuning option (e.g. `"(None)"`, `"zerolatency"`).
+    pub tune: String,
+    /// Custom x264 / video encoder options string for streaming.
+    pub custom_x264_opts: String,
+
+    // --- Recording sub-tab ---
+    /// Advanced recording backend type (`Standard` or `CustomFfmpeg`).
+    pub rec_type: AdvancedRecType,
+    /// Replace spaces with underscores in automatically generated recording filenames.
+    pub filename_without_space: bool,
+    /// Recording video encoder identifier (e.g. `"Use stream encoder"`, `"obs_x264"`).
+    pub rec_video_encoder: String,
+    /// Recording audio encoder identifier (e.g. `"ffmpeg_aac"`).
+    pub rec_audio_encoder: String,
+    /// Enable encoder-level rescaling for Advanced recordings.
+    pub rec_rescale_enabled: bool,
+    /// Target width in pixels when recording rescale is enabled.
+    pub rec_rescale_width: u32,
+    /// Target height in pixels when recording rescale is enabled.
+    pub rec_rescale_height: u32,
+    /// Recording video encoder rate control mode (e.g. `"CQP"`, `"CBR"`, `"VBR"`).
+    pub rec_rate_control: String,
+    /// Recording target bitrate in kilobits per second.
+    pub rec_bitrate_kbps: u32,
+    /// Constant quantization parameter (CQP / CRF) level for recordings.
+    pub rec_cq_level: u32,
+    /// Recording keyframe interval in seconds (`0` = auto).
+    pub rec_keyint_sec: u32,
+    /// Recording video encoder preset (e.g. `"p5"`, `"veryfast"`).
+    pub rec_preset: String,
+    /// Recording video codec profile (e.g. `"high"`, `"main"`).
+    pub rec_profile: String,
+    /// Recording video encoder tuning mode (e.g. `"hq"`, `"ll"`).
+    pub rec_tune: String,
+    /// Custom video encoder options string for Advanced recordings.
+    pub rec_custom_opts: String,
+    /// Custom muxer settings passed to the recording container muxer.
+    pub custom_muxer_settings: String,
+    /// Enable automatic recording file splitting.
+    pub split_enabled: bool,
+    /// Trigger mode used when automatic file splitting is enabled.
+    pub split_mode: SplitFileMode,
+    /// Filename formatting template (OBS date/time tokens, e.g. `"%CCYY-%MM-%DD %hh-%mm-%ss"`).
+    pub filename_formatting: String,
+    /// Overwrite an existing recording file if the formatted filename already exists.
+    pub overwrite_if_exists: bool,
+    /// Automatically remux recordings (e.g. MKV/FLV) to MP4 upon stopping.
+    pub auto_remux_mp4: bool,
+    /// Destination path or URL for Custom FFmpeg output mode.
+    pub ffmpeg_url: String,
+    /// Container format name for Custom FFmpeg output mode (e.g. `"mp4"`).
+    pub ffmpeg_format: String,
+    /// Video bitrate in kbps for Custom FFmpeg output mode.
+    pub ffmpeg_video_bitrate_kbps: u32,
+    /// Audio bitrate in kbps for Custom FFmpeg output mode.
+    pub ffmpeg_audio_bitrate_kbps: u32,
+
+    // --- Replay Buffer sub-tab ---
+    /// Enable the replay buffer in Advanced output mode.
+    pub replay_buffer_enabled: bool,
+    /// Maximum replay buffer duration in seconds in Advanced output mode.
+    pub replay_buffer_secs: u32,
+    /// Maximum replay buffer memory in megabytes in Advanced output mode.
+    pub replay_buffer_max_mb: u32,
+    /// Filename prefix prepended to saved Advanced replay buffer clips.
+    pub replay_buffer_prefix: String,
+    /// Filename suffix appended to saved Advanced replay buffer clips.
+    pub replay_buffer_suffix: String,
 }
 
 impl Default for AdvancedOutputConfig {
@@ -199,6 +370,103 @@ impl Default for AdvancedOutputConfig {
             record_format: "hybrid_mp4".to_owned(),
             split_time_secs: None,
             split_size_mb: None,
+            video_encoder: "obs_x264".to_owned(),
+            audio_encoder: "ffmpeg_aac".to_owned(),
+            stream_multi_tracks_mask: 1,
+            vod_track_enabled: false,
+            vod_track: 2,
+            rescale_enabled: false,
+            rescale_filter: ScaleType::Bicubic,
+            rescale_width: 1920,
+            rescale_height: 1080,
+            rate_control: "CBR".to_owned(),
+            bitrate_kbps: 6_000,
+            use_custom_bufsize: false,
+            bufsize_kbps: 6_000,
+            keyint_sec: 2,
+            preset: "veryfast".to_owned(),
+            profile: "high".to_owned(),
+            tune: "(None)".to_owned(),
+            custom_x264_opts: String::new(),
+            rec_type: AdvancedRecType::Standard,
+            filename_without_space: false,
+            rec_video_encoder: "Use stream encoder".to_owned(),
+            rec_audio_encoder: "ffmpeg_aac".to_owned(),
+            rec_rescale_enabled: false,
+            rec_rescale_width: 1920,
+            rec_rescale_height: 1080,
+            rec_rate_control: "CQP".to_owned(),
+            rec_bitrate_kbps: 16_000,
+            rec_cq_level: 20,
+            rec_keyint_sec: 0,
+            rec_preset: "p5".to_owned(),
+            rec_profile: "high".to_owned(),
+            rec_tune: "hq".to_owned(),
+            rec_custom_opts: String::new(),
+            custom_muxer_settings: String::new(),
+            split_enabled: false,
+            split_mode: SplitFileMode::Time,
+            filename_formatting: "%CCYY-%MM-%DD %hh-%mm-%ss".to_owned(),
+            overwrite_if_exists: false,
+            auto_remux_mp4: false,
+            ffmpeg_url: String::new(),
+            ffmpeg_format: "mp4".to_owned(),
+            ffmpeg_video_bitrate_kbps: 2_500,
+            ffmpeg_audio_bitrate_kbps: 160,
+            replay_buffer_enabled: false,
+            replay_buffer_secs: 20,
+            replay_buffer_max_mb: 512,
+            replay_buffer_prefix: "Replay".to_owned(),
+            replay_buffer_suffix: String::new(),
+        }
+    }
+}
+
+/// Global audio devices, meter ballistics, and monitoring routing for a profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioDeviceConfig {
+    /// Global Desktop Audio device 1 identifier (`"default"` or `"disabled"`).
+    pub desktop_audio_1: String,
+    /// Global Desktop Audio device 2 identifier (`"disabled"` by default).
+    pub desktop_audio_2: String,
+    /// Global Mic/Auxiliary Audio device 1 identifier (`"default"` by default).
+    pub mic_aux_1: String,
+    /// Global Mic/Auxiliary Audio device 2 identifier (`"disabled"` by default).
+    pub mic_aux_2: String,
+    /// Global Mic/Auxiliary Audio device 3 identifier (`"disabled"` by default).
+    pub mic_aux_3: String,
+    /// Global Mic/Auxiliary Audio device 4 identifier (`"disabled"` by default).
+    pub mic_aux_4: String,
+    /// Decay rate applied to Audio Mixer peak meters.
+    pub meter_decay_rate: MeterDecayRate,
+    /// Peak measurement algorithm used by Audio Mixer meters.
+    pub peak_meter_type: PeakMeterType,
+    /// System device identifier for audio monitoring playback.
+    pub monitoring_device_id: String,
+    /// Human-readable name of the selected audio monitoring device.
+    pub monitoring_device_name: String,
+    /// Disable Windows automatic communications audio ducking while Studio is running.
+    pub disable_audio_ducking: bool,
+    /// Enable low-latency audio buffering mode (reduces monitoring/mix delay).
+    pub low_latency_buffering: bool,
+}
+
+impl Default for AudioDeviceConfig {
+    fn default() -> Self {
+        Self {
+            desktop_audio_1: "default".to_owned(),
+            desktop_audio_2: "disabled".to_owned(),
+            mic_aux_1: "default".to_owned(),
+            mic_aux_2: "disabled".to_owned(),
+            mic_aux_3: "disabled".to_owned(),
+            mic_aux_4: "disabled".to_owned(),
+            meter_decay_rate: MeterDecayRate::Fast,
+            peak_meter_type: PeakMeterType::SamplePeak,
+            monitoring_device_id: "default".to_owned(),
+            monitoring_device_name: "Default".to_owned(),
+            disable_audio_ducking: true,
+            low_latency_buffering: false,
         }
     }
 }
@@ -217,10 +485,18 @@ pub struct NetworkConfig {
     pub stream_delay_enabled: bool,
     /// Artificial stream delay duration in seconds when enabled.
     pub stream_delay_secs: u32,
+    /// Preserve the stream delay cutoff point across automatic reconnections.
+    pub stream_delay_preserve: bool,
     /// Dynamically adjust video bitrate to mitigate network congestion.
     pub dynamic_bitrate: bool,
     /// Enable low-latency socket buffering / pacing optimizations.
     pub low_latency_mode: bool,
+    /// Local network interface IP address to bind outbound streaming sockets (`"default"` = OS default).
+    pub bind_ip: String,
+    /// IP protocol family preference (`Both`, `Ipv4Only`, or `Ipv6Only`).
+    pub ip_family: IpFamily,
+    /// Enable the OBS network optimizations / new socket loop pacing engine.
+    pub new_socket_loop_enabled: bool,
 }
 
 impl Default for NetworkConfig {
@@ -231,8 +507,12 @@ impl Default for NetworkConfig {
             reconnect_max_retries: 25,
             stream_delay_enabled: false,
             stream_delay_secs: 20,
+            stream_delay_preserve: true,
             dynamic_bitrate: false,
             low_latency_mode: false,
+            bind_ip: "default".to_owned(),
+            ip_family: IpFamily::Both,
+            new_socket_loop_enabled: false,
         }
     }
 }
@@ -330,6 +610,20 @@ pub struct UiConfig {
     /// Persisted multi-area Studio dock layout (dock positions, visibility, ordering, and sizes).
     #[serde(default)]
     pub dock_layout: DockLayoutConfig,
+    /// Active UI theme family name (e.g. `"Yami"`).
+    pub theme: String,
+    /// Active UI theme variant (e.g. `"Default"`, `"Grey"`, `"Light"`, `"Rachni"`).
+    pub theme_variant: String,
+    /// UI spacing and control padding density.
+    pub density: UiDensity,
+    /// Show bottom action toolbars inside dock panels (Scenes/Sources/Mixer).
+    pub show_dock_toolbars: bool,
+    /// Extend left/right side docks to full vertical height alongside top/bottom docks.
+    pub side_docks: bool,
+    /// Enable rendering of the central preview viewport.
+    pub preview_enabled: bool,
+    /// User-defined custom browser dock panels as `(title, url)` pairs.
+    pub custom_browser_docks: Vec<(String, String)>,
 }
 
 impl Default for UiConfig {
@@ -349,6 +643,79 @@ impl Default for UiConfig {
             show_status_bar: true,
             font_scale: 1.0,
             dock_layout: DockLayoutConfig::default(),
+            theme: "Yami".to_owned(),
+            theme_variant: "Default".to_owned(),
+            density: UiDensity::Normal,
+            show_dock_toolbars: true,
+            side_docks: false,
+            preview_enabled: true,
+            custom_browser_docks: Vec::new(),
+        }
+    }
+}
+
+/// Accessibility color override configuration for preview selection and audio mixer meters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessibilityConfig {
+    /// Apply custom or color-blind accessibility color overrides instead of theme defaults.
+    pub override_colors: bool,
+    /// Active accessibility color preset (`Default`, `ColorBlind`, or `Custom`).
+    pub preset: AccessibilityPreset,
+    /// Preview selection bounding-box border RGB color (OBS Yami default `#FF0000`).
+    pub select_red: [u8; 3],
+    /// Preview crop-edge indicator RGB color (OBS Yami default `#00FF00`).
+    pub select_green: [u8; 3],
+    /// Preview hover highlight RGB color (OBS Yami default `#007FFF`).
+    pub select_blue: [u8; 3],
+    /// Audio mixer nominal-band inactive background RGB color (OBS Yami default `#17641E`).
+    pub mixer_green: [u8; 3],
+    /// Audio mixer warning-band inactive background RGB color (OBS Yami default `#6E520D`).
+    pub mixer_yellow: [u8; 3],
+    /// Audio mixer clipping-band inactive background RGB color (OBS Yami default `#7D1224`).
+    pub mixer_red: [u8; 3],
+    /// Audio mixer nominal-band active foreground RGB color (OBS Yami default `#37D247`).
+    pub mixer_green_active: [u8; 3],
+    /// Audio mixer warning-band active foreground RGB color (OBS Yami default `#E5AF24`).
+    pub mixer_yellow_active: [u8; 3],
+    /// Audio mixer clipping-band active foreground RGB color (OBS Yami default `#E33B57`).
+    pub mixer_red_active: [u8; 3],
+}
+
+impl Default for AccessibilityConfig {
+    fn default() -> Self {
+        Self {
+            override_colors: false,
+            preset: AccessibilityPreset::Default,
+            select_red: [0xFF, 0x00, 0x00],
+            select_green: [0x00, 0xFF, 0x00],
+            select_blue: [0x00, 0x7F, 0xFF],
+            mixer_green: [0x17, 0x64, 0x1E],
+            mixer_yellow: [0x6E, 0x52, 0x0D],
+            mixer_red: [0x7D, 0x12, 0x24],
+            mixer_green_active: [0x37, 0xD2, 0x47],
+            mixer_yellow_active: [0xE5, 0xAF, 0x24],
+            mixer_red_active: [0xE3, 0x3B, 0x57],
+        }
+    }
+}
+
+impl AccessibilityConfig {
+    /// Returns the OBS Studio color-blind-friendly accessibility color preset.
+    #[must_use]
+    pub fn color_blind_preset() -> Self {
+        Self {
+            override_colors: true,
+            preset: AccessibilityPreset::ColorBlind,
+            select_red: [0xFF, 0x80, 0x00],
+            select_green: [0x00, 0xB8, 0xFF],
+            select_blue: [0xCC, 0x79, 0xA7],
+            mixer_green: [0x16, 0x4C, 0x6E],
+            mixer_yellow: [0x7A, 0x5B, 0x10],
+            mixer_red: [0x7A, 0x24, 0x52],
+            mixer_green_active: [0x38, 0xA6, 0xEA],
+            mixer_yellow_active: [0xF0, 0xC4, 0x28],
+            mixer_red_active: [0xE6, 0x55, 0x9D],
         }
     }
 }
@@ -391,6 +758,9 @@ pub struct ProfileConfig {
     pub video: VideoInfo,
     /// Global audio sample rate and speaker channel layout.
     pub audio: AudioInfo,
+    /// Global audio capture/monitoring device routing and meter ballistics.
+    #[serde(default)]
+    pub audio_devices: AudioDeviceConfig,
     /// Whether simple or advanced output settings are active.
     pub output_mode: OutputMode,
     /// Streaming service and ingest credentials.
@@ -413,6 +783,7 @@ impl Default for ProfileConfig {
             name: "Untitled".to_owned(),
             video: VideoInfo::default(),
             audio: AudioInfo::default(),
+            audio_devices: AudioDeviceConfig::default(),
             output_mode: OutputMode::Simple,
             stream: StreamConfig::default(),
             simple_output: SimpleOutputConfig::default(),
@@ -442,6 +813,70 @@ pub struct GlobalConfig {
     pub confirm_stream_stop: bool,
     /// Prompt for confirmation before stopping a recording.
     pub confirm_record_stop: bool,
+    /// Display locale / UI language tag (e.g. `"en-US"`).
+    pub language: String,
+    /// Automatically open the Stats dialog window on application startup.
+    pub open_stats_on_startup: bool,
+    /// Exclude Studio windows from desktop/window screen capture (`SetWindowDisplayAffinity`).
+    pub hide_obs_from_capture: bool,
+    /// Update release channel (`"stable"`, `"beta"`, `"rc"`).
+    pub update_branch: String,
+    /// Automatically check for application updates on launch.
+    pub enable_auto_updates: bool,
+    /// Automatically start local recording whenever a live stream starts.
+    pub record_when_streaming: bool,
+    /// Keep recording running after the live stream stops when [`Self::record_when_streaming`] is enabled.
+    pub keep_recording_when_stream_stops: bool,
+    /// Automatically start the replay buffer whenever a live stream starts.
+    pub replay_buffer_while_streaming: bool,
+    /// Keep the replay buffer running after the live stream stops.
+    pub keep_replay_buffer_stream_stops: bool,
+    /// Hide the mouse cursor over fullscreen/windowed projectors.
+    pub hide_projector_cursor: bool,
+    /// Keep projector windows always on top of other windows.
+    pub projector_always_on_top: bool,
+    /// Persist open projector windows and restore them on next launch.
+    pub save_projectors: bool,
+    /// Close any existing matching projector when opening a new projector.
+    pub close_existing_projectors: bool,
+    /// Show the Studio icon in the OS system tray / notification area.
+    pub sys_tray_enabled: bool,
+    /// Start minimized to the system tray on application launch.
+    pub sys_tray_when_started: bool,
+    /// Minimize to the system tray instead of the taskbar when minimized.
+    pub sys_tray_minimize_to_tray: bool,
+    /// Hide source overflow areas outside the preview canvas bounds.
+    pub overflow_hidden: bool,
+    /// Always render overflow indicators for sources extending past the canvas bounds.
+    pub overflow_always_visible: bool,
+    /// Show overflow even when the overflowing source is not currently selected.
+    pub overflow_selection_hidden: bool,
+    /// Automatically search known locations for third-party scene collections on import.
+    pub automatic_collection_search: bool,
+    /// Trigger a Studio Mode transition when double-clicking a scene in the Scenes dock.
+    pub transition_on_double_click: bool,
+    /// Display `"Preview"` and `"Program"` header labels in Studio Mode.
+    pub studio_mode_labels: bool,
+    /// Swap Preview and Program scenes after executing a Studio Mode transition.
+    pub studio_swap_scenes: bool,
+    /// Allow clicking a scene cell inside Multiview to switch directly to that scene.
+    pub multiview_mouse_switch: bool,
+    /// Draw scene name labels inside Multiview cells.
+    pub multiview_draw_names: bool,
+    /// Draw safe-area guidelines inside the Multiview program/preview cells.
+    pub multiview_draw_areas: bool,
+    /// Multiview grid layout preset index (`0..=9`, matching OBS Studio layouts).
+    pub multiview_layout: u32,
+    /// Operating-system process scheduling priority class.
+    pub process_priority: ProcessPriority,
+    /// Enable GPU hardware acceleration for embedded browser sources.
+    pub browser_hw_accel: bool,
+    /// Focus behavior controlling when global hotkeys are active.
+    pub hotkey_focus_type: HotkeyFocusType,
+    /// Keep the main Studio window always on top of other desktop windows.
+    pub always_on_top: bool,
+    /// Accessibility color override preset and RGB palette.
+    pub accessibility: AccessibilityConfig,
 }
 
 impl Default for GlobalConfig {
@@ -454,6 +889,38 @@ impl Default for GlobalConfig {
             confirm_stream_start: false,
             confirm_stream_stop: false,
             confirm_record_stop: false,
+            language: "en-US".to_owned(),
+            open_stats_on_startup: false,
+            hide_obs_from_capture: false,
+            update_branch: "stable".to_owned(),
+            enable_auto_updates: true,
+            record_when_streaming: false,
+            keep_recording_when_stream_stops: false,
+            replay_buffer_while_streaming: false,
+            keep_replay_buffer_stream_stops: false,
+            hide_projector_cursor: false,
+            projector_always_on_top: false,
+            save_projectors: false,
+            close_existing_projectors: false,
+            sys_tray_enabled: true,
+            sys_tray_when_started: false,
+            sys_tray_minimize_to_tray: false,
+            overflow_hidden: false,
+            overflow_always_visible: false,
+            overflow_selection_hidden: false,
+            automatic_collection_search: true,
+            transition_on_double_click: false,
+            studio_mode_labels: true,
+            studio_swap_scenes: true,
+            multiview_mouse_switch: true,
+            multiview_draw_names: true,
+            multiview_draw_areas: true,
+            multiview_layout: 0,
+            process_priority: ProcessPriority::Normal,
+            browser_hw_accel: true,
+            hotkey_focus_type: HotkeyFocusType::NeverDisable,
+            always_on_top: false,
+            accessibility: AccessibilityConfig::default(),
         }
     }
 }
@@ -758,6 +1225,198 @@ studio_mode = true
         assert!(parsed_legacy.ui.studio_mode);
         assert!(!parsed_legacy.ui.mixer_vertical);
         assert_eq!(parsed_legacy.ui.dock_layout, DockLayoutConfig::default());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn obs32_settings_full_roundtrip_and_backward_compatibility() {
+        let dir = unique_temp_dir("obs32_settings");
+
+        // 1. Legacy minimal global.toml must populate all OBS 32 defaults accurately.
+        let legacy_global: GlobalConfig = toml::from_str(
+            r#"
+active_profile = "OldProfile"
+confirm_on_exit = false
+"#,
+        )
+        .expect("parse legacy global");
+        assert_eq!(legacy_global.active_profile, "OldProfile");
+        assert!(!legacy_global.confirm_on_exit);
+        assert_eq!(legacy_global.language, "en-US");
+        assert_eq!(legacy_global.update_branch, "stable");
+        assert!(legacy_global.enable_auto_updates);
+        assert!(legacy_global.sys_tray_enabled);
+        assert!(legacy_global.automatic_collection_search);
+        assert!(legacy_global.studio_mode_labels);
+        assert!(legacy_global.studio_swap_scenes);
+        assert!(legacy_global.multiview_mouse_switch);
+        assert!(legacy_global.multiview_draw_names);
+        assert!(legacy_global.multiview_draw_areas);
+        assert_eq!(legacy_global.multiview_layout, 0);
+        assert_eq!(legacy_global.process_priority, ProcessPriority::Normal);
+        assert!(legacy_global.browser_hw_accel);
+        assert_eq!(legacy_global.hotkey_focus_type, HotkeyFocusType::NeverDisable);
+        assert_eq!(legacy_global.ui.theme, "Yami");
+        assert_eq!(legacy_global.ui.theme_variant, "Default");
+        assert_eq!(legacy_global.ui.density, UiDensity::Normal);
+        assert!(legacy_global.ui.show_dock_toolbars);
+        assert!(!legacy_global.ui.side_docks);
+        assert!(legacy_global.ui.preview_enabled);
+        assert!(legacy_global.ui.custom_browser_docks.is_empty());
+        assert_eq!(legacy_global.accessibility, AccessibilityConfig::default());
+
+        // 2. Legacy minimal profile.toml must populate all OBS 32 defaults accurately.
+        let legacy_profile: ProfileConfig = toml::from_str(
+            r#"
+name = "OldStream"
+output_mode = "Advanced"
+
+[stream]
+service = "Twitch"
+
+[simple_output]
+video_bitrate_kbps = 7500
+
+[advanced_output]
+stream_track = 3
+
+[network]
+auto_reconnect = false
+"#,
+        )
+        .expect("parse legacy profile");
+        assert_eq!(legacy_profile.name, "OldStream");
+        assert_eq!(legacy_profile.stream.twitch_addon, "None");
+        assert!(legacy_profile.stream.multitrack_max_bitrate_auto);
+        assert_eq!(legacy_profile.stream.multitrack_max_bitrate_kbps, 10_000);
+        assert!(legacy_profile.stream.multitrack_max_tracks_auto);
+        assert_eq!(legacy_profile.stream.multitrack_max_tracks, 5);
+        assert_eq!(legacy_profile.stream.whip_simulcast_layers, 1);
+        assert_eq!(legacy_profile.simple_output.rec_encoder, "Same as stream");
+        assert_eq!(legacy_profile.simple_output.rec_audio_encoder, "aac");
+        assert_eq!(legacy_profile.simple_output.rec_tracks_mask, 1);
+        assert_eq!(legacy_profile.simple_output.replay_buffer_prefix, "Replay");
+        assert_eq!(legacy_profile.advanced_output.video_encoder, "obs_x264");
+        assert_eq!(legacy_profile.advanced_output.audio_encoder, "ffmpeg_aac");
+        assert_eq!(legacy_profile.advanced_output.vod_track, 2);
+        assert_eq!(legacy_profile.advanced_output.rescale_width, 1920);
+        assert_eq!(legacy_profile.advanced_output.rescale_height, 1080);
+        assert_eq!(legacy_profile.advanced_output.rate_control, "CBR");
+        assert_eq!(legacy_profile.advanced_output.bitrate_kbps, 6_000);
+        assert_eq!(legacy_profile.advanced_output.bufsize_kbps, 6_000);
+        assert_eq!(legacy_profile.advanced_output.keyint_sec, 2);
+        assert_eq!(legacy_profile.advanced_output.preset, "veryfast");
+        assert_eq!(legacy_profile.advanced_output.profile, "high");
+        assert_eq!(legacy_profile.advanced_output.tune, "(None)");
+        assert_eq!(legacy_profile.advanced_output.rec_type, AdvancedRecType::Standard);
+        assert_eq!(legacy_profile.advanced_output.rec_video_encoder, "Use stream encoder");
+        assert_eq!(legacy_profile.advanced_output.rec_rate_control, "CQP");
+        assert_eq!(legacy_profile.advanced_output.rec_bitrate_kbps, 16_000);
+        assert_eq!(legacy_profile.advanced_output.rec_cq_level, 20);
+        assert_eq!(legacy_profile.advanced_output.rec_preset, "p5");
+        assert_eq!(legacy_profile.advanced_output.rec_tune, "hq");
+        assert_eq!(
+            legacy_profile.advanced_output.filename_formatting,
+            "%CCYY-%MM-%DD %hh-%mm-%ss"
+        );
+        assert_eq!(legacy_profile.advanced_output.ffmpeg_format, "mp4");
+        assert_eq!(legacy_profile.advanced_output.ffmpeg_video_bitrate_kbps, 2_500);
+        assert_eq!(legacy_profile.advanced_output.ffmpeg_audio_bitrate_kbps, 160);
+        assert_eq!(legacy_profile.advanced_output.replay_buffer_secs, 20);
+        assert_eq!(legacy_profile.advanced_output.replay_buffer_max_mb, 512);
+        assert_eq!(legacy_profile.advanced_output.replay_buffer_prefix, "Replay");
+        assert_eq!(legacy_profile.audio_devices, AudioDeviceConfig::default());
+        assert!(legacy_profile.network.stream_delay_preserve);
+        assert_eq!(legacy_profile.network.bind_ip, "default");
+        assert_eq!(legacy_profile.network.ip_family, IpFamily::Both);
+        assert!(!legacy_profile.network.new_socket_loop_enabled);
+
+        // 3. Full non-default roundtrip via TOML and JSON for both GlobalConfig and ProfileConfig.
+        let mut global = GlobalConfig::default();
+        global.language = "de-DE".to_owned();
+        global.open_stats_on_startup = true;
+        global.hide_obs_from_capture = true;
+        global.update_branch = "beta".to_owned();
+        global.record_when_streaming = true;
+        global.keep_recording_when_stream_stops = true;
+        global.replay_buffer_while_streaming = true;
+        global.keep_replay_buffer_stream_stops = true;
+        global.hide_projector_cursor = true;
+        global.projector_always_on_top = true;
+        global.save_projectors = true;
+        global.close_existing_projectors = true;
+        global.sys_tray_when_started = true;
+        global.sys_tray_minimize_to_tray = true;
+        global.overflow_hidden = true;
+        global.overflow_always_visible = true;
+        global.overflow_selection_hidden = true;
+        global.transition_on_double_click = true;
+        global.studio_mode_labels = false;
+        global.studio_swap_scenes = false;
+        global.multiview_layout = 4;
+        global.process_priority = ProcessPriority::AboveNormal;
+        global.browser_hw_accel = false;
+        global.hotkey_focus_type = HotkeyFocusType::DisableOutOfFocus;
+        global.always_on_top = true;
+        global.accessibility = AccessibilityConfig::color_blind_preset();
+        global.ui.theme = "Yami".to_owned();
+        global.ui.theme_variant = "Grey".to_owned();
+        global.ui.density = UiDensity::Compact;
+        global.ui.show_dock_toolbars = false;
+        global.ui.side_docks = true;
+        global.ui.preview_enabled = false;
+        global.ui.custom_browser_docks = vec![
+            ("Chat".to_owned(), "https://example.com/chat".to_owned()),
+            ("Alerts".to_owned(), "https://example.com/alerts".to_owned()),
+        ];
+
+        let global_toml = dir.join("global_obs32.toml");
+        save_toml_atomic(&global_toml, &global).expect("save obs32 global toml");
+        let loaded_global: GlobalConfig =
+            load_toml(&global_toml).expect("load obs32 global toml");
+        assert_eq!(loaded_global, global);
+
+        let mut profile = ProfileConfig::default();
+        profile.stream.custom_server = "rtmps://ingest.example.com/live".to_owned();
+        profile.stream.use_auth = true;
+        profile.stream.auth_username = "streamer".to_owned();
+        profile.stream.auth_password = "secret".to_owned();
+        profile.stream.bandwidth_test = true;
+        profile.stream.twitch_addon = "BTTV + FFZ".to_owned();
+        profile.stream.multitrack_video_enabled = true;
+        profile.stream.multitrack_max_bitrate_auto = false;
+        profile.stream.multitrack_max_bitrate_kbps = 12_000;
+        profile.stream.multitrack_max_tracks_auto = false;
+        profile.stream.multitrack_max_tracks = 3;
+        profile.stream.whip_simulcast_layers = 3;
+        profile.simple_output.use_advanced_encoder = true;
+        profile.simple_output.custom_encoder_settings = "bframes=2".to_owned();
+        profile.simple_output.vod_track_enabled = true;
+        profile.simple_output.filename_without_space = true;
+        profile.simple_output.rec_tracks_mask = 0b11;
+        profile.simple_output.replay_buffer_suffix = "_clip".to_owned();
+        profile.advanced_output.rescale_enabled = true;
+        profile.advanced_output.rescale_filter = ScaleType::Lanczos;
+        profile.advanced_output.rec_type = AdvancedRecType::CustomFfmpeg;
+        profile.advanced_output.split_enabled = true;
+        profile.advanced_output.split_mode = SplitFileMode::Size;
+        profile.advanced_output.overwrite_if_exists = true;
+        profile.advanced_output.auto_remux_mp4 = true;
+        profile.advanced_output.replay_buffer_enabled = true;
+        profile.audio_devices.desktop_audio_2 = "wasapi_loopback_2".to_owned();
+        profile.audio_devices.meter_decay_rate = MeterDecayRate::Medium;
+        profile.audio_devices.peak_meter_type = PeakMeterType::TruePeak;
+        profile.audio_devices.low_latency_buffering = true;
+        profile.network.bind_ip = "192.168.1.50".to_owned();
+        profile.network.ip_family = IpFamily::Ipv4Only;
+        profile.network.new_socket_loop_enabled = true;
+
+        let profile_toml = dir.join("profile_obs32.toml");
+        save_toml_atomic(&profile_toml, &profile).expect("save obs32 profile toml");
+        let loaded_profile: ProfileConfig =
+            load_toml(&profile_toml).expect("load obs32 profile toml");
+        assert_eq!(loaded_profile, profile);
 
         let _ = fs::remove_dir_all(&dir);
     }

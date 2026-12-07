@@ -736,7 +736,7 @@ fn parse_source_record(
         .unwrap_or("")
         .to_owned();
     let uuid = parse_or_generate_uuid(obj.get("uuid"), &name, stats);
-    let (type_id, caps) = if kind == SourceKind::Group {
+    let (type_id, mut caps) = if kind == SourceKind::Group {
         let (mapped, caps, _) = map_obs_source_type("group");
         (mapped.to_owned(), caps)
     } else {
@@ -748,6 +748,13 @@ fn parse_source_record(
         .cloned()
         .map(Settings::from_json)
         .unwrap_or_default();
+
+    // OBS 32 Game Capture supports optional per-application audio capture when
+    // `settings.capture_audio` is enabled; expose `SourceCaps::AUDIO` so the
+    // migrated source appears in the Audio Mixer just like in OBS Studio.
+    if type_id == "game_capture" && settings.get_bool("capture_audio") {
+        caps |= SourceCaps::AUDIO;
+    }
 
     let width = obj
         .get("width")
@@ -2356,5 +2363,74 @@ mod tests {
         assert_eq!(result.collection.scenes.len(), 1);
         assert_eq!(result.collection.scenes[0].items.len(), 1);
         assert!(!result.stats.warnings.is_empty());
+    }
+
+    #[test]
+    fn import_game_capture_capture_audio_sets_audio_cap() {
+        let fixture = json!({
+            "name": "OBS 32 Game Audio",
+            "version": 2,
+            "resolution": { "x": 1920, "y": 1080 },
+            "current_scene": "Main",
+            "sources": [
+                {
+                    "id": "game_capture",
+                    "name": "Game With Audio",
+                    "settings": {
+                        "capture_mode": "any_fullscreen",
+                        "capture_audio": true
+                    }
+                },
+                {
+                    "id": "game_capture",
+                    "name": "Game Without Audio",
+                    "settings": {
+                        "capture_mode": "any_fullscreen",
+                        "capture_audio": false
+                    }
+                },
+                {
+                    "id": "game_capture",
+                    "name": "Game Default Audio",
+                    "settings": {
+                        "capture_mode": "window"
+                    }
+                },
+                {
+                    "id": "scene",
+                    "name": "Main",
+                    "settings": { "items": [] }
+                }
+            ]
+        });
+
+        let result = import_scene_collection_json(&fixture).expect("import game capture audio");
+        let with_audio = result
+            .collection
+            .sources
+            .iter()
+            .find(|s| s.name == "Game With Audio")
+            .expect("Game With Audio");
+        assert_eq!(with_audio.type_id, "game_capture");
+        assert!(with_audio.caps.contains(SourceCaps::VIDEO));
+        assert!(with_audio.caps.contains(SourceCaps::AUDIO));
+
+        let without_audio = result
+            .collection
+            .sources
+            .iter()
+            .find(|s| s.name == "Game Without Audio")
+            .expect("Game Without Audio");
+        assert!(without_audio.caps.contains(SourceCaps::VIDEO));
+        assert!(!without_audio.caps.contains(SourceCaps::AUDIO));
+
+        let default_audio = result
+            .collection
+            .sources
+            .iter()
+            .find(|s| s.name == "Game Default Audio")
+            .expect("Game Default Audio");
+        assert!(default_audio.caps.contains(SourceCaps::VIDEO));
+        assert!(!default_audio.caps.contains(SourceCaps::AUDIO));
     }
 }

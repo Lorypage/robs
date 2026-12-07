@@ -22,21 +22,24 @@ use robs_audio::{
     AUDIO_FRAME_SIZE, AudioFilter, AudioFrame, AudioMixer, SourceMixerConfig, VolmeterSnapshot,
 };
 use robs_capture::{
-    AudioCaptureConfig, AudioCaptureSession, AudioCaptureTarget, CaptureBackend, CaptureKind,
-    CaptureTarget, CaptureTargetId, CapturedAudioChunk, DisplayCaptureConfig, VideoCaptureSession,
-    WindowCaptureConfig, WindowMatchPriority, default_platform_backend,
+    AudioCaptureConfig, AudioCaptureSession, AudioCaptureTarget, CameraCaptureConfig,
+    CaptureBackend, CaptureKind, CaptureResult, CaptureTarget, CaptureTargetId,
+    CapturedAudioChunk, DisplayCaptureConfig, VideoCaptureSession, WindowCaptureConfig,
+    WindowMatchPriority, default_platform_backend,
 };
 use robs_core::{
     BoundsType, EngineEvent, FilterRecord, FontDesc, FrameStatsTracker, GlobalConfig, OutputMode,
-    ProfileConfig, SceneItem, Settings, SourceAudioSettings, SourceCaps, SourceId, SourceKind,
-    StudioEngine, Transform2D, load_toml, save_toml_atomic,
+    ProfileConfig, SceneCollection, SceneId, SceneItem, SceneItemId, Settings, SourceAudioSettings,
+    SourceCaps, SourceId, SourceKind, SourceRecord, StudioEngine, Transform2D, load_json,
+    load_toml, save_toml_atomic,
 };
 use robs_gpu::{GpuContext, SceneCompositor};
 use robs_media::{
-    AudioCodec, AudioEncoder, AudioEncoderConfig, HybridMp4Config, MjpegVideoEncoder,
-    MonotonicTimer, Mp4AudioTrackConfig, Mp4Flavor, Mp4VideoTrackConfig, PcmS16AudioEncoder,
-    RecordingSession, ReplayBuffer, ReplayBufferConfig, ServiceRegistry, SyntheticH264Encoder,
-    VideoCodec, VideoEncoder, VideoEncoderConfig,
+    AudioCodec, AudioEncoder, AudioEncoderConfig, EncoderPacket, HybridMp4Config, HybridMp4Muxer,
+    MjpegVideoEncoder, MonotonicTimer, Mp4AudioTrackConfig, Mp4Flavor, Mp4VideoTrackConfig,
+    NalPriority, PacketKind, PcmS16AudioEncoder, RecordingSession, ReplayBuffer,
+    ReplayBufferConfig, ServiceRegistry, SyntheticH264Encoder, VideoCodec, VideoEncoder,
+    VideoEncoderConfig,
 };
 use robs_migrate::{
     MigrationOptions, MigrationReport, ObsMigrator, default_robs_config_dir,
@@ -45,6 +48,8 @@ use robs_sources::{SourceRegistry, SourceRuntime};
 use robs_websocket::{WebSocketServerHandle, WsServerConfig, start_server};
 use sysinfo::{ProcessesToUpdate, System, get_current_pid};
 use tracing::{debug, info, warn};
+
+use crate::state::{AutoSceneSwitcherState, UiState};
 
 /// Seconds between the Mac/ISO MP4 epoch (1904-01-01) and the Unix epoch (1970-01-01).
 const MAC_TO_UNIX_EPOCH_SECS: u64 = 2_082_844_800;
@@ -302,6 +307,19 @@ impl ActiveVideoEncoder {
     }
 }
 
+/// Snapshot of live playback and slide transport state for a media or slideshow source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MediaTransportStatus {
+    /// Whether playback or slideshow auto-advance is currently running.
+    pub is_playing: bool,
+    /// Current playback cursor position in milliseconds (`0` if unavailable).
+    pub cursor_ms: u64,
+    /// Total media duration in milliseconds (`0` if unavailable or unknown).
+    pub duration_ms: u64,
+    /// `(current_slide_index, total_slides)` when the source is a slideshow.
+    pub slide_status: Option<(usize, usize)>,
+}
+
 /// Live Studio runtime coordinating the engine, GPU compositor, audio mixer,
 /// capture sessions, encoders, Hybrid MP4 recorder, replay buffer, telemetry,
 /// persistence, OBS migration, and embedded WebSocket v5 server.
@@ -338,6 +356,7 @@ pub struct StudioRuntime {
     video_capture_gen: HashMap<SourceId, u64>,
     video_capture_attempted: HashSet<SourceId>,
     audio_captures: HashMap<SourceId, Box<dyn AudioCaptureSession>>,
+    source_showing: HashMap<SourceId, bool>,
     recording_session: Option<RecordingSession>,
     video_encoder: Option<ActiveVideoEncoder>,
     audio_encoder: Option<PcmS16AudioEncoder>,
@@ -448,6 +467,7 @@ impl StudioRuntime {
             video_capture_gen: HashMap::new(),
             video_capture_attempted: HashSet::new(),
             audio_captures: HashMap::new(),
+            source_showing: HashMap::new(),
             recording_session: None,
             video_encoder: None,
             audio_encoder: None,
@@ -567,12 +587,21 @@ impl StudioRuntime {
             collect_active_video_sources(&eng)
         };
 
-        // 2. Tick built-in SourceRuntimes: always tick & drain audio sources, while only
-        //    ticking and uploading video frames for sources visible in active scenes.
+        // 2. Sync showing lifecycle and tick built-in SourceRuntimes: always notify
+        //    `set_showing` on visibility transitions, always tick & drain audio sources,
+        //    and only tick/upload video frames for sources visible in active scenes.
+        self.source_showing
+            .retain(|id, _| self.source_runtimes.contains_key(id));
+
         let mut dim_updates: Vec<(SourceId, u32, u32)> = Vec::new();
         for (&id, runtime) in &mut self.source_runtimes {
             let is_active_video = active_video_sources.contains(&id);
             let has_audio = runtime.caps().contains(SourceCaps::AUDIO);
+
+            if self.source_showing.get(&id).copied() != Some(is_active_video) {
+                runtime.set_showing(is_active_video);
+                self.source_showing.insert(id, is_active_video);
+            }
 
             if !is_active_video && !has_audio {
                 continue;
@@ -615,7 +644,7 @@ impl StudioRuntime {
             }
         }
 
-        // 3. Lazy-open display/window capture sessions for newly active scenes, gate
+        // 3. Lazy-open display/window/game/camera capture sessions for newly active scenes, gate
         //    worker threads so inactive scenes stay parked at 0% CPU / zero OS calls,
         //    and drain the latest captured RGBA frames for active video sources.
         self.video_capture_attempted
@@ -635,12 +664,9 @@ impl StudioRuntime {
                     .filter(|id| {
                         !self.video_captures.contains_key(id)
                             && !self.video_capture_attempted.contains(id)
-                            && eng.get_source(*id).is_some_and(|rec| {
-                                matches!(
-                                    rec.type_id.as_str(),
-                                    "display_capture" | "window_capture"
-                                )
-                            })
+                            && eng
+                                .get_source(*id)
+                                .is_some_and(|rec| is_video_capture_type(rec.type_id.as_str()))
                     })
                     .collect()
             };
@@ -821,43 +847,228 @@ impl StudioRuntime {
     /// when audio-capable.
     ///
     /// Supports all six built-in [`SourceRegistry`] types (`"color_source"`, `"image_source"`,
-    /// `"slideshow"`, `"text_source"`, `"test_pattern"`, `"media_source"`) as well as
-    /// `"display_capture"`, `"window_capture"`, `"audio_input_capture"`, and
-    /// `"audio_output_capture"`.
+    /// `"slideshow"`, `"text_source"`, `"test_pattern"`, `"media_source"`), all OBS capture
+    /// sources (`"game_capture"`, `"window_capture"`, `"display_capture"`,
+    /// `"process_audio_capture"`, `"audio_input_capture"`, `"audio_output_capture"`,
+    /// `"camera_capture"`), `"browser_source"`, nested `"scene"`, and `"group"` sources.
     pub fn create_and_add_source(&mut self, type_id: &str, name: &str) -> Option<SourceId> {
-        let (caps, default_settings, is_builtin) = match SourceRegistry::create(type_id) {
-            Some(rt) => (rt.caps(), rt.default_settings(), true),
+        let trimmed_name = name.trim();
+
+        // Special OBS composite sources: nested Scene and empty Group.
+        if type_id == "scene" {
+            let mut eng = self.engine.write();
+            let target_scene = eng
+                .active_edit_scene_id()
+                .or_else(|| eng.collection.scenes.first().map(|s| s.id))?;
+            let (base_w, base_h) = (
+                eng.profile.video.base_width.max(1),
+                eng.profile.video.base_height.max(1),
+            );
+
+            // Prefer an existing scene matching `name` (other than the active scene), then
+            // the first other scene, falling back to a scene matching `name` or the first scene.
+            let linked = eng
+                .collection
+                .scenes
+                .iter()
+                .find(|s| !trimmed_name.is_empty() && s.name == trimmed_name && s.id != target_scene)
+                .or_else(|| {
+                    eng.collection
+                        .scenes
+                        .iter()
+                        .find(|s| s.id != target_scene)
+                })
+                .or_else(|| {
+                    eng.collection
+                        .scenes
+                        .iter()
+                        .find(|s| !trimmed_name.is_empty() && s.name == trimmed_name)
+                })
+                .or_else(|| eng.collection.scenes.first())
+                .map(|s| (s.id, s.name.clone()))?;
+
+            let (linked_scene_id, linked_scene_name) = linked;
+            let src_id = SourceId::from_uuid(linked_scene_id.as_uuid());
+
+            if eng.get_source(src_id).is_none() {
+                let unique_name = make_unique_source_name(&eng, &linked_scene_name);
+                let mut rec = SourceRecord::new(
+                    "scene",
+                    unique_name.clone(),
+                    SourceKind::Scene,
+                    SourceCaps::VIDEO | SourceCaps::COMPOSITE,
+                );
+                rec.id = src_id;
+                rec.width = base_w;
+                rec.height = base_h;
+                eng.collection.sources.push(rec);
+                eng.events.publish(EngineEvent::InputCreated {
+                    id: src_id,
+                    name: unique_name,
+                    kind: "scene".to_owned(),
+                });
+            }
+
+            let _ = eng.add_source_to_scene(target_scene, src_id);
+            return Some(src_id);
+        }
+
+        if type_id == "group" {
+            let mut eng = self.engine.write();
+            let base_name = if trimmed_name.is_empty() {
+                "Group"
+            } else {
+                trimmed_name
+            };
+            let unique_name = make_unique_source_name(&eng, base_name);
+            let id = eng
+                .create_source("group", unique_name, SourceKind::Group, SourceCaps::VIDEO)
+                .ok()?;
+            let target_scene = eng
+                .active_edit_scene_id()
+                .or_else(|| eng.collection.scenes.first().map(|s| s.id));
+            if let Some(scene_id) = target_scene {
+                if let Ok(item_id) = eng.add_source_to_scene(scene_id, id) {
+                    if let Some(scene) = eng.get_scene_mut(scene_id) {
+                        if let Some(item) = scene.get_item_mut(item_id) {
+                            item.group_children = Some(Vec::new());
+                        }
+                    }
+                }
+            }
+            return Some(id);
+        }
+
+        let builtin_id = canonical_builtin_type_id(type_id);
+        let (caps, default_settings, is_builtin, initial_dims) = match builtin_id
+            .and_then(SourceRegistry::create)
+        {
+            Some(rt) => (rt.caps(), rt.default_settings(), true, None),
             None => match type_id {
-                "display_capture" => {
+                "display_capture" | "monitor_capture" | "xshm_input" | "screen_capture" => {
                     let mut s = Settings::new();
+                    s.set_default_i64("method", 0);
+                    s.set_default_bool("cursor", true);
                     s.set_default_bool("capture_cursor", true);
                     s.set_default_bool("force_sdr", false);
                     if let Some(first) = self.list_capture_targets(CaptureKind::Display).first() {
+                        s.set_str("monitor_id", first.id.as_str());
                         s.set_str("target_id", first.id.as_str());
                     }
-                    (SourceCaps::VIDEO | SourceCaps::ASYNC, s, false)
+                    (SourceCaps::VIDEO | SourceCaps::ASYNC, s, false, None)
                 }
-                "window_capture" => {
+                "window_capture" | "xcomposite_input" => {
                     let mut s = Settings::new();
+                    s.set_default_i64("method", 0);
+                    s.set_default_bool("cursor", true);
                     s.set_default_bool("capture_cursor", true);
                     s.set_default_bool("client_area", false);
+                    s.set_default_bool("force_sdr", false);
                     s.set_default_i64("priority", 0);
                     if let Some(first) = self.list_capture_targets(CaptureKind::Window).first() {
+                        s.set_str("window", first.id.as_str());
                         s.set_str("target_id", first.id.as_str());
                     }
-                    (SourceCaps::VIDEO | SourceCaps::ASYNC, s, false)
+                    (SourceCaps::VIDEO | SourceCaps::ASYNC, s, false, None)
                 }
-                "audio_input_capture" => {
+                "game_capture" => {
+                    let mut s = Settings::new();
+                    s.set_default_str("capture_mode", "any_fullscreen");
+                    s.set_default_i64("priority", 2);
+                    s.set_default_bool("sli_compatibility", false);
+                    s.set_default_bool("capture_cursor", true);
+                    s.set_default_bool("cursor", true);
+                    s.set_default_bool("allow_transparency", false);
+                    s.set_default_bool("limit_framerate", false);
+                    s.set_default_bool("anti_cheat_hook", true);
+                    s.set_default_bool("capture_overlays", false);
+                    s.set_default_i64("hook_rate", 1);
+                    s.set_default_bool("force_sdr", false);
+                    s.set_default_bool("capture_audio", false);
+                    if let Some(first) = self.list_capture_targets(CaptureKind::Window).first() {
+                        s.set_default_str("window", first.id.as_str());
+                    }
+                    (SourceCaps::VIDEO | SourceCaps::ASYNC, s, false, None)
+                }
+                "process_audio_capture" | "wasapi_process_output_capture" => {
+                    let mut s = Settings::new();
+                    s.set_default_i64("priority", 2);
+                    let targets = self.list_capture_targets(CaptureKind::ProcessAudio);
+                    let first_target = targets.first().cloned().or_else(|| {
+                        self.list_capture_targets(CaptureKind::Window)
+                            .into_iter()
+                            .next()
+                    });
+                    if let Some(first) = first_target {
+                        s.set_str("window", first.id.as_str());
+                        s.set_str("target_id", first.id.as_str());
+                    }
+                    (SourceCaps::AUDIO, s, false, None)
+                }
+                "audio_input_capture"
+                | "wasapi_input_capture"
+                | "pulse_input_capture"
+                | "coreaudio_input_capture"
+                | "alsa_input_capture" => {
                     let mut s = Settings::new();
                     s.set_default_str("device_id", "default");
                     s.set_default_bool("use_device_timing", false);
-                    (SourceCaps::AUDIO, s, false)
+                    (SourceCaps::AUDIO, s, false, None)
                 }
-                "audio_output_capture" => {
+                "audio_output_capture"
+                | "wasapi_output_capture"
+                | "pulse_output_capture"
+                | "coreaudio_output_capture" => {
                     let mut s = Settings::new();
                     s.set_default_str("device_id", "default");
                     s.set_default_bool("use_device_timing", false);
-                    (SourceCaps::AUDIO, s, false)
+                    (SourceCaps::AUDIO, s, false, None)
+                }
+                "camera_capture"
+                | "dshow_input"
+                | "v4l2_input"
+                | "av_capture_input"
+                | "av_capture_input_v2"
+                | "video_capture" => {
+                    let mut s = Settings::new();
+                    s.set_default_i64("res_type", 0);
+                    s.set_default_str("resolution", "1280x720");
+                    s.set_default_i64("frame_interval", 0);
+                    s.set_default_i64("video_format", 0);
+                    s.set_default_str("color_space", "default");
+                    s.set_default_str("color_range", "default");
+                    s.set_default_i64("buffering", 0);
+                    s.set_default_bool("flip_vertically", false);
+                    s.set_default_i64("audio_output_mode", 0);
+                    if let Some(first) = self.list_capture_targets(CaptureKind::Camera).first() {
+                        s.set_str("video_device_id", first.id.as_str());
+                        s.set_str("target_id", first.id.as_str());
+                    }
+                    (SourceCaps::VIDEO | SourceCaps::ASYNC, s, false, Some((1280, 720)))
+                }
+                "browser_source" => {
+                    let mut s = Settings::new();
+                    s.set_default_bool("is_local_file", false);
+                    s.set_default_str("local_file", "");
+                    s.set_default_str("url", "https://obsproject.com/browser-source");
+                    s.set_default_i64("width", 800);
+                    s.set_default_i64("height", 600);
+                    s.set_default_bool("fps_custom", false);
+                    s.set_default_i64("fps", 30);
+                    s.set_default_bool("reroute_audio", false);
+                    s.set_default_str(
+                        "css",
+                        "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }",
+                    );
+                    s.set_default_bool("shutdown", false);
+                    s.set_default_bool("restart_when_active", false);
+                    s.set_default_i64("webpage_control_level", 1);
+                    (
+                        SourceCaps::VIDEO | SourceCaps::CUSTOM_DRAW,
+                        s,
+                        false,
+                        Some((800, 600)),
+                    )
                 }
                 _ => {
                     warn!(type_id, "unsupported source type_id");
@@ -866,10 +1077,10 @@ impl StudioRuntime {
             },
         };
 
-        let base_name = if name.trim().is_empty() {
+        let base_name = if trimmed_name.is_empty() {
             type_id
         } else {
-            name.trim()
+            trimmed_name
         };
 
         let source_id = {
@@ -881,6 +1092,10 @@ impl StudioRuntime {
 
             if let Some(rec) = eng.get_source_mut(id) {
                 rec.settings = default_settings;
+                if let Some((w, h)) = initial_dims {
+                    rec.width = w;
+                    rec.height = h;
+                }
             }
 
             let target_scene = eng
@@ -899,7 +1114,8 @@ impl StudioRuntime {
                 .get_source(source_id)
                 .map(|r| r.settings.clone())
                 .unwrap_or_default();
-            if let Some(rt) = SourceRegistry::create_with_settings(type_id, &settings) {
+            let canonical = builtin_id.unwrap_or(type_id);
+            if let Some(rt) = SourceRegistry::create_with_settings(canonical, &settings) {
                 if let Some(frame) = rt.video_frame() {
                     if frame.is_valid() {
                         if let Some(rec) = self.engine.write().get_source_mut(source_id) {
@@ -919,7 +1135,7 @@ impl StudioRuntime {
                 }
                 self.source_runtimes.insert(source_id, rt);
             }
-        } else {
+        } else if is_capture_type(type_id) {
             self.open_capture_for_source(source_id);
         }
 
@@ -965,15 +1181,36 @@ impl StudioRuntime {
             return;
         }
 
-        if matches!(
-            type_id.as_str(),
-            "display_capture"
-                | "window_capture"
-                | "audio_input_capture"
-                | "audio_output_capture"
-        ) {
+        if is_capture_type(type_id.as_str()) {
             self.video_capture_attempted.remove(&id);
             self.open_capture_for_source(id);
+            return;
+        }
+
+        if type_id == "browser_source" {
+            let w = settings.get_i64("width");
+            let h = settings.get_i64("height");
+            let reroute_audio = settings.get_bool("reroute_audio");
+            {
+                let mut eng = self.engine.write();
+                if let Some(rec) = eng.get_source_mut(id) {
+                    if w > 0 {
+                        rec.width = (w as u32).clamp(1, 8192);
+                    }
+                    if h > 0 {
+                        rec.height = (h as u32).clamp(1, 8192);
+                    }
+                    if reroute_audio {
+                        rec.caps.insert(SourceCaps::AUDIO);
+                    } else {
+                        rec.caps.remove(SourceCaps::AUDIO);
+                    }
+                }
+            }
+            self.sync_source_audio(id);
+            if reroute_audio {
+                self.sync_source_filters(id);
+            }
         }
     }
 
@@ -1270,24 +1507,89 @@ impl StudioRuntime {
         }
 
         info!(service = %service_name, server = %server_url, "started streaming output");
+
+        // Honor OBS global stream-linked automation settings.
+        let (record_when_streaming, replay_while_streaming, already_recording, already_replay) = {
+            let eng = self.engine.read();
+            (
+                eng.global.record_when_streaming,
+                eng.global.replay_buffer_while_streaming,
+                eng.recording,
+                eng.replay_buffer_active,
+            )
+        };
+        if record_when_streaming && !already_recording {
+            if let Err(err) = self.start_recording() {
+                warn!(error = %err, "auto-start recording with stream failed");
+            }
+        }
+        if replay_while_streaming && !already_replay {
+            self.toggle_replay_buffer();
+        }
+
         Ok(())
     }
 
     /// Stops live streaming output and halts the drift-free streaming timer.
     pub fn stop_streaming(&mut self) {
         self.streaming_timer.stop();
-        let mut eng = self.engine.write();
-        if !eng.streaming {
-            return;
+        let (
+            record_when_streaming,
+            keep_rec,
+            replay_while_streaming,
+            keep_replay,
+            is_recording,
+            is_replay,
+        ) = {
+            let mut eng = self.engine.write();
+            if !eng.streaming {
+                return;
+            }
+            eng.streaming = false;
+            eng.telemetry.stream.active = false;
+            eng.telemetry.stream.reconnecting = false;
+            eng.events.publish(EngineEvent::StreamStateChanged {
+                active: false,
+                state_str: "OBS_WEBSOCKET_OUTPUT_STOPPED".to_owned(),
+            });
+            info!("stopped streaming output");
+            (
+                eng.global.record_when_streaming,
+                eng.global.keep_recording_when_stream_stops,
+                eng.global.replay_buffer_while_streaming,
+                eng.global.keep_replay_buffer_stream_stops,
+                eng.recording,
+                eng.replay_buffer_active,
+            )
+        };
+
+        if record_when_streaming && !keep_rec && is_recording {
+            if let Err(err) = self.stop_recording() {
+                warn!(error = %err, "auto-stop recording on stream stop failed");
+            }
         }
-        eng.streaming = false;
-        eng.telemetry.stream.active = false;
-        eng.telemetry.stream.reconnecting = false;
-        eng.events.publish(EngineEvent::StreamStateChanged {
-            active: false,
-            state_str: "OBS_WEBSOCKET_OUTPUT_STOPPED".to_owned(),
-        });
-        info!("stopped streaming output");
+        if replay_while_streaming && !keep_replay && is_replay {
+            self.toggle_replay_buffer();
+        }
+    }
+
+    /// Toggles live streaming output on or off, honoring `global.record_when_streaming`,
+    /// `global.keep_recording_when_stream_stops`, `global.replay_buffer_while_streaming`,
+    /// and `global.keep_replay_buffer_stream_stops`.
+    ///
+    /// Returns `Ok(true)` if streaming is now active or `Ok(false)` if streaming was stopped.
+    ///
+    /// # Errors
+    ///
+    /// Propagates stream configuration validation errors when starting a stream.
+    pub fn toggle_streaming(&mut self) -> Result<bool, String> {
+        if self.engine.read().streaming {
+            self.stop_streaming();
+            Ok(false)
+        } else {
+            self.start_streaming()?;
+            Ok(true)
+        }
     }
 
     /// Toggles the GOP-aligned in-memory Replay Buffer on or off.
@@ -1523,6 +1825,925 @@ impl StudioRuntime {
         eng.telemetry.record.dropped_frames = 0;
     }
 
+    // -------------------------------------------------------------------------
+    // Media & Slideshow Transport Helpers
+    // -------------------------------------------------------------------------
+
+    /// Starts or resumes playback on a media or slideshow source runtime.
+    pub fn media_play(&mut self, id: SourceId) {
+        if let Some(rt) = self.source_runtimes.get_mut(&id) {
+            rt.media_play();
+            self.upload_runtime_frame_now(id);
+        }
+    }
+
+    /// Pauses playback on a media or slideshow source runtime.
+    pub fn media_pause(&mut self, id: SourceId) {
+        if let Some(rt) = self.source_runtimes.get_mut(&id) {
+            rt.media_pause();
+        }
+    }
+
+    /// Rewinds and restarts playback from the beginning on a media or slideshow source runtime.
+    pub fn media_restart(&mut self, id: SourceId) {
+        if let Some(rt) = self.source_runtimes.get_mut(&id) {
+            rt.media_restart();
+            self.upload_runtime_frame_now(id);
+        }
+    }
+
+    /// Stops playback and resets the cursor on a media or slideshow source runtime.
+    pub fn media_stop(&mut self, id: SourceId) {
+        if let Some(rt) = self.source_runtimes.get_mut(&id) {
+            rt.media_stop();
+            self.upload_runtime_frame_now(id);
+        }
+    }
+
+    /// Seeks media playback to `position_ms` milliseconds on a media source runtime.
+    pub fn media_seek_ms(&mut self, id: SourceId, position_ms: u64) {
+        if let Some(rt) = self.source_runtimes.get_mut(&id) {
+            rt.media_seek_ms(position_ms);
+            self.upload_runtime_frame_now(id);
+        }
+    }
+
+    /// Advances to the next slide or playlist entry on a slideshow or media source runtime.
+    pub fn media_next(&mut self, id: SourceId) {
+        if let Some(rt) = self.source_runtimes.get_mut(&id) {
+            rt.media_next();
+            self.upload_runtime_frame_now(id);
+        }
+    }
+
+    /// Steps backward to the previous slide or playlist entry on a slideshow or media source runtime.
+    pub fn media_previous(&mut self, id: SourceId) {
+        if let Some(rt) = self.source_runtimes.get_mut(&id) {
+            rt.media_previous();
+            self.upload_runtime_frame_now(id);
+        }
+    }
+
+    /// Returns a live [`MediaTransportStatus`] snapshot for source `id`.
+    #[must_use]
+    pub fn media_status(&self, id: SourceId) -> MediaTransportStatus {
+        if let Some(rt) = self.source_runtimes.get(&id) {
+            MediaTransportStatus {
+                is_playing: rt.media_is_playing(),
+                cursor_ms: rt.media_cursor_ms().unwrap_or(0),
+                duration_ms: rt.media_duration_ms().unwrap_or(0),
+                slide_status: rt.media_slide_status(),
+            }
+        } else {
+            MediaTransportStatus::default()
+        }
+    }
+
+    /// Uploads the latest frame from `source_runtimes[id]` to the GPU compositor immediately, if available.
+    fn upload_runtime_frame_now(&mut self, id: SourceId) {
+        if let (Some(rt), Some(compositor)) = (self.source_runtimes.get(&id), &mut self.compositor)
+        {
+            if let Some(frame) = rt.video_frame() {
+                if frame.is_valid() {
+                    let _ = compositor.upload_source_rgba(
+                        id,
+                        frame.width,
+                        frame.height,
+                        frame.generation,
+                        &frame.data,
+                    );
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Multi-Profile & Multi-Scene-Collection Management
+    // -------------------------------------------------------------------------
+
+    /// Returns the resolved directory where recorded videos and screenshots are saved.
+    #[must_use]
+    pub fn recordings_dir(&self) -> PathBuf {
+        resolve_recording_dir(&self.engine.read().profile, &self.config_dir)
+    }
+
+    /// Returns the directory containing persisted profile TOML files.
+    #[must_use]
+    pub fn active_profile_dir(&self) -> PathBuf {
+        self.config_dir.join("profiles")
+    }
+
+    /// Lists all available profile names in `<config_dir>/profiles` plus the active in-memory profile.
+    #[must_use]
+    pub fn list_profiles(&self) -> Vec<String> {
+        let profiles_dir = self.active_profile_dir();
+        let mut names = Vec::new();
+
+        if let Ok(entries) = fs::read_dir(&profiles_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                {
+                    let name = load_toml::<ProfileConfig>(&path)
+                        .ok()
+                        .map(|p| p.name)
+                        .filter(|n| !n.trim().is_empty())
+                        .or_else(|| {
+                            path.file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(str::to_owned)
+                        });
+                    if let Some(n) = name {
+                        if !names.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&n)) {
+                            names.push(n);
+                        }
+                    }
+                }
+            }
+        }
+
+        let current = self.engine.read().profile.name.clone();
+        if !current.trim().is_empty()
+            && !names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&current))
+        {
+            names.push(current);
+        }
+
+        names.sort_by_key(|a| a.to_ascii_lowercase());
+        names
+    }
+
+    /// Saves current configuration and switches to the persisted profile named `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `name` is empty, does not exist, or fails to load.
+    pub fn switch_profile(&mut self, name: &str) -> Result<(), String> {
+        let target = name.trim();
+        if target.is_empty() {
+            return Err("Profile name cannot be empty".to_owned());
+        }
+
+        let _ = self.save_all();
+        self.load_profile_by_name(target)
+    }
+
+    /// Creates a new profile named `name` (optionally duplicating the active profile),
+    /// persists it to disk, and activates it immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `name` is blank, already exists, or cannot be saved.
+    pub fn create_profile(&mut self, name: &str, duplicate_current: bool) -> Result<(), String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Profile name cannot be empty".to_owned());
+        }
+        if self
+            .list_profiles()
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(format!("Profile '{trimmed}' already exists"));
+        }
+
+        let _ = self.save_all();
+
+        let (audio_info, replay_cfg) = {
+            let mut eng = self.engine.write();
+            let mut new_profile = if duplicate_current {
+                eng.profile.clone()
+            } else {
+                ProfileConfig::default()
+            };
+            new_profile.name = trimmed.to_owned();
+
+            let profile_path = self
+                .active_profile_dir()
+                .join(format!("{}.toml", sanitize_filename(trimmed)));
+            save_toml_atomic(&profile_path, &new_profile)
+                .map_err(|e| format!("Failed to save profile '{trimmed}': {e}"))?;
+
+            eng.telemetry.target_fps = new_profile.video.fps();
+            let audio_info = new_profile.audio;
+            let replay_cfg = ReplayBufferConfig {
+                max_time_secs: new_profile.simple_output.replay_buffer_secs,
+                max_size_mb: new_profile.simple_output.replay_buffer_max_mb,
+            };
+            eng.profile = new_profile;
+            eng.global.active_profile = trimmed.to_owned();
+            eng.events.publish(EngineEvent::ProfileChanged {
+                name: trimmed.to_owned(),
+            });
+            (audio_info, replay_cfg)
+        };
+
+        self.apply_profile_runtime_changes(audio_info, replay_cfg);
+        self.save_global_only()?;
+        Ok(())
+    }
+
+    /// Renames the currently active profile to `new_name` and updates its file on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `new_name` is blank, conflicts with another profile,
+    /// or saving fails.
+    pub fn rename_current_profile(&mut self, new_name: &str) -> Result<(), String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Profile name cannot be empty".to_owned());
+        }
+
+        let old_name = self.engine.read().profile.name.clone();
+        if old_name == trimmed {
+            return Ok(());
+        }
+        if self
+            .list_profiles()
+            .iter()
+            .any(|n| !n.eq_ignore_ascii_case(&old_name) && n.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(format!("Profile '{trimmed}' already exists"));
+        }
+
+        let profiles_dir = self.active_profile_dir();
+        let old_path = profiles_dir.join(format!("{}.toml", sanitize_filename(&old_name)));
+        let new_path = profiles_dir.join(format!("{}.toml", sanitize_filename(trimmed)));
+
+        {
+            let mut eng = self.engine.write();
+            eng.profile.name = trimmed.to_owned();
+            eng.global.active_profile = trimmed.to_owned();
+            eng.save_profile(&new_path)
+                .map_err(|e| format!("Failed to save renamed profile: {e}"))?;
+            eng.events.publish(EngineEvent::ProfileChanged {
+                name: trimmed.to_owned(),
+            });
+        }
+
+        if old_path != new_path {
+            let _ = fs::remove_file(&old_path);
+            let _ = fs::remove_file(format!("{}.bak", old_path.display()));
+        }
+
+        self.save_global_only()?;
+        Ok(())
+    }
+
+    /// Deletes the currently active profile from disk and switches to another available profile.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if this is the last remaining profile or switching fails.
+    pub fn remove_current_profile(&mut self) -> Result<(), String> {
+        let current = self.engine.read().profile.name.clone();
+        let profiles = self.list_profiles();
+        if profiles.len() <= 1 {
+            return Err("Cannot remove the last remaining profile".to_owned());
+        }
+
+        let next_name = profiles
+            .iter()
+            .find(|n| !n.eq_ignore_ascii_case(&current))
+            .cloned()
+            .ok_or_else(|| "No fallback profile available".to_owned())?;
+
+        let old_path = self.find_profile_path(&current).unwrap_or_else(|| {
+            self.active_profile_dir()
+                .join(format!("{}.toml", sanitize_filename(&current)))
+        });
+        let _ = fs::remove_file(&old_path);
+        let _ = fs::remove_file(format!("{}.bak", old_path.display()));
+
+        self.load_profile_by_name(&next_name)
+    }
+
+    /// Lists all available scene collection names in `<config_dir>/scenes` plus the active collection.
+    #[must_use]
+    pub fn list_scene_collections(&self) -> Vec<String> {
+        let scenes_dir = self.config_dir.join("scenes");
+        let mut names = Vec::new();
+
+        if let Ok(entries) = fs::read_dir(&scenes_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                {
+                    let name = load_json::<SceneCollection>(&path)
+                        .ok()
+                        .map(|c| c.name)
+                        .filter(|n| !n.trim().is_empty())
+                        .or_else(|| {
+                            path.file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(str::to_owned)
+                        });
+                    if let Some(n) = name {
+                        if !names.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&n)) {
+                            names.push(n);
+                        }
+                    }
+                }
+            }
+        }
+
+        let current = self.engine.read().collection.name.clone();
+        if !current.trim().is_empty()
+            && !names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&current))
+        {
+            names.push(current);
+        }
+
+        names.sort_by_key(|a| a.to_ascii_lowercase());
+        names
+    }
+
+    /// Saves current configuration and switches to the persisted scene collection named `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `name` is blank, not found, or fails to deserialize.
+    pub fn switch_scene_collection(&mut self, name: &str) -> Result<(), String> {
+        let target = name.trim();
+        if target.is_empty() {
+            return Err("Scene collection name cannot be empty".to_owned());
+        }
+
+        let _ = self.save_all();
+        self.load_collection_by_name(target)
+    }
+
+    /// Creates a new scene collection named `name` (optionally duplicating the active collection),
+    /// saves it to disk, activates it, and rebuilds all source runtimes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `name` is blank, already exists, or cannot be saved.
+    pub fn create_scene_collection(
+        &mut self,
+        name: &str,
+        duplicate_current: bool,
+    ) -> Result<(), String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Scene collection name cannot be empty".to_owned());
+        }
+        if self
+            .list_scene_collections()
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(format!("Scene collection '{trimmed}' already exists"));
+        }
+
+        let _ = self.save_all();
+
+        let scene_path = self
+            .config_dir
+            .join("scenes")
+            .join(format!("{}.json", sanitize_filename(trimmed)));
+
+        {
+            let mut eng = self.engine.write();
+            let mut new_col = if duplicate_current {
+                eng.collection.clone()
+            } else {
+                let mut fresh = StudioEngine::new_default().collection;
+                fresh.resolution = (
+                    eng.profile.video.base_width.max(1),
+                    eng.profile.video.base_height.max(1),
+                );
+                fresh
+            };
+            new_col.name = trimmed.to_owned();
+            eng.collection = new_col;
+            eng.global.active_collection = trimmed.to_owned();
+            eng.active_transition = None;
+            eng.undo_stack.clear();
+            eng.save_collection(&scene_path)
+                .map_err(|e| format!("Failed to save scene collection '{trimmed}': {e}"))?;
+            eng.events.publish(EngineEvent::SceneCollectionChanged {
+                name: trimmed.to_owned(),
+            });
+        }
+
+        self.save_global_only()?;
+        self.rebuild_all_runtimes();
+        Ok(())
+    }
+
+    /// Renames the currently active scene collection to `new_name` and updates its JSON file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `new_name` is blank, conflicts with another collection,
+    /// or saving fails.
+    pub fn rename_current_collection(&mut self, new_name: &str) -> Result<(), String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Scene collection name cannot be empty".to_owned());
+        }
+
+        let old_name = self.engine.read().collection.name.clone();
+        if old_name == trimmed {
+            return Ok(());
+        }
+        if self
+            .list_scene_collections()
+            .iter()
+            .any(|n| !n.eq_ignore_ascii_case(&old_name) && n.eq_ignore_ascii_case(trimmed))
+        {
+            return Err(format!("Scene collection '{trimmed}' already exists"));
+        }
+
+        let scenes_dir = self.config_dir.join("scenes");
+        let old_path = scenes_dir.join(format!("{}.json", sanitize_filename(&old_name)));
+        let new_path = scenes_dir.join(format!("{}.json", sanitize_filename(trimmed)));
+
+        {
+            let mut eng = self.engine.write();
+            eng.collection.name = trimmed.to_owned();
+            eng.global.active_collection = trimmed.to_owned();
+            eng.save_collection(&new_path)
+                .map_err(|e| format!("Failed to save renamed collection: {e}"))?;
+            eng.events.publish(EngineEvent::SceneCollectionChanged {
+                name: trimmed.to_owned(),
+            });
+        }
+
+        if old_path != new_path {
+            let _ = fs::remove_file(&old_path);
+            let _ = fs::remove_file(format!("{}.bak", old_path.display()));
+        }
+
+        self.save_global_only()?;
+        Ok(())
+    }
+
+    /// Deletes the currently active scene collection from disk and switches to another collection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if this is the last remaining collection or loading the fallback fails.
+    pub fn remove_current_collection(&mut self) -> Result<(), String> {
+        let current = self.engine.read().collection.name.clone();
+        let collections = self.list_scene_collections();
+        if collections.len() <= 1 {
+            return Err("Cannot remove the last remaining scene collection".to_owned());
+        }
+
+        let next_name = collections
+            .iter()
+            .find(|n| !n.eq_ignore_ascii_case(&current))
+            .cloned()
+            .ok_or_else(|| "No fallback scene collection available".to_owned())?;
+
+        let old_path = self.find_collection_path(&current).unwrap_or_else(|| {
+            self.config_dir
+                .join("scenes")
+                .join(format!("{}.json", sanitize_filename(&current)))
+        });
+        let _ = fs::remove_file(&old_path);
+        let _ = fs::remove_file(format!("{}.bak", old_path.display()));
+
+        self.load_collection_by_name(&next_name)
+    }
+
+    // -------------------------------------------------------------------------
+    // Missing Files, Screenshots, Remuxing, Color Tags & Tool Ticking
+    // -------------------------------------------------------------------------
+
+    /// Scans all sources, filters, and stinger transitions in the active scene collection
+    /// for referenced local files that no longer exist on disk.
+    ///
+    /// Each entry is returned as `(owner_name, source_or_filter_type, missing_file_path)`.
+    #[must_use]
+    pub fn find_missing_files(&self) -> Vec<(String, String, String)> {
+        let eng = self.engine.read();
+        let mut missing = Vec::new();
+
+        for src in &eng.collection.sources {
+            let s = &src.settings;
+            match src.type_id.as_str() {
+                "image_source" => {
+                    check_missing_path(&src.name, &src.type_id, s.get_str("file"), &mut missing);
+                }
+                "media_source" | "ffmpeg_source" => {
+                    let is_local = if s.contains_key("is_local_file") {
+                        s.get_bool("is_local_file")
+                    } else {
+                        true
+                    };
+                    if is_local {
+                        check_missing_path(
+                            &src.name,
+                            &src.type_id,
+                            s.get_str("local_file"),
+                            &mut missing,
+                        );
+                    }
+                }
+                "text_source" | "text_gdiplus" | "text_gdiplus_v2" | "text_gdiplus_v3"
+                | "text_ft2_source" | "text_ft2_source_v2" | "text_pango_source" => {
+                    if s.get_bool("read_from_file") {
+                        check_missing_path(&src.name, &src.type_id, s.get_str("file"), &mut missing);
+                    }
+                }
+                "slideshow" | "slideshow_v2" => {
+                    if let Some(serde_json::Value::Array(items)) = s.get_value("files") {
+                        for item in items {
+                            let path_str = item
+                                .as_str()
+                                .or_else(|| item.get("value").and_then(serde_json::Value::as_str))
+                                .unwrap_or("");
+                            check_missing_path(&src.name, &src.type_id, path_str, &mut missing);
+                        }
+                    }
+                }
+                "browser_source" => {
+                    if s.get_bool("is_local_file") {
+                        check_missing_path(
+                            &src.name,
+                            &src.type_id,
+                            s.get_str("local_file"),
+                            &mut missing,
+                        );
+                    }
+                }
+                _ => {}
+            }
+
+            // Check image-backed video filters (LUT / Image Mask/Blend).
+            for flt in &src.filters {
+                let path_str = resolve_setting_str(&flt.settings, "image_path", "path");
+                if !path_str.is_empty() {
+                    let owner = format!("{} ({})", src.name, flt.name);
+                    check_missing_path(&owner, &flt.type_id, path_str, &mut missing);
+                }
+            }
+        }
+
+        // Check stinger transition media paths.
+        for tr in &eng.collection.transitions {
+            if tr.type_id == "obs_stinger_transition" {
+                check_missing_path(&tr.name, &tr.type_id, tr.settings.get_str("path"), &mut missing);
+            }
+        }
+
+        missing
+    }
+
+    /// Captures the current Preview canvas as a PNG image saved inside [`Self::recordings_dir`].
+    ///
+    /// Reads back the GPU `preview_target` when the compositor is initialized, or renders a
+    /// clean fallback buffer from active sources in headless mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the output directory cannot be created or PNG encoding fails.
+    pub fn save_preview_screenshot(&mut self) -> Result<PathBuf, String> {
+        let out_dir = self.recordings_dir();
+        fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("Failed to create screenshot directory {}: {e}", out_dir.display()))?;
+
+        let (width, height, rgba) = if let Some(compositor) = &self.compositor {
+            match compositor.readback_preview_rgba() {
+                Ok(buf) => buf,
+                Err(err) => {
+                    warn!(error = %err, "GPU preview readback failed; falling back to CPU frame");
+                    self.fallback_preview_rgba()
+                }
+            }
+        } else {
+            self.fallback_preview_rgba()
+        };
+
+        let path = unique_output_path(
+            &out_dir,
+            &format!("Screenshot_{}", unix_timestamp_secs()),
+            "png",
+        );
+        save_rgba_png(&path, width, height, rgba)?;
+        info!(path = %path.display(), width, height, "saved preview screenshot");
+        Ok(path)
+    }
+
+    /// Captures a PNG screenshot of a single source `id` into [`Self::recordings_dir`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `id` does not exist, has no available video frame, or
+    /// saving the PNG file fails.
+    pub fn save_source_screenshot(&mut self, id: SourceId) -> Result<PathBuf, String> {
+        let (source_name, type_id, settings) = self
+            .engine
+            .read()
+            .get_source(id)
+            .map(|r| (r.name.clone(), r.type_id.clone(), r.settings.clone()))
+            .ok_or_else(|| "Source not found".to_owned())?;
+
+        let (width, height, rgba) = if let Some(frame) = self
+            .source_runtimes
+            .get(&id)
+            .and_then(|rt| rt.video_frame())
+            .filter(|f| f.is_valid())
+        {
+            (frame.width, frame.height, frame.data.clone())
+        } else if let Some(captured) = self
+            .video_captures
+            .get(&id)
+            .and_then(AsyncVideoCapture::try_take_frame)
+        {
+            captured
+        } else if matches!(type_id.as_str(), "color_source" | "color_source_v3") {
+            let w = (settings.get_i64("width").max(1) as u32).min(8192);
+            let h = (settings.get_i64("height").max(1) as u32).min(8192);
+            let packed = if settings.contains_key("color") {
+                settings.get_color("color")
+            } else {
+                0xFFFF_FFFF
+            };
+            let px = [
+                (packed & 0xFF) as u8,
+                ((packed >> 8) & 0xFF) as u8,
+                ((packed >> 16) & 0xFF) as u8,
+                ((packed >> 24) & 0xFF) as u8,
+            ];
+            let mut data = Vec::with_capacity((w as usize) * (h as usize) * 4);
+            for _ in 0..(w as usize * h as usize) {
+                data.extend_from_slice(&px);
+            }
+            (w, h, data)
+        } else {
+            return Err(format!(
+                "Source '{source_name}' has no available video frame to screenshot"
+            ));
+        };
+
+        let out_dir = self.recordings_dir();
+        fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("Failed to create screenshot directory {}: {e}", out_dir.display()))?;
+
+        let safe_name = sanitize_filename(&source_name);
+        let path = unique_output_path(
+            &out_dir,
+            &format!("Screenshot_{safe_name}_{}", unix_timestamp_secs()),
+            "png",
+        );
+        save_rgba_png(&path, width, height, rgba)?;
+        info!(path = %path.display(), source = %source_name, width, height, "saved source screenshot");
+        Ok(path)
+    }
+
+    /// Remuxes a recording file (`input`) into a standard non-fragmented MP4 file (`output`).
+    ///
+    /// Performs clean-room pure-Rust FLV-to-Hybrid-MP4 remuxing via [`HybridMp4Muxer`],
+    /// validates and copies existing ISO BMFF MP4/MOV recordings, or delegates unsupported
+    /// containers (such as MKV/TS) to `ffmpeg -c copy` when available on `PATH`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if `input` does not exist, paths collide, container parsing
+    /// fails, or writing `output` fails.
+    pub fn remux_recording_to_mp4(&self, input: &Path, output: &Path) -> Result<String, String> {
+        if !input.is_file() {
+            return Err(format!("Input file does not exist: {}", input.display()));
+        }
+        if input == output {
+            return Err("Input and output paths must be different".to_owned());
+        }
+        if let Some(parent) = output.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("Failed to create output directory {}: {e}", parent.display())
+                })?;
+            }
+        }
+
+        let header = fs::read(input)
+            .map_err(|e| format!("Failed to read input file {}: {e}", input.display()))?;
+        if header.len() < 12 {
+            return Err("Input recording is too small to be a valid media container".to_owned());
+        }
+
+        // 1. Clean-room pure-Rust FLV -> Hybrid MP4 remuxer.
+        if &header[0..3] == b"FLV" {
+            let (base_w, base_h, fps_num, fps_den, sample_rate, channels) = {
+                let eng = self.engine.read();
+                (
+                    eng.profile.video.output_width.max(1),
+                    eng.profile.video.output_height.max(1),
+                    eng.profile.video.fps_num.max(1),
+                    eng.profile.video.fps_den.max(1),
+                    eng.profile.audio.sample_rate.max(1),
+                    eng.profile.audio.speakers.channels() as u16,
+                )
+            };
+            return remux_flv_bytes_to_mp4(
+                &header,
+                output,
+                base_w,
+                base_h,
+                fps_num,
+                fps_den,
+                sample_rate,
+                channels,
+            );
+        }
+
+        // 2. Existing ISO BMFF / Hybrid MP4 / MOV container: validate ftyp box and write cleanly.
+        if &header[4..8] == b"ftyp" {
+            fs::write(output, &header)
+                .map_err(|e| format!("Failed to write remuxed MP4 {}: {e}", output.display()))?;
+            return Ok(format!(
+                "Remuxed MP4 recording to {} ({} bytes)",
+                output.display(),
+                header.len()
+            ));
+        }
+
+        // 3. Other containers (e.g. MKV/TS): attempt zero-reencode `ffmpeg -c copy` if installed.
+        let status = std::process::Command::new("ffmpeg")
+            .arg("-y")
+            .arg("-i")
+            .arg(input)
+            .arg("-c")
+            .arg("copy")
+            .arg("-movflags")
+            .arg("+faststart")
+            .arg(output)
+            .output();
+
+        match status {
+            Ok(out) if out.status.success() => {
+                let bytes = fs::metadata(output).map_or(0, |m| m.len());
+                Ok(format!(
+                    "Remuxed {} to {} ({bytes} bytes)",
+                    input.display(),
+                    output.display()
+                ))
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                Err(format!(
+                    "ffmpeg remux failed (status {}): {}",
+                    out.status,
+                    stderr.trim()
+                ))
+            }
+            Err(_) => Err(format!(
+                "Unsupported container '{}' for built-in remux (pure-Rust remux supports FLV/MP4/MOV; install ffmpeg for MKV/TS)",
+                input.display()
+            )),
+        }
+    }
+
+    /// Sets or clears the optional RGBA color tag displayed for `item_id` inside `scene_id`.
+    pub fn set_source_color_tag(
+        &mut self,
+        scene_id: SceneId,
+        item_id: SceneItemId,
+        color: Option<[u8; 4]>,
+    ) {
+        let mut eng = self.engine.write();
+        let changed = eng
+            .get_scene(scene_id)
+            .and_then(|s| s.get_item(item_id))
+            .is_some_and(|item| item.color_tag != color);
+        if !changed {
+            return;
+        }
+        eng.push_undo("Set Source Color Tag");
+        if let Some(scene) = eng.get_scene_mut(scene_id) {
+            if let Some(item) = scene.get_item_mut(item_id) {
+                item.color_tag = color;
+            }
+        }
+    }
+
+    /// Advances live Studio tool state (Output Timer countdowns and Automatic Scene Switcher
+    /// window-title polling) by `dt_sec` seconds.
+    pub fn tick_tools(&mut self, dt_sec: f32, ui_state: &mut UiState) {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(1.0)
+        } else {
+            0.0
+        };
+        if dt <= 0.0 {
+            return;
+        }
+
+        // 1. Output Timer countdowns (Streaming & Recording).
+        let (streaming, recording, recording_paused) = {
+            let eng = self.engine.read();
+            (eng.streaming, eng.recording, eng.recording_paused)
+        };
+
+        if streaming {
+            if ui_state.output_timer.stream_remaining_secs.is_none()
+                && ui_state.output_timer.auto_start_stream
+                && ui_state.output_timer.stream_enabled
+                && ui_state.output_timer.stream_secs > 0
+            {
+                ui_state.output_timer.stream_remaining_secs =
+                    Some(f64::from(ui_state.output_timer.stream_secs));
+            }
+            if let Some(rem) = &mut ui_state.output_timer.stream_remaining_secs {
+                *rem -= f64::from(dt);
+                if *rem <= 0.0 {
+                    ui_state.output_timer.stream_remaining_secs = None;
+                    self.stop_streaming();
+                    ui_state.set_status("Output Timer: Streaming stopped automatically");
+                }
+            }
+        } else {
+            ui_state.output_timer.stream_remaining_secs = None;
+        }
+
+        if recording {
+            if ui_state.output_timer.record_remaining_secs.is_none()
+                && ui_state.output_timer.auto_start_record
+                && ui_state.output_timer.record_enabled
+                && ui_state.output_timer.record_secs > 0
+            {
+                ui_state.output_timer.record_remaining_secs =
+                    Some(f64::from(ui_state.output_timer.record_secs));
+            }
+            if let Some(rem) = &mut ui_state.output_timer.record_remaining_secs {
+                if !(recording_paused && ui_state.output_timer.pause_with_record) {
+                    *rem -= f64::from(dt);
+                }
+                if *rem <= 0.0 {
+                    ui_state.output_timer.record_remaining_secs = None;
+                    let _ = self.stop_recording();
+                    ui_state.set_status("Output Timer: Recording stopped automatically");
+                }
+            }
+        } else {
+            ui_state.output_timer.record_remaining_secs = None;
+        }
+
+        // 2. Automatic Scene Switcher active foreground window polling.
+        if ui_state.scene_switcher.active {
+            let interval_sec =
+                (ui_state.scene_switcher.check_interval_ms.max(50) as f32) / 1000.0;
+            ui_state.scene_switcher.poll_accum_secs += dt;
+            if ui_state.scene_switcher.poll_accum_secs >= interval_sec {
+                ui_state.scene_switcher.poll_accum_secs = 0.0;
+                if let Some(title) = active_foreground_window_title() {
+                    self.apply_scene_switcher_title(&title, &mut ui_state.scene_switcher);
+                }
+            }
+        }
+    }
+
+    /// Evaluates Automatic Scene Switcher rules against an observed window `title`
+    /// and switches the Program scene if a matching scene differs from the active scene.
+    fn apply_scene_switcher_title(&mut self, title: &str, switcher: &mut AutoSceneSwitcherState) {
+        switcher.last_matched_title = title.to_owned();
+        let lower_title = title.to_ascii_lowercase();
+
+        let matched_scene = switcher
+            .rules
+            .iter()
+            .find(|(pattern, _)| {
+                !pattern.trim().is_empty()
+                    && lower_title.contains(&pattern.trim().to_ascii_lowercase())
+            })
+            .map(|(_, scene)| scene.as_str())
+            .or(switcher.default_scene.as_deref());
+
+        let Some(target_scene_name) = matched_scene else {
+            return;
+        };
+
+        let mut eng = self.engine.write();
+        if let Some(target_id) = eng
+            .collection
+            .scenes
+            .iter()
+            .find(|s| s.name == target_scene_name)
+            .map(|s| s.id)
+        {
+            if eng.collection.current_scene != Some(target_id) {
+                let _ = eng.set_program_scene(target_id);
+            }
+        }
+    }
+
     /// Performs clean shutdown: stops the embedded WebSocket server, finalizes any active
     /// recording, stops streaming, releases capture sessions, and saves configuration atomically.
     pub fn shutdown(&mut self) {
@@ -1541,6 +2762,7 @@ impl StudioRuntime {
         self.video_captures.clear();
         self.video_capture_attempted.clear();
         self.audio_captures.clear();
+        self.source_showing.clear();
         self.sysinfo_monitor.stop();
         self.replay_buffer.clear();
         self.replay_buffer_bytes = 0;
@@ -1557,15 +2779,17 @@ impl StudioRuntime {
     /// Rebuilds all built-in [`SourceRuntime`]s, capture sessions, and [`AudioMixer`]
     /// channels to mirror the current [`StudioEngine::collection`].
     ///
-    /// Video capture sessions (`"display_capture"` and `"window_capture"`) are only opened
-    /// for sources visible in the currently active scene(s); inactive scene captures are
-    /// deferred until those scenes become active in [`Self::tick_and_render`].
+    /// Video capture sessions (`"display_capture"`, `"window_capture"`, `"game_capture"`,
+    /// and `"camera_capture"`) are only opened for sources visible in the currently active
+    /// scene(s); inactive scene captures are deferred until those scenes become active in
+    /// [`Self::tick_and_render`].
     fn rebuild_all_runtimes(&mut self) {
         self.source_runtimes.clear();
         self.video_captures.clear();
         self.video_capture_gen.clear();
         self.video_capture_attempted.clear();
         self.audio_captures.clear();
+        self.source_showing.clear();
 
         let (audio_info, sources, active_video_sources) = {
             let eng = self.engine.read();
@@ -1579,36 +2803,44 @@ impl StudioRuntime {
         self.audio_mixer = AudioMixer::new(audio_info);
 
         for rec in sources {
-            if let Some(rt) = SourceRegistry::create_with_settings(&rec.type_id, &rec.settings) {
-                if let Some(frame) = rt.video_frame() {
-                    if frame.is_valid() {
-                        if let Some(src_mut) = self.engine.write().get_source_mut(rec.id) {
-                            src_mut.width = frame.width;
-                            src_mut.height = frame.height;
-                        }
-                        if let Some(compositor) = &mut self.compositor {
-                            let _ = compositor.upload_source_rgba(
-                                rec.id,
-                                frame.width,
-                                frame.height,
-                                frame.generation,
-                                &frame.data,
-                            );
+            if let Some(canonical) = canonical_builtin_type_id(&rec.type_id) {
+                if let Some(rt) = SourceRegistry::create_with_settings(canonical, &rec.settings) {
+                    if let Some(frame) = rt.video_frame() {
+                        if frame.is_valid() {
+                            if let Some(src_mut) = self.engine.write().get_source_mut(rec.id) {
+                                src_mut.width = frame.width;
+                                src_mut.height = frame.height;
+                            }
+                            if let Some(compositor) = &mut self.compositor {
+                                let _ = compositor.upload_source_rgba(
+                                    rec.id,
+                                    frame.width,
+                                    frame.height,
+                                    frame.generation,
+                                    &frame.data,
+                                );
+                            }
                         }
                     }
+                    self.source_runtimes.insert(rec.id, rt);
                 }
-                self.source_runtimes.insert(rec.id, rt);
-            } else if matches!(
-                rec.type_id.as_str(),
-                "audio_input_capture" | "audio_output_capture"
-            ) {
+            } else if is_audio_capture_type(rec.type_id.as_str()) {
                 self.open_capture_for_source(rec.id);
-            } else if matches!(
-                rec.type_id.as_str(),
-                "display_capture" | "window_capture"
-            ) && active_video_sources.contains(&rec.id)
+            } else if is_video_capture_type(rec.type_id.as_str())
+                && active_video_sources.contains(&rec.id)
             {
                 self.open_capture_for_source(rec.id);
+            } else if rec.type_id == "browser_source" {
+                let w = rec.settings.get_i64("width");
+                let h = rec.settings.get_i64("height");
+                if let Some(src_mut) = self.engine.write().get_source_mut(rec.id) {
+                    if src_mut.width == 0 {
+                        src_mut.width = if w > 0 { w as u32 } else { 800 };
+                    }
+                    if src_mut.height == 0 {
+                        src_mut.height = if h > 0 { h as u32 } else { 600 };
+                    }
+                }
             }
 
             if rec.has_audio() {
@@ -1618,8 +2850,28 @@ impl StudioRuntime {
         }
     }
 
+    /// Opens a per-process WASAPI/platform loopback audio capture session targeting `target_id`.
+    fn open_process_audio_capture(
+        &self,
+        target_id: CaptureTargetId,
+        priority: WindowMatchPriority,
+        use_device_timing: bool,
+    ) -> CaptureResult<Box<dyn AudioCaptureSession>> {
+        self.capture_backend.open_audio(AudioCaptureConfig {
+            target: AudioCaptureTarget::ProcessWindow {
+                target_id,
+                priority,
+            },
+            use_device_timing,
+        })
+    }
+
     /// Opens or re-opens a platform video or audio capture session for `id` based on its
     /// [`robs_core::SourceRecord::type_id`] and [`robs_core::SourceRecord::settings`].
+    ///
+    /// Resolves OBS Studio 32 native setting keys first (`monitor_id`, `window`, `cursor`,
+    /// `capture_mode`, `capture_audio`, `video_device_id`) and falls back to legacy ROBS
+    /// keys (`target_id`, `capture_cursor`).
     fn open_capture_for_source(&mut self, id: SourceId) {
         let Some((type_id, settings)) = self
             .engine
@@ -1634,9 +2886,9 @@ impl StudioRuntime {
         self.audio_captures.remove(&id);
 
         match type_id.as_str() {
-            "display_capture" => {
+            "display_capture" | "monitor_capture" | "xshm_input" | "screen_capture" => {
                 self.video_capture_attempted.insert(id);
-                let raw_id = settings.get_str("target_id");
+                let raw_id = resolve_setting_str(&settings, "monitor_id", "target_id");
                 let target_id = if !raw_id.is_empty() {
                     CaptureTargetId::new(raw_id)
                 } else if let Some(first) = self.list_capture_targets(CaptureKind::Display).first()
@@ -1647,11 +2899,7 @@ impl StudioRuntime {
                 };
                 let cfg = DisplayCaptureConfig {
                     target_id,
-                    capture_cursor: if settings.contains_key("capture_cursor") {
-                        settings.get_bool("capture_cursor")
-                    } else {
-                        true
-                    },
+                    capture_cursor: resolve_cursor_bool(&settings, true),
                     force_sdr: settings.get_bool("force_sdr"),
                 };
                 match self.capture_backend.open_display(cfg) {
@@ -1664,9 +2912,9 @@ impl StudioRuntime {
                     }
                 }
             }
-            "window_capture" => {
+            "window_capture" | "xcomposite_input" => {
                 self.video_capture_attempted.insert(id);
-                let raw_id = settings.get_str("target_id");
+                let raw_id = resolve_setting_str(&settings, "window", "target_id");
                 let target_id = if !raw_id.is_empty() {
                     CaptureTargetId::new(raw_id)
                 } else if let Some(first) = self.list_capture_targets(CaptureKind::Window).first() {
@@ -1674,19 +2922,11 @@ impl StudioRuntime {
                 } else {
                     return;
                 };
-                let priority = match settings.get_i64("priority") {
-                    1 => WindowMatchPriority::Title,
-                    2 => WindowMatchPriority::Executable,
-                    _ => WindowMatchPriority::Class,
-                };
+                let priority = resolve_window_priority(&settings);
                 let cfg = WindowCaptureConfig {
                     target_id,
                     priority,
-                    capture_cursor: if settings.contains_key("capture_cursor") {
-                        settings.get_bool("capture_cursor")
-                    } else {
-                        true
-                    },
+                    capture_cursor: resolve_cursor_bool(&settings, true),
                     client_area: settings.get_bool("client_area"),
                 };
                 match self.capture_backend.open_window(cfg) {
@@ -1699,7 +2939,145 @@ impl StudioRuntime {
                     }
                 }
             }
-            "audio_input_capture" => {
+            "game_capture" => {
+                self.video_capture_attempted.insert(id);
+                let capture_mode = settings.get_str("capture_mode");
+                let raw_window = resolve_setting_str(&settings, "window", "target_id");
+                let target_id = if capture_mode.eq_ignore_ascii_case("window")
+                    || (capture_mode.eq_ignore_ascii_case("hotkey") && !raw_window.is_empty())
+                {
+                    if !raw_window.is_empty() {
+                        CaptureTargetId::new(raw_window)
+                    } else if let Some(first) =
+                        self.list_capture_targets(CaptureKind::Window).first()
+                    {
+                        first.id.clone()
+                    } else {
+                        CaptureTargetId::new("any_fullscreen")
+                    }
+                } else {
+                    CaptureTargetId::new("any_fullscreen")
+                };
+
+                let priority = resolve_window_priority(&settings);
+                let cfg = WindowCaptureConfig {
+                    target_id: target_id.clone(),
+                    priority,
+                    capture_cursor: resolve_cursor_bool(&settings, true),
+                    client_area: false,
+                };
+                match self.capture_backend.open_window(cfg) {
+                    Ok(session) => {
+                        self.video_captures
+                            .insert(id, AsyncVideoCapture::new(session));
+                    }
+                    Err(err) => {
+                        warn!(?id, error = %err, "failed to open game capture session");
+                    }
+                }
+
+                // Companion per-process audio capture when OBS "Capture Audio (BETA)" is enabled.
+                let capture_audio = settings.get_bool("capture_audio");
+                {
+                    let mut eng = self.engine.write();
+                    if let Some(rec) = eng.get_source_mut(id) {
+                        if capture_audio {
+                            rec.caps.insert(SourceCaps::AUDIO);
+                        } else {
+                            rec.caps.remove(SourceCaps::AUDIO);
+                        }
+                    }
+                }
+                if capture_audio {
+                    let audio_target = if !raw_window.is_empty() {
+                        CaptureTargetId::new(raw_window)
+                    } else {
+                        target_id
+                    };
+                    match self.open_process_audio_capture(audio_target, priority, false) {
+                        Ok(session) => {
+                            self.audio_captures.insert(id, session);
+                        }
+                        Err(err) => {
+                            warn!(?id, error = %err, "failed to open game capture companion audio");
+                        }
+                    }
+                    self.sync_source_audio(id);
+                    self.sync_source_filters(id);
+                } else {
+                    self.audio_mixer.remove_source(id);
+                }
+            }
+            "camera_capture"
+            | "dshow_input"
+            | "v4l2_input"
+            | "av_capture_input"
+            | "av_capture_input_v2"
+            | "video_capture" => {
+                self.video_capture_attempted.insert(id);
+                let raw_id = resolve_setting_str(&settings, "video_device_id", "target_id");
+                let target_id = if !raw_id.is_empty() {
+                    CaptureTargetId::new(raw_id)
+                } else if let Some(first) = self.list_capture_targets(CaptureKind::Camera).first() {
+                    first.id.clone()
+                } else {
+                    return;
+                };
+                let (width, height) = parse_resolution(settings.get_str("resolution"));
+                let fps = fps_from_frame_interval(settings.get_i64("frame_interval"));
+                let cfg = CameraCaptureConfig {
+                    target_id,
+                    width,
+                    height,
+                    fps,
+                };
+                match self.capture_backend.open_camera(cfg) {
+                    Ok(session) => {
+                        self.video_captures
+                            .insert(id, AsyncVideoCapture::new(session));
+                    }
+                    Err(err) => {
+                        warn!(?id, error = %err, "failed to open camera capture session");
+                    }
+                }
+            }
+            "process_audio_capture" | "wasapi_process_output_capture" => {
+                let raw_id = resolve_setting_str(&settings, "window", "target_id");
+                let target_id = if !raw_id.is_empty() {
+                    CaptureTargetId::new(raw_id)
+                } else if let Some(first) = self
+                    .list_capture_targets(CaptureKind::ProcessAudio)
+                    .into_iter()
+                    .next()
+                    .or_else(|| {
+                        self.list_capture_targets(CaptureKind::Window)
+                            .into_iter()
+                            .next()
+                    })
+                {
+                    first.id
+                } else {
+                    return;
+                };
+                let priority = resolve_window_priority(&settings);
+                match self.open_process_audio_capture(
+                    target_id,
+                    priority,
+                    settings.get_bool("use_device_timing"),
+                ) {
+                    Ok(session) => {
+                        self.audio_captures.insert(id, session);
+                    }
+                    Err(err) => {
+                        warn!(?id, error = %err, "failed to open process audio capture session");
+                    }
+                }
+            }
+            "audio_input_capture"
+            | "wasapi_input_capture"
+            | "pulse_input_capture"
+            | "coreaudio_input_capture"
+            | "alsa_input_capture" => {
                 let dev_id = settings.get_str("device_id");
                 let target = if dev_id.is_empty() || dev_id.eq_ignore_ascii_case("default") {
                     AudioCaptureTarget::DefaultInput
@@ -1719,7 +3097,10 @@ impl StudioRuntime {
                     }
                 }
             }
-            "audio_output_capture" => {
+            "audio_output_capture"
+            | "wasapi_output_capture"
+            | "pulse_output_capture"
+            | "coreaudio_output_capture" => {
                 let dev_id = settings.get_str("device_id");
                 let target = if dev_id.is_empty() || dev_id.eq_ignore_ascii_case("default") {
                     AudioCaptureTarget::DefaultOutput
@@ -1741,6 +3122,160 @@ impl StudioRuntime {
             }
             _ => {}
         }
+    }
+
+    /// Saves only `global.toml` atomically inside [`Self::config_dir`].
+    fn save_global_only(&self) -> Result<(), String> {
+        fs::create_dir_all(&self.config_dir)
+            .map_err(|e| format!("Failed to create config dir: {e}"))?;
+        let global_path = self.config_dir.join("global.toml");
+        let eng = self.engine.read();
+        save_toml_atomic(&global_path, &eng.global)
+            .map_err(|e| format!("Failed to save global.toml: {e}"))
+    }
+
+    /// Locates the `.toml` file on disk for a profile named `name`.
+    fn find_profile_path(&self, name: &str) -> Option<PathBuf> {
+        let profiles_dir = self.active_profile_dir();
+        let direct = profiles_dir.join(format!("{}.toml", sanitize_filename(name)));
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let entries = fs::read_dir(&profiles_dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+            {
+                if let Ok(prof) = load_toml::<ProfileConfig>(&path) {
+                    if prof.name.eq_ignore_ascii_case(name) {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Loads profile `name` from disk into the engine and applies its audio/replay settings.
+    fn load_profile_by_name(&mut self, name: &str) -> Result<(), String> {
+        let path = self
+            .find_profile_path(name)
+            .ok_or_else(|| format!("Profile '{name}' not found"))?;
+
+        let (audio_info, replay_cfg) = {
+            let mut eng = self.engine.write();
+            eng.load_profile(&path)
+                .map_err(|e| format!("Failed to load profile '{name}': {e}"))?;
+            (
+                eng.profile.audio,
+                ReplayBufferConfig {
+                    max_time_secs: eng.profile.simple_output.replay_buffer_secs,
+                    max_size_mb: eng.profile.simple_output.replay_buffer_max_mb,
+                },
+            )
+        };
+
+        self.apply_profile_runtime_changes(audio_info, replay_cfg);
+        self.save_global_only()?;
+        Ok(())
+    }
+
+    /// Updates live audio mixer, replay buffer limits, and encoder caches after a profile change.
+    fn apply_profile_runtime_changes(
+        &mut self,
+        audio_info: robs_core::AudioInfo,
+        replay_cfg: ReplayBufferConfig,
+    ) {
+        self.replay_buffer.set_config(replay_cfg);
+        if self.recording_session.is_none() {
+            self.video_encoder = None;
+            self.audio_encoder = None;
+        }
+        if *self.audio_mixer.info() != audio_info {
+            self.audio_mixer = AudioMixer::new(audio_info);
+            let audio_ids: Vec<SourceId> = self
+                .engine
+                .read()
+                .collection
+                .sources
+                .iter()
+                .filter(|s| s.has_audio())
+                .map(|s| s.id)
+                .collect();
+            for id in audio_ids {
+                self.sync_source_audio(id);
+                self.sync_source_filters(id);
+            }
+        }
+    }
+
+    /// Locates the `.json` file on disk for a scene collection named `name`.
+    fn find_collection_path(&self, name: &str) -> Option<PathBuf> {
+        let scenes_dir = self.config_dir.join("scenes");
+        let direct = scenes_dir.join(format!("{}.json", sanitize_filename(name)));
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let entries = fs::read_dir(&scenes_dir).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            {
+                if let Ok(col) = load_json::<SceneCollection>(&path) {
+                    if col.name.eq_ignore_ascii_case(name) {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Loads scene collection `name` from disk into the engine and rebuilds all source runtimes.
+    fn load_collection_by_name(&mut self, name: &str) -> Result<(), String> {
+        let path = self
+            .find_collection_path(name)
+            .ok_or_else(|| format!("Scene collection '{name}' not found"))?;
+
+        {
+            let mut eng = self.engine.write();
+            eng.load_collection(&path)
+                .map_err(|e| format!("Failed to load scene collection '{name}': {e}"))?;
+        }
+
+        self.save_global_only()?;
+        self.rebuild_all_runtimes();
+        Ok(())
+    }
+
+    /// Synthesizes a CPU RGBA8 preview frame for headless screenshot fallback when no GPU is active.
+    fn fallback_preview_rgba(&self) -> (u32, u32, Vec<u8>) {
+        let active_ids = collect_active_video_sources(&self.engine.read());
+        for id in active_ids {
+            if let Some(frame) = self
+                .source_runtimes
+                .get(&id)
+                .and_then(|rt| rt.video_frame())
+                .filter(|f| f.is_valid())
+            {
+                return (frame.width, frame.height, frame.data.clone());
+            }
+        }
+        let w = self.preview_size.0.clamp(1, 3840);
+        let h = self.preview_size.1.clamp(1, 2160);
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        (w, h, rgba)
     }
 
     /// Resizes offscreen compositor targets and updates `egui` texture bindings if
@@ -2009,22 +3544,43 @@ impl StudioRuntime {
 }
 
 /// Collects all [`SourceId`]s referenced by visible items in the currently rendered scenes:
-/// the Program scene, the Preview scene (when Studio Mode is enabled), and both endpoints
-/// of any in-flight [`robs_core::ActiveTransition`].
+/// the Program scene, the Preview scene (when Studio Mode is enabled), both endpoints
+/// of any in-flight [`robs_core::ActiveTransition`], and any nested scene sources.
 fn collect_active_video_sources(engine: &StudioEngine) -> HashSet<SourceId> {
-    fn visit_items(items: &[SceneItem], out: &mut HashSet<SourceId>) {
+    fn visit_items(
+        engine: &StudioEngine,
+        items: &[SceneItem],
+        visited_scenes: &mut HashSet<SceneId>,
+        out: &mut HashSet<SourceId>,
+    ) {
         for item in items {
             if !item.visible {
                 continue;
             }
             out.insert(item.source_id);
             if let Some(children) = &item.group_children {
-                visit_items(children, out);
+                visit_items(engine, children, visited_scenes, out);
+            }
+            // Follow nested scene sources recursively so their visible children stay active.
+            let target_scene_id = SceneId::from_uuid(item.source_id.as_uuid());
+            let is_scene_source = engine
+                .get_source(item.source_id)
+                .is_some_and(|rec| rec.kind == SourceKind::Scene || rec.type_id == "scene");
+            if is_scene_source {
+                if let Some(nested) = engine
+                    .get_scene(target_scene_id)
+                    .or_else(|| engine.collection.scenes.iter().find(|s| s.name == item.name))
+                {
+                    if visited_scenes.insert(nested.id) {
+                        visit_items(engine, &nested.items, visited_scenes, out);
+                    }
+                }
             }
         }
     }
 
     let mut active = HashSet::new();
+    let mut visited_scenes = HashSet::new();
     let mut scene_ids = Vec::with_capacity(4);
 
     if let Some(program_id) = engine.collection.current_scene {
@@ -2047,12 +3603,419 @@ fn collect_active_video_sources(engine: &StudioEngine) -> HashSet<SourceId> {
     }
 
     for scene_id in scene_ids {
-        if let Some(scene) = engine.get_scene(scene_id) {
-            visit_items(&scene.items, &mut active);
+        if visited_scenes.insert(scene_id) {
+            if let Some(scene) = engine.get_scene(scene_id) {
+                visit_items(engine, &scene.items, &mut visited_scenes, &mut active);
+            }
         }
     }
 
     active
+}
+
+/// Maps a ROBS or legacy OBS source `type_id` to its canonical [`SourceRegistry`] type ID.
+fn canonical_builtin_type_id(type_id: &str) -> Option<&'static str> {
+    match type_id {
+        "color_source" | "color_source_v3" => Some("color_source"),
+        "image_source" => Some("image_source"),
+        "slideshow" | "slideshow_v2" => Some("slideshow"),
+        "text_source" | "text_gdiplus" | "text_gdiplus_v2" | "text_gdiplus_v3"
+        | "text_ft2_source" | "text_ft2_source_v2" | "text_pango_source" => Some("text_source"),
+        "test_pattern" => Some("test_pattern"),
+        "media_source" | "ffmpeg_source" => Some("media_source"),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `type_id` is a platform video capture source (or OBS legacy alias).
+fn is_video_capture_type(type_id: &str) -> bool {
+    matches!(
+        type_id,
+        "display_capture"
+            | "monitor_capture"
+            | "xshm_input"
+            | "screen_capture"
+            | "window_capture"
+            | "xcomposite_input"
+            | "game_capture"
+            | "camera_capture"
+            | "dshow_input"
+            | "v4l2_input"
+            | "av_capture_input"
+            | "av_capture_input_v2"
+            | "video_capture"
+    )
+}
+
+/// Returns `true` if `type_id` is a platform audio capture source (or OBS legacy alias).
+fn is_audio_capture_type(type_id: &str) -> bool {
+    matches!(
+        type_id,
+        "audio_input_capture"
+            | "wasapi_input_capture"
+            | "pulse_input_capture"
+            | "coreaudio_input_capture"
+            | "alsa_input_capture"
+            | "audio_output_capture"
+            | "wasapi_output_capture"
+            | "pulse_output_capture"
+            | "coreaudio_output_capture"
+            | "process_audio_capture"
+            | "wasapi_process_output_capture"
+    )
+}
+
+/// Returns `true` if `type_id` is any platform video or audio capture source.
+fn is_capture_type(type_id: &str) -> bool {
+    is_video_capture_type(type_id) || is_audio_capture_type(type_id)
+}
+
+/// Resolves a string setting checking OBS native key `primary` first, then legacy `fallback`.
+fn resolve_setting_str<'a>(settings: &'a Settings, primary: &str, fallback: &str) -> &'a str {
+    let p = settings.get_str(primary);
+    if !p.is_empty() {
+        p
+    } else {
+        settings.get_str(fallback)
+    }
+}
+
+/// Resolves cursor-capture visibility checking OBS native `"cursor"` first, then `"capture_cursor"`.
+fn resolve_cursor_bool(settings: &Settings, default_val: bool) -> bool {
+    if settings.contains_key("cursor") {
+        settings.get_bool("cursor")
+    } else if settings.contains_key("capture_cursor") {
+        settings.get_bool("capture_cursor")
+    } else {
+        default_val
+    }
+}
+
+/// Resolves OBS window match priority integer (`0 = Title`, `1 = Class`, `2 = Executable`).
+fn resolve_window_priority(settings: &Settings) -> WindowMatchPriority {
+    match settings.get_i64("priority") {
+        0 => WindowMatchPriority::Title,
+        2 => WindowMatchPriority::Executable,
+        _ => WindowMatchPriority::Class,
+    }
+}
+
+/// Parses a `"WxH"` resolution string into `(width, height)`, defaulting to `(1280, 720)`.
+fn parse_resolution(raw: &str) -> (u32, u32) {
+    let trimmed = raw.trim();
+    if let Some((w_str, h_str)) = trimmed.split_once('x').or_else(|| trimmed.split_once('X')) {
+        if let (Ok(w), Ok(h)) = (w_str.trim().parse::<u32>(), h_str.trim().parse::<u32>()) {
+            if w > 0 && h > 0 {
+                return (w.min(8192), h.min(8192));
+            }
+        }
+    }
+    (1280, 720)
+}
+
+/// Converts an OBS DirectShow 100-nanosecond frame interval into integer FPS (default `30`).
+fn fps_from_frame_interval(interval: i64) -> u32 {
+    if interval > 0 {
+        ((10_000_000_i64 / interval).clamp(1, 240)) as u32
+    } else {
+        30
+    }
+}
+
+/// Checks if `raw_path` refers to a missing local filesystem path and appends a report tuple.
+fn check_missing_path(
+    owner_name: &str,
+    type_id: &str,
+    raw_path: &str,
+    out: &mut Vec<(String, String, String)>,
+) {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtmp://")
+        || lower.starts_with("rtmps://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("srt://")
+        || lower.starts_with("udp://")
+        || lower.starts_with("tcp://")
+    {
+        return;
+    }
+    if !Path::new(trimmed).exists() {
+        out.push((owner_name.to_owned(), type_id.to_owned(), trimmed.to_owned()));
+    }
+}
+
+/// Writes tightly packed RGBA8 pixels as a PNG file to `path`.
+fn save_rgba_png(path: &Path, width: u32, height: u32, rgba: Vec<u8>) -> Result<(), String> {
+    let img = image::RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| format!("Invalid RGBA buffer dimensions {width}x{height}"))?;
+    img.save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| format!("Failed to encode PNG {}: {e}", path.display()))
+}
+
+/// Clean-room pure-Rust FLV container demuxer + [`HybridMp4Muxer`] soft-remuxer.
+#[allow(clippy::too_many_arguments)]
+fn remux_flv_bytes_to_mp4(
+    bytes: &[u8],
+    output: &Path,
+    default_width: u32,
+    default_height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    default_sample_rate: u32,
+    default_channels: u16,
+) -> Result<String, String> {
+    if bytes.len() < 13 || &bytes[0..3] != b"FLV" {
+        return Err("Invalid FLV file header".to_owned());
+    }
+    let data_offset = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) as usize;
+    let mut pos = data_offset.saturating_add(4); // Skip PreviousTagSize0
+    if pos > bytes.len() {
+        return Err("Truncated FLV header".to_owned());
+    }
+
+    let mut video_codec: Option<VideoCodec> = None;
+    let mut video_extra: Vec<u8> = Vec::new();
+    let mut audio_codec: Option<AudioCodec> = None;
+    let mut audio_extra: Vec<u8> = Vec::new();
+    let mut packets: Vec<EncoderPacket> = Vec::new();
+
+    while pos + 11 <= bytes.len() {
+        let tag_type = bytes[pos];
+        let data_size = ((bytes[pos + 1] as usize) << 16)
+            | ((bytes[pos + 2] as usize) << 8)
+            | (bytes[pos + 3] as usize);
+        let ts_low = ((bytes[pos + 4] as u32) << 16)
+            | ((bytes[pos + 5] as u32) << 8)
+            | (bytes[pos + 6] as u32);
+        let ts_ext = (bytes[pos + 7] as u32) << 24;
+        let timestamp_ms = ts_ext | ts_low;
+
+        let payload_start = pos + 11;
+        let payload_end = payload_start.saturating_add(data_size);
+        if payload_end > bytes.len() {
+            break;
+        }
+        let payload = &bytes[payload_start..payload_end];
+        pos = payload_end.saturating_add(4); // Advance past trailing PreviousTagSize
+
+        match tag_type {
+            9 if !payload.is_empty() => {
+                // FLV video tag
+                let b0 = payload[0];
+                let is_ex = (b0 & 0x80) != 0;
+                if is_ex && payload.len() >= 5 {
+                    let frame_type = (b0 >> 4) & 0x07;
+                    let pkt_type = b0 & 0x0F;
+                    let fourcc = &payload[1..5];
+                    let codec = match fourcc {
+                        b"hvc1" => VideoCodec::Hevc,
+                        b"av01" => VideoCodec::Av1,
+                        _ => VideoCodec::H264,
+                    };
+                    video_codec = Some(codec);
+                    if pkt_type == 0 {
+                        video_extra = payload[5..].to_vec();
+                    } else if pkt_type == 1 && payload.len() >= 8 {
+                        let cts_ms = read_si24(&payload[5..8]);
+                        let dts_ms = i64::from(timestamp_ms);
+                        let pts_ms = dts_ms.saturating_add(i64::from(cts_ms));
+                        let keyframe = frame_type == 1;
+                        packets.push(EncoderPacket {
+                            data: Arc::from(&payload[8..]),
+                            kind: PacketKind::Video,
+                            track_idx: 0,
+                            pts: pts_ms,
+                            dts: dts_ms,
+                            timebase_num: 1,
+                            timebase_den: 1000,
+                            dts_usec: dts_ms.saturating_mul(1000),
+                            sys_dts_usec: dts_ms.saturating_mul(1000),
+                            keyframe,
+                            priority: if keyframe {
+                                NalPriority::Highest
+                            } else {
+                                NalPriority::High
+                            },
+                            drop_priority: NalPriority::Disposable,
+                        });
+                    }
+                } else if !is_ex && (b0 & 0x0F) == 7 && payload.len() >= 5 {
+                    // Legacy AVC (H.264)
+                    video_codec = Some(VideoCodec::H264);
+                    let frame_type = (b0 >> 4) & 0x0F;
+                    let avc_pkt_type = payload[1];
+                    if avc_pkt_type == 0 {
+                        video_extra = payload[5..].to_vec();
+                    } else if avc_pkt_type == 1 {
+                        let cts_ms = read_si24(&payload[2..5]);
+                        let dts_ms = i64::from(timestamp_ms);
+                        let pts_ms = dts_ms.saturating_add(i64::from(cts_ms));
+                        let keyframe = frame_type == 1;
+                        packets.push(EncoderPacket {
+                            data: Arc::from(&payload[5..]),
+                            kind: PacketKind::Video,
+                            track_idx: 0,
+                            pts: pts_ms,
+                            dts: dts_ms,
+                            timebase_num: 1,
+                            timebase_den: 1000,
+                            dts_usec: dts_ms.saturating_mul(1000),
+                            sys_dts_usec: dts_ms.saturating_mul(1000),
+                            keyframe,
+                            priority: if keyframe {
+                                NalPriority::Highest
+                            } else {
+                                NalPriority::High
+                            },
+                            drop_priority: NalPriority::Disposable,
+                        });
+                    }
+                }
+            }
+            8 if !payload.is_empty() => {
+                // FLV audio tag
+                let b0 = payload[0];
+                let sound_fmt = (b0 >> 4) & 0x0F;
+                if sound_fmt == 10 && payload.len() >= 2 {
+                    audio_codec = Some(AudioCodec::Aac);
+                    if payload[1] == 0 {
+                        audio_extra = payload[2..].to_vec();
+                    } else if payload[1] == 1 {
+                        let dts_ms = i64::from(timestamp_ms);
+                        packets.push(EncoderPacket {
+                            data: Arc::from(&payload[2..]),
+                            kind: PacketKind::Audio,
+                            track_idx: 0,
+                            pts: dts_ms,
+                            dts: dts_ms,
+                            timebase_num: 1,
+                            timebase_den: 1000,
+                            dts_usec: dts_ms.saturating_mul(1000),
+                            sys_dts_usec: dts_ms.saturating_mul(1000),
+                            keyframe: true,
+                            priority: NalPriority::Highest,
+                            drop_priority: NalPriority::Highest,
+                        });
+                    }
+                } else if (sound_fmt == 0 || sound_fmt == 3) && payload.len() > 1 {
+                    audio_codec = Some(AudioCodec::PcmS16);
+                    let dts_ms = i64::from(timestamp_ms);
+                    packets.push(EncoderPacket {
+                        data: Arc::from(&payload[1..]),
+                        kind: PacketKind::Audio,
+                        track_idx: 0,
+                        pts: dts_ms,
+                        dts: dts_ms,
+                        timebase_num: 1,
+                        timebase_den: 1000,
+                        dts_usec: dts_ms.saturating_mul(1000),
+                        sys_dts_usec: dts_ms.saturating_mul(1000),
+                        keyframe: true,
+                        priority: NalPriority::Highest,
+                        drop_priority: NalPriority::Highest,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if packets.is_empty() {
+        return Err("FLV file contains no remuxable audio or video packets".to_owned());
+    }
+
+    let video_cfg = video_codec.map(|codec| Mp4VideoTrackConfig {
+        width: default_width.max(1),
+        height: default_height.max(1),
+        fps_num: fps_num.max(1),
+        fps_den: fps_den.max(1),
+        codec,
+        extra_data: video_extra,
+    });
+    let audio_tracks = audio_codec
+        .map(|codec| {
+            vec![Mp4AudioTrackConfig {
+                sample_rate: default_sample_rate.max(1),
+                channels: default_channels.max(1),
+                codec,
+                extra_data: audio_extra,
+            }]
+        })
+        .unwrap_or_default();
+
+    let cfg = HybridMp4Config {
+        flavor: Mp4Flavor::HybridMp4,
+        video: video_cfg,
+        audio_tracks,
+        creation_time_mac_secs: unix_timestamp_secs().saturating_add(MAC_TO_UNIX_EPOCH_SECS),
+        split_max_bytes: None,
+        split_max_duration_secs: None,
+    };
+
+    let mut muxer = HybridMp4Muxer::create(output, cfg)
+        .map_err(|e| format!("Failed to initialize MP4 remuxer: {e}"))?;
+    for pkt in &packets {
+        muxer
+            .write_packet(pkt)
+            .map_err(|e| format!("Failed to remux packet: {e}"))?;
+    }
+    let stats = muxer
+        .finalize()
+        .map_err(|e| format!("Failed to finalize remuxed MP4: {e}"))?;
+
+    Ok(format!(
+        "Remuxed FLV to {} ({} packets, {} bytes)",
+        output.display(),
+        stats.packets_written,
+        stats.bytes_written
+    ))
+}
+
+/// Decodes a signed 24-bit big-endian integer (used for FLV AVC/HEVC composition time offsets).
+fn read_si24(b: &[u8]) -> i32 {
+    let raw = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32);
+    if (raw & 0x0080_0000) != 0 {
+        (raw | 0xFF00_0000) as i32
+    } else {
+        raw as i32
+    }
+}
+
+/// Queries the title of the currently active OS foreground window, if available.
+fn active_foreground_window_title() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetForegroundWindow() -> *mut std::ffi::c_void;
+            fn GetWindowTextW(
+                hwnd: *mut std::ffi::c_void,
+                lp_string: *mut u16,
+                n_max_count: i32,
+            ) -> i32;
+        }
+        // SAFETY: Standard Win32 user32 calls querying the foreground window title into a stack buffer.
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
 }
 
 /// Refreshes process CPU usage (%) and resident memory usage (MiB) via `sysinfo`.
@@ -3218,6 +5181,531 @@ mod tests {
         assert_eq!(active_hid_ticks.load(Ordering::Relaxed), 0);
         assert_eq!(inactive_vid_ticks.load(Ordering::Relaxed), 5);
         assert_eq!(inactive_aud_ticks.load(Ordering::Relaxed), 10);
+
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn obs_capture_parity_sources_and_native_key_resolution() {
+        use robs_capture::{SYNTH_DISPLAY_ID, SYNTH_WINDOW_ID, SyntheticCaptureBackend};
+
+        let dir = temp_config_dir("obs_capture_parity");
+        let mut rt = StudioRuntime::new_with_config_dir(dir.clone());
+        rt.capture_backend = Box::new(SyntheticCaptureBackend::new());
+
+        // Create a second scene so nested `"scene"` source can link to it.
+        let other_scene_id = {
+            let mut eng = rt.engine.write();
+            eng.create_scene("Overlay Scene").expect("create second scene")
+        };
+
+        // 1. Nested Scene source links existing scene as SourceKind::Scene.
+        let nested_src_id = rt
+            .create_and_add_source("scene", "Overlay Scene")
+            .expect("create nested scene source");
+        assert_eq!(nested_src_id.as_uuid(), other_scene_id.as_uuid());
+        {
+            let eng = rt.engine.read();
+            let rec = eng.get_source(nested_src_id).expect("nested scene record");
+            assert_eq!(rec.kind, SourceKind::Scene);
+            assert_eq!(rec.type_id, "scene");
+        }
+
+        // 2. Empty Group source adds a group item (`group_children == Some([])`) to active scene.
+        let group_src_id = rt
+            .create_and_add_source("group", "HUD Group")
+            .expect("create group source");
+        {
+            let eng = rt.engine.read();
+            let rec = eng.get_source(group_src_id).expect("group record");
+            assert_eq!(rec.kind, SourceKind::Group);
+            let scene = eng.program_scene().expect("program scene");
+            let item = scene
+                .items
+                .iter()
+                .find(|i| i.source_id == group_src_id)
+                .expect("group item in scene");
+            assert!(item.is_group());
+            assert!(item.group_children.as_ref().unwrap().is_empty());
+        }
+
+        // 3. Game Capture with `window` mode + `capture_audio: true` opens both video & companion audio!
+        let game_id = rt
+            .create_and_add_source("game_capture", "Game")
+            .expect("create game_capture");
+        {
+            let mut eng = rt.engine.write();
+            let rec = eng.get_source_mut(game_id).unwrap();
+            rec.settings.set_str("capture_mode", "window");
+            rec.settings.set_str("window", SYNTH_WINDOW_ID);
+            rec.settings.set_bool("capture_audio", true);
+            rec.settings.set_bool("cursor", false);
+        }
+        rt.sync_source_settings(game_id);
+        assert!(rt.video_captures.contains_key(&game_id));
+        assert!(rt.audio_captures.contains_key(&game_id));
+        assert!(rt.engine.read().get_source(game_id).unwrap().has_audio());
+
+        // 4. Process Audio Capture opens directly into `audio_captures`.
+        let proc_audio_id = rt
+            .create_and_add_source("process_audio_capture", "Game Audio")
+            .expect("create process_audio_capture");
+        assert!(rt.audio_captures.contains_key(&proc_audio_id));
+
+        // 5. Display, Window, Camera, and Browser sources instantiate cleanly with OBS native keys.
+        let disp_id = rt
+            .create_and_add_source("display_capture", "Main Monitor")
+            .expect("create display_capture");
+        assert_eq!(
+            rt.engine
+                .read()
+                .get_source(disp_id)
+                .unwrap()
+                .settings
+                .get_str("monitor_id"),
+            SYNTH_DISPLAY_ID
+        );
+        assert!(rt.video_captures.contains_key(&disp_id));
+
+        let win_id = rt
+            .create_and_add_source("window_capture", "App Window")
+            .expect("create window_capture");
+        assert!(rt.video_captures.contains_key(&win_id));
+
+        let cam_id = rt
+            .create_and_add_source("camera_capture", "Webcam")
+            .expect("create camera_capture");
+        assert!(rt.video_captures.contains_key(&cam_id));
+
+        let browser_id = rt
+            .create_and_add_source("browser_source", "Alerts")
+            .expect("create browser_source");
+        {
+            let mut eng = rt.engine.write();
+            let rec = eng.get_source_mut(browser_id).unwrap();
+            rec.settings.set_i64("width", 1024);
+            rec.settings.set_i64("height", 512);
+            rec.settings.set_bool("reroute_audio", true);
+        }
+        rt.sync_source_settings(browser_id);
+        {
+            let eng = rt.engine.read();
+            let rec = eng.get_source(browser_id).unwrap();
+            assert_eq!((rec.width, rec.height), (1024, 512));
+            assert!(rec.has_audio());
+        }
+
+        // Verify OBS native key precedence over legacy fallback.
+        let mut s = Settings::new();
+        s.set_str("target_id", "legacy");
+        assert_eq!(resolve_setting_str(&s, "window", "target_id"), "legacy");
+        s.set_str("window", "obs_native");
+        assert_eq!(resolve_setting_str(&s, "window", "target_id"), "obs_native");
+        s.set_bool("capture_cursor", false);
+        assert!(!resolve_cursor_bool(&s, true));
+        s.set_bool("cursor", true);
+        assert!(resolve_cursor_bool(&s, false));
+
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_showing_lifecycle_tracks_visibility_transitions_without_spam() {
+        use robs_core::PropertySchema;
+        use robs_sources::{SourceAudioPacket, VideoFrameRgba};
+
+        struct ShowingSpySource {
+            events: Arc<Mutex<Vec<bool>>>,
+            frame: VideoFrameRgba,
+        }
+
+        impl SourceRuntime for ShowingSpySource {
+            fn type_id(&self) -> &'static str {
+                "showing_spy"
+            }
+            fn display_name(&self) -> &'static str {
+                "Showing Spy"
+            }
+            fn caps(&self) -> SourceCaps {
+                SourceCaps::VIDEO
+            }
+            fn property_schema(&self) -> PropertySchema {
+                PropertySchema::default()
+            }
+            fn default_settings(&self) -> Settings {
+                Settings::new()
+            }
+            fn apply_settings(&mut self, _settings: &Settings) {}
+            fn tick(&mut self, _dt_sec: f32) {}
+            fn video_frame(&self) -> Option<&VideoFrameRgba> {
+                Some(&self.frame)
+            }
+            fn drain_audio(&mut self) -> Vec<SourceAudioPacket> {
+                Vec::new()
+            }
+            fn set_showing(&mut self, showing: bool) {
+                self.events.lock().push(showing);
+            }
+        }
+
+        let dir = temp_config_dir("set_showing_lifecycle");
+        let mut rt = StudioRuntime::new_with_config_dir(dir.clone());
+        let events = Arc::new(Mutex::new(Vec::new()));
+
+        let (scene_id, src_id, item_id) = {
+            let mut eng = rt.engine.write();
+            let s_id = eng.collection.current_scene.expect("active scene");
+            let id = eng
+                .create_source("showing_spy", "Spy", SourceKind::Input, SourceCaps::VIDEO)
+                .expect("create spy");
+            let item = eng.add_source_to_scene(s_id, id).expect("add spy");
+            (s_id, id, item)
+        };
+        rt.source_runtimes.insert(
+            src_id,
+            Box::new(ShowingSpySource {
+                events: Arc::clone(&events),
+                frame: VideoFrameRgba::new_zeroed(4, 4, 1),
+            }),
+        );
+
+        // Multiple ticks while visible -> single `set_showing(true)`.
+        rt.tick_and_render(1.0 / 60.0, None);
+        rt.tick_and_render(1.0 / 60.0, None);
+        assert_eq!(*events.lock(), vec![true]);
+
+        // Hide item -> single `set_showing(false)`.
+        rt.engine
+            .write()
+            .set_item_visible(scene_id, item_id, false)
+            .expect("hide");
+        rt.tick_and_render(1.0 / 60.0, None);
+        rt.tick_and_render(1.0 / 60.0, None);
+        assert_eq!(*events.lock(), vec![true, false]);
+
+        // Show item again -> `set_showing(true)`.
+        rt.engine
+            .write()
+            .set_item_visible(scene_id, item_id, true)
+            .expect("show");
+        rt.tick_and_render(1.0 / 60.0, None);
+        assert_eq!(*events.lock(), vec![true, false, true]);
+
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_and_slideshow_transport_helpers_control_playback() {
+        let dir = temp_config_dir("media_transport");
+        let mut rt = StudioRuntime::new_with_config_dir(dir.clone());
+
+        // Unknown source returns default transport status safely.
+        assert_eq!(rt.media_status(SourceId::new()), MediaTransportStatus::default());
+
+        // Create a slideshow with two generated PNG files.
+        let img1 = dir.join("slide1.png");
+        let img2 = dir.join("slide2.png");
+        save_rgba_png(&img1, 4, 4, vec![255; 64]).expect("write slide1");
+        save_rgba_png(&img2, 4, 4, vec![128; 64]).expect("write slide2");
+
+        let slide_id = rt
+            .create_and_add_source("slideshow", "Slides")
+            .expect("create slideshow");
+        {
+            let mut eng = rt.engine.write();
+            let rec = eng.get_source_mut(slide_id).unwrap();
+            rec.settings.set_value(
+                "files",
+                serde_json::json!([img1.display().to_string(), img2.display().to_string()]),
+            );
+            rec.settings.set_str("transition", "cut");
+        }
+        rt.sync_source_settings(slide_id);
+
+        let st0 = rt.media_status(slide_id);
+        assert_eq!(st0.slide_status, Some((0, 2)));
+        assert!(st0.is_playing);
+
+        rt.media_pause(slide_id);
+        assert!(!rt.media_status(slide_id).is_playing);
+
+        rt.media_play(slide_id);
+        assert!(rt.media_status(slide_id).is_playing);
+
+        rt.media_next(slide_id);
+        assert_eq!(rt.media_status(slide_id).slide_status, Some((1, 2)));
+
+        rt.media_previous(slide_id);
+        assert_eq!(rt.media_status(slide_id).slide_status, Some((0, 2)));
+
+        rt.media_stop(slide_id);
+        assert!(!rt.media_status(slide_id).is_playing);
+
+        rt.media_restart(slide_id);
+        assert!(rt.media_status(slide_id).is_playing);
+
+        // Exercise media_source seek & play/pause helpers.
+        let media_id = rt
+            .create_and_add_source("media_source", "Clip")
+            .expect("create media_source");
+        rt.media_seek_ms(media_id, 500);
+        rt.media_pause(media_id);
+        rt.media_play(media_id);
+        rt.media_stop(media_id);
+
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_profile_and_collection_management_lifecycle() {
+        let dir = temp_config_dir("profiles_collections");
+        let mut rt = StudioRuntime::new_with_config_dir(dir.clone());
+        rt.save_all().expect("initial save_all");
+
+        assert_eq!(rt.active_profile_dir(), dir.join("profiles"));
+        assert_eq!(rt.recordings_dir(), dir.join("recordings"));
+
+        // Last remaining profile/collection cannot be removed.
+        assert!(rt.remove_current_profile().is_err());
+        assert!(rt.remove_current_collection().is_err());
+
+        // Profiles: create fresh, duplicate, rename, switch, remove.
+        {
+            let mut eng = rt.engine.write();
+            eng.profile.simple_output.video_bitrate_kbps = 7500;
+        }
+        rt.create_profile("Gaming", true)
+            .expect("duplicate profile");
+        assert_eq!(rt.engine.read().profile.name, "Gaming");
+        assert_eq!(rt.engine.read().profile.simple_output.video_bitrate_kbps, 7500);
+
+        rt.create_profile("Podcast", false)
+            .expect("fresh profile");
+        assert_eq!(rt.engine.read().profile.name, "Podcast");
+        assert_eq!(rt.engine.read().profile.simple_output.video_bitrate_kbps, 6000);
+        assert_eq!(rt.list_profiles().len(), 3);
+
+        rt.rename_current_profile("Audio Only")
+            .expect("rename profile");
+        assert_eq!(rt.engine.read().profile.name, "Audio Only");
+        assert!(rt.list_profiles().contains(&"Audio Only".to_owned()));
+
+        rt.switch_profile("Gaming").expect("switch to Gaming");
+        assert_eq!(rt.engine.read().profile.name, "Gaming");
+
+        rt.remove_current_profile().expect("remove Gaming");
+        assert!(!rt.list_profiles().contains(&"Gaming".to_owned()));
+
+        // Scene Collections: create duplicate, create fresh, rename, switch, remove.
+        let initial_col = rt.engine.read().collection.name.clone();
+        rt.create_scene_collection("Stream Setup", true)
+            .expect("duplicate collection");
+        assert_eq!(rt.engine.read().collection.name, "Stream Setup");
+        assert_eq!(rt.engine.read().collection.sources.len(), 2);
+
+        rt.create_scene_collection("Clean Slate", false)
+            .expect("fresh collection");
+        assert_eq!(rt.engine.read().collection.name, "Clean Slate");
+        assert_eq!(rt.engine.read().collection.sources.len(), 0);
+        assert_eq!(rt.list_scene_collections().len(), 3);
+
+        rt.rename_current_collection("Minimal")
+            .expect("rename collection");
+        assert_eq!(rt.engine.read().collection.name, "Minimal");
+
+        rt.switch_scene_collection(&initial_col)
+            .expect("switch back to initial collection");
+        assert_eq!(rt.engine.read().collection.name, initial_col);
+
+        rt.remove_current_collection()
+            .expect("remove initial collection");
+        assert_eq!(rt.list_scene_collections().len(), 2);
+
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_missing_files_screenshots_color_tag_and_flv_remux() {
+        let dir = temp_config_dir("missing_shots_remux");
+        let mut rt = StudioRuntime::new_with_config_dir(dir.clone());
+
+        let existing = dir.join("exists.png");
+        save_rgba_png(&existing, 4, 4, vec![255; 64]).expect("write existing png");
+        let missing_img = dir.join("missing_banner.png").display().to_string();
+        let missing_vid = dir.join("missing_intro.mp4").display().to_string();
+
+        let img_id = rt
+            .create_and_add_source("image_source", "Banner")
+            .expect("create image");
+        let med_id = rt
+            .create_and_add_source("media_source", "Intro")
+            .expect("create media");
+        let url_med_id = rt
+            .create_and_add_source("media_source", "StreamURL")
+            .expect("create url media");
+        {
+            let mut eng = rt.engine.write();
+            eng.get_source_mut(img_id)
+                .unwrap()
+                .settings
+                .set_str("file", &missing_img);
+            eng.get_source_mut(med_id)
+                .unwrap()
+                .settings
+                .set_str("local_file", &missing_vid);
+            eng.get_source_mut(url_med_id)
+                .unwrap()
+                .settings
+                .set_str("local_file", "https://example.com/live.m3u8");
+        }
+
+        let missing = rt.find_missing_files();
+        assert_eq!(missing.len(), 2);
+        assert!(missing.iter().any(|(n, _, p)| n == "Banner" && p == &missing_img));
+        assert!(missing.iter().any(|(n, _, p)| n == "Intro" && p == &missing_vid));
+
+        // Color tag update with undo support.
+        let (scene_id, item_id, pattern_id) = {
+            let eng = rt.engine.read();
+            let s = eng.program_scene().unwrap();
+            let p_id = eng
+                .collection
+                .sources
+                .iter()
+                .find(|src| src.type_id == "test_pattern")
+                .unwrap()
+                .id;
+            (s.id, s.items[0].id, p_id)
+        };
+        rt.set_source_color_tag(scene_id, item_id, Some([255, 64, 64, 255]));
+        assert_eq!(
+            rt.engine
+                .read()
+                .get_scene(scene_id)
+                .unwrap()
+                .get_item(item_id)
+                .unwrap()
+                .color_tag,
+            Some([255, 64, 64, 255])
+        );
+
+        // Preview & source screenshots produce valid PNG files.
+        let prev_shot = rt
+            .save_preview_screenshot()
+            .expect("save preview screenshot");
+        assert!(prev_shot.is_file());
+        let decoded_prev = image::open(&prev_shot).expect("decode preview PNG");
+        assert!(decoded_prev.width() > 0 && decoded_prev.height() > 0);
+
+        let src_shot = rt
+            .save_source_screenshot(pattern_id)
+            .expect("save source screenshot");
+        assert!(src_shot.is_file());
+        let decoded_src = image::open(&src_shot).expect("decode source PNG");
+        assert_eq!((decoded_src.width(), decoded_src.height()), (1280, 720));
+
+        // Record a real FLV and remux it to finalized MP4 via pure-Rust HybridMp4Muxer!
+        rt.engine.write().profile.simple_output.recording_format = "flv".to_owned();
+        let flv_path = rt.start_recording().expect("start flv recording");
+        for _ in 0..6 {
+            rt.tick_and_render(1.0 / 30.0, None);
+        }
+        let _ = rt.stop_recording().expect("stop flv recording");
+        assert!(flv_path.is_file());
+
+        let remux_mp4 = dir.join("remuxed_out.mp4");
+        let summary = rt
+            .remux_recording_to_mp4(&flv_path, &remux_mp4)
+            .expect("remux FLV -> MP4");
+        assert!(summary.contains("Remuxed FLV"));
+        let mp4_bytes = fs::read(&remux_mp4).expect("read remuxed mp4");
+        assert!(mp4_bytes.len() > 64);
+        assert_eq!(&mp4_bytes[4..8], b"ftyp");
+
+        // Error cases for remuxing.
+        assert!(rt.remux_recording_to_mp4(&remux_mp4, &remux_mp4).is_err());
+        assert!(
+            rt.remux_recording_to_mp4(&dir.join("nope.flv"), &dir.join("out2.mp4"))
+                .is_err()
+        );
+
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_streaming_automation_and_tick_tools_output_timer_and_scene_switcher() {
+        let dir = temp_config_dir("tools_and_automation");
+        let mut rt = StudioRuntime::new_with_config_dir(dir.clone());
+
+        let (scene1_id, scene2_id) = {
+            let mut eng = rt.engine.write();
+            let s1 = eng.collection.current_scene.unwrap();
+            let s2 = eng.create_scene("Game Scene").expect("create Game Scene");
+            eng.collection.transition_duration_ms = 0;
+            eng.profile.stream.service = "Twitch".to_owned();
+            eng.profile.stream.stream_key = "live_key_xyz".to_owned();
+            eng.global.record_when_streaming = true;
+            eng.global.keep_recording_when_stream_stops = false;
+            eng.global.replay_buffer_while_streaming = true;
+            eng.global.keep_replay_buffer_stream_stops = true;
+            (s1, s2)
+        };
+
+        // Starting stream auto-starts recording & replay buffer.
+        assert!(rt.toggle_streaming().expect("start stream"));
+        assert!(rt.engine.read().streaming);
+        assert!(rt.engine.read().recording);
+        assert!(rt.engine.read().replay_buffer_active);
+
+        // Stopping stream stops recording (keep=false) but keeps replay buffer (keep=true).
+        assert!(!rt.toggle_streaming().expect("stop stream"));
+        assert!(!rt.engine.read().streaming);
+        assert!(!rt.engine.read().recording);
+        assert!(rt.engine.read().replay_buffer_active);
+        rt.toggle_replay_buffer();
+
+        // Output Timer: auto-start + pause-with-record + countdown expiration.
+        let mut ui = UiState::new(egui_dock::DockState::new(vec![crate::state::DockKind::Scenes]));
+        ui.output_timer.record_enabled = true;
+        ui.output_timer.record_secs = 2;
+        ui.output_timer.auto_start_record = true;
+        ui.output_timer.pause_with_record = true;
+
+        let _ = rt.start_recording().expect("start rec for timer");
+        rt.tick_tools(0.5, &mut ui);
+        assert!((ui.output_timer.record_remaining_secs.unwrap() - 1.5).abs() < 1e-4);
+
+        // Pausing recording freezes countdown when `pause_with_record` is true.
+        rt.toggle_pause_recording();
+        rt.tick_tools(0.5, &mut ui);
+        assert!((ui.output_timer.record_remaining_secs.unwrap() - 1.5).abs() < 1e-4);
+
+        // Resuming recording lets countdown reach 0 and auto-stop recording.
+        rt.toggle_pause_recording();
+        rt.tick_tools(1.0, &mut ui);
+        rt.tick_tools(0.6, &mut ui);
+        assert!(!rt.engine.read().recording);
+        assert!(ui.output_timer.record_remaining_secs.is_none());
+
+        // Automatic Scene Switcher rule matching + fallback default scene.
+        ui.scene_switcher.active = true;
+        ui.scene_switcher
+            .rules
+            .push(("Cyberpunk".to_owned(), "Game Scene".to_owned()));
+        ui.scene_switcher.default_scene = Some("Scene".to_owned());
+
+        rt.apply_scene_switcher_title("Cyberpunk 2077 (DX12)", &mut ui.scene_switcher);
+        assert_eq!(rt.engine.read().collection.current_scene, Some(scene2_id));
+        assert_eq!(ui.scene_switcher.last_matched_title, "Cyberpunk 2077 (DX12)");
+
+        rt.apply_scene_switcher_title("Desktop - Notepad", &mut ui.scene_switcher);
+        assert_eq!(rt.engine.read().collection.current_scene, Some(scene1_id));
 
         rt.shutdown();
         let _ = fs::remove_dir_all(&dir);

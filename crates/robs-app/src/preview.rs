@@ -1,31 +1,48 @@
 //! Interactive OBS Preview Canvas, Studio Mode dual viewport + T-Bar, direct scene-item
-//! manipulation, OBS overlay rendering, right-click context menu, mini zoom strip, and
-//! Source Context Bar.
+//! manipulation, OBS overlay rendering with accessibility color overrides, Enable/Disable
+//! Preview mode, full OBS 32 right-click context menu, mini zoom strip, and the complete
+//! 11-type OBS 32.0.2 Source Context Bar.
 //!
 //! This module implements:
-//! - [`render_preview_workspace`]: switches seamlessly between single-canvas Normal Mode and
-//!   dual-viewport Studio Mode (Preview + Transition Controls / T-Bar + Program, in either
-//!   side-by-side or portrait layout) above the sleek `22px` OBS 32.0.2 mini zoom strip and
-//!   the `34px` [`render_context_bar`].
+//! - [`render_preview_workspace`]: switches seamlessly between single-canvas Normal Mode (or
+//!   the clean `"Preview is currently disabled"` overlay when `global.ui.preview_enabled` is
+//!   `false`) and dual-viewport Studio Mode (Preview + Transition Controls / T-Bar + Program,
+//!   in either side-by-side or portrait layout) above the sleek `22px` OBS 32.0.2 mini zoom
+//!   strip and the `34px` [`render_context_bar`].
 //! - [`render_interactive_canvas`]: bidirectional canvas/screen projection ([`CanvasViewport`]),
-//!   pure `#000000` canvas inside `#1D1F26` surround, safe-area overlays, hover & selection
-//!   bounds, green dashed crop edges, 8 solid red `#FF0000` square resize handles + rotation
+//!   pure `#000000` canvas inside `#1D1F26` surround, safe-area overlays, accessibility-tinted
+//!   hover & selection bounds, green dashed crop edges, 8 square resize handles + rotation
 //!   stem/handle, cyan snapping guides, pixel spacing helpers, marquee multi-selection,
 //!   aspect-locked/unlocked scaling, `Alt`-edge cropping, center rotation with angle snapping,
-//!   `Space`-drag panning, scroll zooming, keyboard arrow nudging, and the full OBS context menu
-//!   (including `Preview Scaling`, `Zoom In` / `Zoom Out` / `Reset Zoom`, and `Lock Preview`).
-//! - [`render_context_bar`]: OBS-exact `34px` Source Context Bar displaying source icon/name
-//!   (or muted `"No source selected"`), `[Icon::Gear] Properties`, `[Icon::Filters] Filters`,
-//!   `Transform`, type-specific inline controls (`color_source`, `text_source`, `media_source`),
-//!   and subtle right-aligned canvas telemetry.
+//!   `Space`-drag panning, scroll zooming, keyboard arrow nudging, and the complete OBS 32
+//!   right-click context menu (`Add`, clipboard Copy/Paste/Filters, `Transform`, `Order`,
+//!   `Scale Filtering`, `Blending Mode`, `Blending Method`, `Deinterlacing`, `Group`/`Ungroup`,
+//!   `Rename`, `Resize output (source size)`, `Screenshot (Preview/Source)`, `Enable Preview`,
+//!   `Lock Preview`, `Preview Scaling`, `Filters`, `Properties`, `Remove`).
+//! - [`render_context_bar`]: OBS 32.0.2 `34px` Source Context Bar displaying source icon/name
+//!   (or muted `"No source selected"`), `[Icon::Gear] Properties` (disabled for Groups and
+//!   Scenes), `[Icon::Filters] Filters`, all 11 OBS per-source inline quick controls
+//!   (`game_capture`, `window_capture`, `display_capture`, `image_source`, `color_source`,
+//!   `text_source`, `media_source`, `slideshow`, `audio_input_capture`/`audio_output_capture`,
+//!   `process_audio_capture`, `browser_source`, and `camera_capture`), and subtle
+//!   right-aligned canvas telemetry.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use glam::{Mat4, Vec2, Vec3};
+use robs_capture::{CaptureKind, CaptureTarget};
 use robs_core::{
-    Aabb, BlendMethod, BlendMode, BoundsType, HandleKind, OrderMove, ScaleType, SceneId,
-    SceneItem, SceneItemId, SnapGuide, SourceId, StudioEngine, TBarReleaseOutcome, Transform2D,
-    compute_snap,
+    Aabb, AccessibilityConfig, BlendMethod, BlendMode, BoundsType, DeinterlaceMode, HandleKind,
+    OrderMove, ScaleType, SceneId, SceneItem, SceneItemId, SnapGuide, SourceCaps, SourceId,
+    SourceKind, StudioEngine, TBarReleaseOutcome, Transform2D, compute_snap,
 };
+use robs_sources::SourceRegistry;
 
+use crate::dialogs::properties::{
+    color_byte_order_for_source, default_settings_for_source_type, pack_color, unpack_color,
+};
+use crate::docks::sources::next_unique_source_name;
 use crate::icons::{Icon, icon_for_source_type, inline_icon_button, paint_icon};
 use crate::runtime::StudioRuntime;
 use crate::state::{PreviewDrag, PreviewScaleMode, PreviewState, UiState};
@@ -72,6 +89,150 @@ const CANVAS_BLACK: egui::Color32 = egui::Color32::BLACK;
 
 /// Subtle 1px outline around the 16:9 preview canvas (`#2E3240`).
 const CANVAS_BORDER_COLOR: egui::Color32 = egui::Color32::from_rgb(0x2E, 0x32, 0x40);
+
+/// Cache TTL for enumerated capture/audio target dropdowns in the Source Context Bar.
+const TARGET_CACHE_TTL: Duration = Duration::from_millis(1200);
+
+/// Capture and browser source entries offered in the Preview `Add ->` quick submenu.
+const PREVIEW_ADD_CAPTURE_ENTRIES: [(&str, &str, SourceCaps); 8] = [
+    (
+        "display_capture",
+        "Display Capture",
+        SourceCaps::VIDEO.union(SourceCaps::ASYNC),
+    ),
+    (
+        "window_capture",
+        "Window Capture",
+        SourceCaps::VIDEO.union(SourceCaps::ASYNC),
+    ),
+    (
+        "game_capture",
+        "Game Capture",
+        SourceCaps::VIDEO.union(SourceCaps::ASYNC),
+    ),
+    (
+        "camera_capture",
+        "Video Capture Device",
+        SourceCaps::VIDEO.union(SourceCaps::ASYNC),
+    ),
+    (
+        "browser_source",
+        "Browser",
+        SourceCaps::VIDEO.union(SourceCaps::AUDIO),
+    ),
+    (
+        "audio_input_capture",
+        "Audio Input Capture",
+        SourceCaps::AUDIO,
+    ),
+    (
+        "audio_output_capture",
+        "Audio Output Capture",
+        SourceCaps::AUDIO,
+    ),
+    (
+        "process_audio_capture",
+        "Application Audio Capture",
+        SourceCaps::AUDIO,
+    ),
+];
+
+/// Resolved preview overlay border colors honoring [`AccessibilityConfig`] overrides when active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewOverlayColors {
+    /// Selection bounding box, resize handles, rotation stem/handle, and spacing helpers color.
+    pub select: egui::Color32,
+    /// Dashed cropped-edge indicator color.
+    pub crop: egui::Color32,
+    /// Non-selected item hover outline and marquee selection box color.
+    pub hover: egui::Color32,
+}
+
+/// Resolves preview selection, crop, and hover border colors from `accessibility`.
+///
+/// When `accessibility.override_colors` is `true`, uses `select_red`, `select_green`, and
+/// `select_blue`; otherwise returns the standard OBS Studio Yami palette constants
+/// ([`SELECT_RED`], [`CROP_GREEN`], [`HOVER_BLUE`]).
+#[must_use]
+pub const fn resolve_preview_overlay_colors(
+    accessibility: &AccessibilityConfig,
+) -> PreviewOverlayColors {
+    if accessibility.override_colors {
+        PreviewOverlayColors {
+            select: egui::Color32::from_rgb(
+                accessibility.select_red[0],
+                accessibility.select_red[1],
+                accessibility.select_red[2],
+            ),
+            crop: egui::Color32::from_rgb(
+                accessibility.select_green[0],
+                accessibility.select_green[1],
+                accessibility.select_green[2],
+            ),
+            hover: egui::Color32::from_rgb(
+                accessibility.select_blue[0],
+                accessibility.select_blue[1],
+                accessibility.select_blue[2],
+            ),
+        }
+    } else {
+        PreviewOverlayColors {
+            select: SELECT_RED,
+            crop: CROP_GREEN,
+            hover: HOVER_BLUE,
+        }
+    }
+}
+
+/// Formats a media playback duration or cursor timestamp in milliseconds as `MM:SS`
+/// (or `H:MM:SS` when one hour or longer).
+#[must_use]
+pub fn format_media_time_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Normalizes either `u64` or `Option<u64>` media millisecond fields into `u64`.
+trait IntoMsU64 {
+    fn into_ms_u64(self) -> u64;
+}
+
+impl IntoMsU64 for u64 {
+    #[inline]
+    fn into_ms_u64(self) -> u64 {
+        self
+    }
+}
+
+impl IntoMsU64 for Option<u64> {
+    #[inline]
+    fn into_ms_u64(self) -> u64 {
+        self.unwrap_or(0)
+    }
+}
+
+/// Returns `true` when the selected item represents a `Group` or `Scene` container whose
+/// `Properties` button should be disabled (matching OBS Studio 32.0.2).
+#[must_use]
+fn is_group_or_scene_source(item_is_group: bool, kind: SourceKind, type_id: &str) -> bool {
+    item_is_group
+        || matches!(kind, SourceKind::Group | SourceKind::Scene)
+        || matches!(type_id, "group" | "scene")
+}
+
+/// Returns `true` when OBS's single-line inline `Text` field should be visible in the Source
+/// Context Bar (hidden when reading from a file or when the text spans multiple lines).
+#[must_use]
+fn should_show_inline_text_input(read_from_file: bool, text: &str) -> bool {
+    !read_from_file && !text.contains('\n')
+}
 
 /// Computes the exponential OBS preview zoom multiplier `8^(level / 32)` clamped to
 /// [`MIN_ZOOM_LEVEL`]..=[`MAX_ZOOM_LEVEL`].
@@ -263,12 +424,13 @@ pub fn render_preview_workspace(
     runtime: &mut StudioRuntime,
     ui_state: &mut UiState,
 ) {
-    let (studio_mode, portrait, show_context_bar) = {
+    let (studio_mode, portrait, show_context_bar, preview_enabled) = {
         let eng = runtime.engine.read();
         (
             eng.global.ui.studio_mode,
             eng.global.ui.studio_portrait_layout,
             eng.global.ui.show_context_bar,
+            eng.global.ui.preview_enabled,
         )
     };
 
@@ -295,6 +457,8 @@ pub fn render_preview_workspace(
         .show(ui, |ui| {
             if studio_mode {
                 render_studio_mode_viewports(ui, runtime, ui_state, portrait);
+            } else if !preview_enabled {
+                render_disabled_preview_overlay(ui, runtime, ui_state);
             } else {
                 let scene_id = runtime.engine.read().active_edit_scene_id();
                 let tex_id = runtime.program_tex_id.or(runtime.preview_tex_id);
@@ -308,6 +472,68 @@ pub fn render_preview_workspace(
                 );
             }
         });
+}
+
+/// Renders OBS 32's clean dark `"Preview is currently disabled"` overlay with an
+/// `"Enable Preview"` button and a right-click `"Enable Preview"` context menu toggle.
+fn render_disabled_preview_overlay(
+    ui: &mut egui::Ui,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+) {
+    let avail = ui.available_size();
+    let (viewport_rect, _) = ui.allocate_exact_size(
+        egui::vec2(avail.x.max(16.0), avail.y.max(16.0)),
+        egui::Sense::hover(),
+    );
+
+    let painter = ui.painter().with_clip_rect(viewport_rect);
+    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, BG_WINDOW);
+
+    let bg_resp = ui.interact(
+        viewport_rect,
+        egui::Id::unique("robs_disabled_preview_overlay_bg"),
+        egui::Sense::click(),
+    );
+    bg_resp.context_menu(|ui| {
+        let mut enabled = runtime.engine.read().global.ui.preview_enabled;
+        if ui.checkbox(&mut enabled, "Enable Preview").changed() {
+            runtime.engine.write().global.ui.preview_enabled = enabled;
+            ui_state.set_status(if enabled {
+                "Preview enabled"
+            } else {
+                "Preview disabled"
+            });
+            ui.close();
+        }
+    });
+
+    let center_rect = egui::Rect::from_center_size(
+        viewport_rect.center(),
+        egui::vec2(viewport_rect.width().min(320.0), 76.0),
+    );
+    let mut center_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("robs_disabled_preview_center")
+            .max_rect(center_rect),
+    );
+    center_ui.vertical_centered(|ui| {
+        ui.label(
+            egui::RichText::new("Preview is currently disabled")
+                .color(TEXT_MUTED)
+                .size(14.0),
+        );
+        ui.add_space(10.0);
+        let enable_btn = egui::Button::new(
+            egui::RichText::new("Enable Preview").color(TEXT).strong(),
+        )
+        .fill(PRIMARY)
+        .min_size(egui::vec2(132.0, 28.0));
+        if ui.add(enable_btn).clicked() {
+            runtime.engine.write().global.ui.preview_enabled = true;
+            ui_state.set_status("Preview enabled");
+        }
+    });
 }
 
 /// Renders the Studio Mode dual-viewport layout (Preview Pane, Center Transition Controls +
@@ -864,8 +1090,9 @@ pub fn render_interactive_canvas(
     // Draw clean dark #1D1F26 surround, pure #000000 canvas surface, and all OBS overlays.
     let painter = ui.painter().with_clip_rect(viewport_rect);
     painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, BG_WINDOW);
-    {
+    let overlay_colors = {
         let eng = runtime.engine.read();
+        let colors = resolve_preview_overlay_colors(&eng.global.accessibility);
         draw_canvas_surface(&painter, &eng, scene_id, &vp, tex_id);
 
         if eng.global.ui.show_safe_areas {
@@ -875,7 +1102,8 @@ pub fn render_interactive_canvas(
         if let Some(sid) = scene_id {
             draw_item_overlays(&painter, &eng, &ui_state.preview, sid, &vp, canvas_size);
         }
-    }
+        colors
+    };
 
     draw_snap_guides(&painter, &ui_state.preview.active_guides, &vp);
 
@@ -885,16 +1113,16 @@ pub fn render_interactive_canvas(
     ) {
         let marquee_rect = egui::Rect::from_two_pos(start, current);
         let fill = egui::Color32::from_rgba_unmultiplied(
-            HOVER_BLUE.r(),
-            HOVER_BLUE.g(),
-            HOVER_BLUE.b(),
+            overlay_colors.hover.r(),
+            overlay_colors.hover.g(),
+            overlay_colors.hover.b(),
             44,
         );
         painter.rect_filled(marquee_rect, egui::CornerRadius::ZERO, fill);
         painter.rect_stroke(
             marquee_rect,
             egui::CornerRadius::ZERO,
-            egui::Stroke::new(1.5, HOVER_BLUE),
+            egui::Stroke::new(1.5, overlay_colors.hover),
             egui::StrokeKind::Inside,
         );
     }
@@ -1271,7 +1499,74 @@ fn handle_canvas_interaction(
     }
 }
 
-/// Renders the OBS right-click context menu for the interactive preview canvas.
+/// Snapshot of the currently selected scene item needed by the Preview right-click context menu.
+struct SelectedMenuInfo {
+    item_id: SceneItemId,
+    source_id: SourceId,
+    item_name: String,
+    scale_filter: ScaleType,
+    blend_mode: BlendMode,
+    blend_method: BlendMethod,
+    deinterlace: DeinterlaceMode,
+    is_group: bool,
+    is_group_or_scene: bool,
+    src_size: Vec2,
+}
+
+/// Creates a new source from the Preview right-click `Add ->` submenu, selects its item in
+/// `scene_id`, and opens the Properties dialog for immediate configuration.
+fn add_source_from_preview_menu(
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+    scene_id: SceneId,
+    type_id: &str,
+    display_name: &str,
+    fallback_caps: SourceCaps,
+) {
+    let created_id = runtime.create_and_add_source(type_id, display_name).or_else(|| {
+        let id = {
+            let mut eng = runtime.engine.write();
+            let existing: Vec<String> = eng
+                .collection
+                .sources
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            let unique_name = next_unique_source_name(&existing, display_name);
+            let id = eng
+                .create_source(type_id, unique_name, SourceKind::Input, fallback_caps)
+                .ok()?;
+            if let Some(defaults) = default_settings_for_source_type(type_id) {
+                if let Some(rec) = eng.get_source_mut(id) {
+                    rec.settings = defaults;
+                }
+            }
+            let _ = eng.add_source_to_scene(scene_id, id);
+            id
+        };
+        runtime.sync_source_settings(id);
+        if fallback_caps.contains(SourceCaps::AUDIO) {
+            runtime.sync_source_audio(id);
+            runtime.sync_source_filters(id);
+        }
+        Some(id)
+    });
+
+    if let Some(source_id) = created_id {
+        {
+            let mut eng = runtime.engine.write();
+            if let Some(scene) = eng.get_scene_mut(scene_id) {
+                if let Some(last_id) = scene.items.last().map(|it| it.id) {
+                    scene.select_item(last_id, false);
+                }
+            }
+        }
+        ui_state.properties_source = Some(source_id);
+        ui_state.set_status(format!("Added source: {display_name}"));
+    }
+}
+
+/// Renders the complete OBS 32 right-click context menu for the interactive preview canvas.
 fn render_canvas_context_menu(
     ui: &mut egui::Ui,
     runtime: &mut StudioRuntime,
@@ -1279,32 +1574,48 @@ fn render_canvas_context_menu(
     scene_id: SceneId,
     canvas_size: Vec2,
 ) {
-    let (selected_info, src_size, mut preview_locked, base_w, base_h, out_w, out_h) = {
+    let (
+        selected_info,
+        can_group_selected,
+        mut preview_enabled,
+        mut preview_locked,
+        base_w,
+        base_h,
+        out_w,
+        out_h,
+    ) = {
         let eng = runtime.engine.read();
-        let sel: Option<(
-            SceneItemId,
-            SourceId,
-            ScaleType,
-            BlendMode,
-            BlendMethod,
-            Vec2,
-        )> = eng.get_scene(scene_id).and_then(|s| {
-            let it = s.selected_items().into_iter().last()?;
-            let sz = resolve_item_source_size(&eng, it, canvas_size);
-            Some((
-                it.id,
-                it.source_id,
-                it.scale_filter,
-                it.blend_mode,
-                it.blend_method,
-                sz,
-            ))
-        });
-        let sz = sel.map(|(_, _, _, _, _, sz)| sz).unwrap_or(canvas_size);
-        let sel_info = sel.map(|(id, sid, sf, bm, bmeth, _)| (id, sid, sf, bm, bmeth));
+        let (sel, can_group) = if let Some(scene) = eng.get_scene(scene_id) {
+            let selected_items = scene.selected_items();
+            let can_grp = !selected_items.is_empty()
+                && !selected_items.iter().any(|it| it.is_group());
+            let info = selected_items.into_iter().last().map(|it| {
+                let sz = resolve_item_source_size(&eng, it, canvas_size);
+                let src = eng.get_source(it.source_id);
+                let deinterlace = src.map_or(DeinterlaceMode::Disable, |s| s.deinterlace);
+                let kind = src.map_or(SourceKind::Input, |s| s.kind);
+                let type_id = src.map_or("", |s| s.type_id.as_str());
+                SelectedMenuInfo {
+                    item_id: it.id,
+                    source_id: it.source_id,
+                    item_name: it.name.clone(),
+                    scale_filter: it.scale_filter,
+                    blend_mode: it.blend_mode,
+                    blend_method: it.blend_method,
+                    deinterlace,
+                    is_group: it.is_group(),
+                    is_group_or_scene: is_group_or_scene_source(it.is_group(), kind, type_id),
+                    src_size: sz,
+                }
+            });
+            (info, can_grp)
+        } else {
+            (None, false)
+        };
         (
-            sel_info,
-            sz,
+            sel,
+            can_group,
+            eng.global.ui.preview_enabled,
             eng.global.ui.preview_locked,
             eng.profile.video.base_width,
             eng.profile.video.base_height,
@@ -1313,10 +1624,90 @@ fn render_canvas_context_menu(
         )
     };
 
-    if let Some((item_id, _source_id, cur_scale, cur_blend, cur_method)) = selected_info {
+    // 1. Add -> quick Add Source submenu.
+    ui.menu_button("Add", |ui| {
+        for desc in SourceRegistry::descriptors() {
+            if ui.button(desc.display_name).clicked() {
+                add_source_from_preview_menu(
+                    runtime,
+                    ui_state,
+                    scene_id,
+                    desc.type_id,
+                    desc.display_name,
+                    desc.caps,
+                );
+                ui.close();
+            }
+        }
+        ui.separator();
+        for &(type_id, display_name, caps) in &PREVIEW_ADD_CAPTURE_ENTRIES {
+            if ui.button(display_name).clicked() {
+                add_source_from_preview_menu(
+                    runtime,
+                    ui_state,
+                    scene_id,
+                    type_id,
+                    display_name,
+                    caps,
+                );
+                ui.close();
+            }
+        }
+    });
+
+    ui.separator();
+
+    // 2. Clipboard: Copy, Paste (Reference), Paste (Duplicate), Copy Filters, Paste Filters.
+    let has_selection = selected_info.is_some();
+    if ui
+        .add_enabled(has_selection, egui::Button::new("Copy"))
+        .clicked()
+    {
+        crate::menubar::copy_selected_items(runtime, ui_state);
+        ui.close();
+    }
+    if ui.button("Paste (Reference)").clicked() {
+        crate::menubar::paste_items_reference(runtime, ui_state);
+        ui.close();
+    }
+    if ui.button("Paste (Duplicate)").clicked() {
+        crate::menubar::paste_items_duplicate(runtime, ui_state);
+        ui.close();
+    }
+    if let Some(ref sel) = selected_info {
+        if ui.button("Copy Filters").clicked() {
+            crate::menubar::copy_source_filters(runtime, ui_state, sel.source_id);
+            ui.close();
+        }
+        if ui.button("Paste Filters").clicked() {
+            crate::menubar::paste_source_filters(runtime, ui_state, sel.source_id);
+            ui.close();
+        }
+    } else {
+        let _ = ui.add_enabled(false, egui::Button::new("Copy Filters"));
+        let _ = ui.add_enabled(false, egui::Button::new("Paste Filters"));
+    }
+
+    ui.separator();
+
+    // 3. Selected-item operations: Transform, Order, Scale Filtering, Blending Mode,
+    //    Blending Method, Deinterlacing, Group/Ungroup, Rename, Resize output.
+    if let Some(ref sel) = selected_info {
+        let item_id = sel.item_id;
+        let source_id = sel.source_id;
+        let src_size = sel.src_size;
+
         ui.menu_button("Transform", |ui| {
             if ui.button("Edit Transform...").clicked() {
                 ui_state.show_transform_dialog = true;
+                ui.close();
+            }
+            if ui.button("Copy Transform").clicked() {
+                crate::menubar::copy_selected_transform(runtime, ui_state);
+                ui.close();
+            }
+            if ui.button("Paste Transform").clicked() {
+                crate::menubar::paste_transform_to_selected(runtime, ui_state);
                 ui.close();
             }
             ui.separator();
@@ -1462,7 +1853,10 @@ fn render_canvas_context_menu(
                 ("Area", ScaleType::Area),
             ];
             for (label, mode) in filters {
-                if ui.selectable_label(cur_scale == mode, label).clicked() {
+                if ui
+                    .selectable_label(sel.scale_filter == mode, label)
+                    .clicked()
+                {
                     let mut eng = runtime.engine.write();
                     eng.push_undo("Set Scale Filtering");
                     if let Some(scene) = eng.get_scene_mut(scene_id) {
@@ -1486,7 +1880,7 @@ fn render_canvas_context_menu(
                 ("Darken", BlendMode::Darken),
             ];
             for (label, mode) in modes {
-                if ui.selectable_label(cur_blend == mode, label).clicked() {
+                if ui.selectable_label(sel.blend_mode == mode, label).clicked() {
                     let mut eng = runtime.engine.write();
                     eng.push_undo("Set Blending Mode");
                     if let Some(scene) = eng.get_scene_mut(scene_id) {
@@ -1497,12 +1891,17 @@ fn render_canvas_context_menu(
                     ui.close();
                 }
             }
-            ui.separator();
+        });
+
+        ui.menu_button("Blending Method", |ui| {
             for (label, method) in [
-                ("Method: Default", BlendMethod::Default),
-                ("Method: SRGB Off", BlendMethod::SrgbOff),
+                ("Default", BlendMethod::Default),
+                ("SRGB Off", BlendMethod::SrgbOff),
             ] {
-                if ui.selectable_label(cur_method == method, label).clicked() {
+                if ui
+                    .selectable_label(sel.blend_method == method, label)
+                    .clicked()
+                {
                     let mut eng = runtime.engine.write();
                     eng.push_undo("Set Blending Method");
                     if let Some(scene) = eng.get_scene_mut(scene_id) {
@@ -1515,10 +1914,132 @@ fn render_canvas_context_menu(
             }
         });
 
+        ui.menu_button("Deinterlacing", |ui| {
+            let modes = [
+                ("Disable", DeinterlaceMode::Disable),
+                ("Discard", DeinterlaceMode::Discard),
+                ("Retro", DeinterlaceMode::Retro),
+                ("Blend", DeinterlaceMode::Blend),
+                ("Blend 2x", DeinterlaceMode::Blend2x),
+                ("Linear", DeinterlaceMode::Linear),
+                ("Linear 2x", DeinterlaceMode::Linear2x),
+                ("Yadif", DeinterlaceMode::Yadif),
+                ("Yadif 2x", DeinterlaceMode::Yadif2x),
+            ];
+            for (label, mode) in modes {
+                if ui
+                    .selectable_label(sel.deinterlace == mode, label)
+                    .clicked()
+                {
+                    let mut eng = runtime.engine.write();
+                    eng.push_undo("Set Deinterlacing");
+                    if let Some(src) = eng.get_source_mut(source_id) {
+                        src.deinterlace = mode;
+                    }
+                    ui.close();
+                }
+            }
+        });
+
+        ui.separator();
+
+        if sel.is_group {
+            if ui.button("Ungroup").clicked() {
+                let mut eng = runtime.engine.write();
+                eng.push_undo("Ungroup Items");
+                if let Some(scene) = eng.get_scene_mut(scene_id) {
+                    let _ = scene.ungroup_item(item_id);
+                }
+                ui_state.set_status("Ungrouped items");
+                ui.close();
+            }
+        } else if ui
+            .add_enabled(can_group_selected, egui::Button::new("Group Selected Items"))
+            .clicked()
+        {
+            let mut eng = runtime.engine.write();
+            let existing: Vec<String> = eng
+                .collection
+                .sources
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            let group_name = next_unique_source_name(&existing, "Group");
+            if let Ok(group_src_id) =
+                eng.create_source("group", &group_name, SourceKind::Group, SourceCaps::VIDEO)
+            {
+                let sizes: HashMap<SourceId, (u32, u32)> = eng
+                    .collection
+                    .sources
+                    .iter()
+                    .map(|s| (s.id, (s.width, s.height)))
+                    .collect();
+                eng.push_undo(format!("Group Selected into '{group_name}'"));
+                if let Some(scene) = eng.get_scene_mut(scene_id) {
+                    let _ = scene.group_selected_items(group_name.clone(), group_src_id, &sizes);
+                }
+                ui_state.set_status(format!("Grouped selected items into '{group_name}'"));
+            }
+            ui.close();
+        }
+
+        if ui.button("Rename").clicked() {
+            ui_state.rename_item_target = Some((item_id, sel.item_name.clone()));
+            ui_state.set_status(format!("Renaming '{}' in Sources dock", sel.item_name));
+            ui.close();
+        }
+
+        if ui.button("Resize output (source size)").clicked() {
+            let new_w = src_size.x.round().max(1.0) as u32;
+            let new_h = src_size.y.round().max(1.0) as u32;
+            {
+                let mut eng = runtime.engine.write();
+                eng.profile.video.base_width = new_w;
+                eng.profile.video.base_height = new_h;
+                eng.profile.video.output_width = new_w;
+                eng.profile.video.output_height = new_h;
+                eng.collection.resolution = (new_w, new_h);
+            }
+            ui_state.set_status(format!("Resized canvas & output to {new_w}x{new_h}"));
+            ui.close();
+        }
+
         ui.separator();
     }
 
-    // Canvas-wide preview toggles, scaling modes, and zoom actions.
+    // 4. Screenshot actions.
+    if ui.button("Screenshot (Preview)").clicked() {
+        match runtime.save_preview_screenshot() {
+            Ok(path) => ui_state.set_status(format!("Saved screenshot: {}", path.display())),
+            Err(err) => ui_state.set_status(format!("Screenshot failed: {err}")),
+        }
+        ui.close();
+    }
+    if let Some(ref sel) = selected_info {
+        if ui.button("Screenshot (Source)").clicked() {
+            match runtime.save_source_screenshot(sel.source_id) {
+                Ok(path) => {
+                    ui_state.set_status(format!("Saved source screenshot: {}", path.display()));
+                }
+                Err(err) => ui_state.set_status(format!("Source screenshot failed: {err}")),
+            }
+            ui.close();
+        }
+    }
+
+    ui.separator();
+
+    // 5. Canvas-wide preview toggles, scaling modes, and zoom actions.
+    if ui.checkbox(&mut preview_enabled, "Enable Preview").changed() {
+        runtime.engine.write().global.ui.preview_enabled = preview_enabled;
+        ui_state.set_status(if preview_enabled {
+            "Preview enabled"
+        } else {
+            "Preview disabled"
+        });
+        ui.close();
+    }
+
     if ui.checkbox(&mut preview_locked, "Lock Preview").changed() {
         runtime.engine.write().global.ui.preview_locked = preview_locked;
     }
@@ -1585,14 +2106,18 @@ fn render_canvas_context_menu(
         }
     });
 
-    if let Some((item_id, source_id, _, _, _)) = selected_info {
+    // 6. Selected source quick dialogs and Remove action.
+    if let Some(sel) = selected_info {
         ui.separator();
         if ui.button("Filters").clicked() {
-            ui_state.filters_source = Some(source_id);
+            ui_state.filters_source = Some(sel.source_id);
             ui.close();
         }
-        if ui.button("Properties").clicked() {
-            ui_state.properties_source = Some(source_id);
+        if ui
+            .add_enabled(!sel.is_group_or_scene, egui::Button::new("Properties"))
+            .clicked()
+        {
+            ui_state.properties_source = Some(sel.source_id);
             ui.close();
         }
         ui.separator();
@@ -1600,7 +2125,33 @@ fn render_canvas_context_menu(
             .button(egui::RichText::new("Remove").color(SELECT_RED))
             .clicked()
         {
-            let _ = runtime.engine.write().remove_scene_item(scene_id, item_id);
+            let mut eng = runtime.engine.write();
+            let to_remove: Vec<SceneItemId> = eng
+                .get_scene(scene_id)
+                .map(|s| {
+                    let ids: Vec<SceneItemId> = s
+                        .items
+                        .iter()
+                        .filter(|it| it.selected)
+                        .map(|it| it.id)
+                        .collect();
+                    if ids.is_empty() {
+                        vec![sel.item_id]
+                    } else {
+                        ids
+                    }
+                })
+                .unwrap_or_else(|| vec![sel.item_id]);
+            for id in to_remove {
+                let _ = eng.remove_scene_item(scene_id, id);
+                if ui_state
+                    .rename_item_target
+                    .as_ref()
+                    .is_some_and(|(target_id, _)| *target_id == id)
+                {
+                    ui_state.rename_item_target = None;
+                }
+            }
             ui.close();
         }
     }
@@ -1830,13 +2381,165 @@ fn context_bar_button(
     response
 }
 
-/// Renders the OBS Studio Yami Source Context Bar directly below the preview canvas.
+/// Short-TTL cached capture-target enumeration stored in `egui` temp memory so OS target
+/// enumeration (`EnumWindows` / WASAPI / DXGI) never blocks every UI frame.
+#[derive(Clone)]
+struct CachedTargetList {
+    refreshed_at: Instant,
+    targets: Vec<CaptureTarget>,
+}
+
+/// Returns a cached list of [`CaptureTarget`]s for `kind`, refreshing from `runtime` when empty
+/// or older than [`TARGET_CACHE_TTL`].
+fn cached_capture_targets(
+    ctx: &egui::Context,
+    runtime: &StudioRuntime,
+    kind: CaptureKind,
+    force_refresh_if_stale: bool,
+) -> Vec<CaptureTarget> {
+    let key = egui::Id::unique(("robs_context_bar_targets_cache", kind));
+    let existing = ctx.data(|d| d.get_temp::<CachedTargetList>(key));
+    let should_refresh = match &existing {
+        None => true,
+        Some(entry) => force_refresh_if_stale && entry.refreshed_at.elapsed() >= TARGET_CACHE_TTL,
+    };
+    if should_refresh {
+        let targets = runtime.list_capture_targets(kind);
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                key,
+                CachedTargetList {
+                    refreshed_at: Instant::now(),
+                    targets: targets.clone(),
+                },
+            );
+        });
+        targets
+    } else {
+        existing.map(|e| e.targets).unwrap_or_default()
+    }
+}
+
+/// Reads a string setting under `primary_key`, falling back to `fallback_key` if empty.
+#[must_use]
+fn read_setting_with_fallback(
+    runtime: &StudioRuntime,
+    source_id: SourceId,
+    primary_key: &str,
+    fallback_key: Option<&str>,
+) -> String {
+    let eng = runtime.engine.read();
+    let Some(src) = eng.get_source(source_id) else {
+        return String::new();
+    };
+    let primary = src.settings.get_str(primary_key);
+    if !primary.is_empty() {
+        return primary.to_owned();
+    }
+    if let Some(fb) = fallback_key {
+        let fallback = src.settings.get_str(fb);
+        if !fallback.is_empty() {
+            return fallback.to_owned();
+        }
+    }
+    String::new()
+}
+
+/// Renders a compact capture-target or audio-device ComboBox in the Source Context Bar,
+/// preserving any saved/offline selection and syncing immediately on change.
+#[allow(clippy::too_many_arguments)]
+fn render_context_target_combo(
+    ui: &mut egui::Ui,
+    runtime: &mut StudioRuntime,
+    source_id: SourceId,
+    combo_salt: &str,
+    label: &str,
+    kind: CaptureKind,
+    primary_key: &str,
+    compat_key: Option<&str>,
+    include_default_option: bool,
+    empty_label: &str,
+    width: f32,
+) {
+    ui.label(egui::RichText::new(label).color(TEXT_MUTED));
+    let mut current_val =
+        read_setting_with_fallback(runtime, source_id, primary_key, compat_key);
+    if include_default_option && current_val.is_empty() {
+        current_val = "default".to_owned();
+    }
+
+    let targets = cached_capture_targets(ui.ctx(), runtime, kind, false);
+    let selected_text = if include_default_option && current_val.eq_ignore_ascii_case("default") {
+        "Default".to_owned()
+    } else if let Some(found) = targets.iter().find(|t| t.id.as_str() == current_val) {
+        found.display_name.clone()
+    } else if !current_val.is_empty() {
+        format!("[Saved] {current_val}")
+    } else {
+        empty_label.to_owned()
+    };
+
+    let mut chosen: Option<String> = None;
+    egui::ComboBox::from_id_salt((combo_salt, source_id))
+        .selected_text(selected_text)
+        .width(width)
+        .show_ui(ui, |ui| {
+            let live_targets = cached_capture_targets(ui.ctx(), runtime, kind, true);
+            if include_default_option {
+                let is_def = current_val.eq_ignore_ascii_case("default");
+                if ui.selectable_label(is_def, "Default").clicked() && !is_def {
+                    chosen = Some("default".to_owned());
+                }
+            }
+
+            let saved_in_live = live_targets.iter().any(|t| t.id.as_str() == current_val);
+            if !current_val.is_empty()
+                && !(include_default_option && current_val.eq_ignore_ascii_case("default"))
+                && !saved_in_live
+            {
+                let _ = ui.selectable_label(true, format!("[Saved] {current_val}"));
+            }
+
+            for target in &live_targets {
+                let is_sel = target.id.as_str() == current_val;
+                if ui
+                    .selectable_label(is_sel, &target.display_name)
+                    .clicked()
+                    && !is_sel
+                {
+                    chosen = Some(target.id.as_str().to_owned());
+                }
+            }
+
+            if live_targets.is_empty() && !include_default_option && current_val.is_empty() {
+                ui.label(egui::RichText::new(empty_label).color(TEXT_MUTED));
+            }
+        });
+
+    if let Some(new_val) = chosen {
+        {
+            let mut eng = runtime.engine.write();
+            if let Some(src) = eng.get_source_mut(source_id) {
+                src.settings.set_str(primary_key, new_val.clone());
+                if let Some(compat) = compat_key {
+                    src.settings.set_str(compat, new_val);
+                }
+            }
+        }
+        runtime.sync_source_settings(source_id);
+    }
+}
+
+/// Renders the OBS 32.0.2 Yami Source Context Bar directly below the preview canvas.
 ///
 /// - When no source is selected: shows muted `"No source selected"` alongside disabled
 ///   `[Icon::Gear] Properties` and `[Icon::Filters] Filters` buttons.
-/// - When a source is selected: shows its `14×14` vector icon and bold name, enabled
-///   `[Icon::Gear] Properties`, `[Icon::Filters] Filters`, and `Transform` buttons, plus
-///   inline quick controls for `color_source`, `text_source`, and `media_source`.
+/// - When a source is selected: shows its `14×14` vector icon and bold name,
+///   `[Icon::Gear] Properties` (disabled for `Group` and `Scene` items),
+///   `[Icon::Filters] Filters`, and all 11 OBS 32 per-source inline quick controls
+///   (`game_capture`, `window_capture`, `display_capture`, `image_source`, `color_source`,
+///   `text_source`, `media_source`, `slideshow`, `audio_input_capture`/`audio_output_capture`,
+///   `process_audio_capture`, `browser_source`, and `camera_capture`).
 /// - Right-aligns subtle canvas telemetry (`{W}x{H} @ {fps:.2} fps`) when horizontal space
 ///   permits.
 pub fn render_context_bar(
@@ -1850,7 +2553,13 @@ pub fn render_context_bar(
             let scene = eng.get_scene(sid)?;
             let item = scene.selected_items().into_iter().last()?;
             let source = eng.get_source(item.source_id)?;
-            Some((source.id, source.type_id.clone(), source.name.clone()))
+            Some((
+                source.id,
+                source.type_id.clone(),
+                source.name.clone(),
+                is_group_or_scene_source(item.is_group(), source.kind, &source.type_id),
+                source.enabled,
+            ))
         });
         (
             sel,
@@ -1868,37 +2577,190 @@ pub fn render_context_bar(
             ui.set_min_width(ui.available_width());
             ui.set_min_height((CONTEXT_BAR_HEIGHT - 8.0).max(20.0));
             ui.horizontal_centered(|ui| {
-                if let Some((source_id, type_id, source_name)) = selected {
+                if let Some((source_id, type_id, source_name, is_group_or_scene, source_enabled)) =
+                    selected
+                {
                     // Crisp 14x14 source-type vector icon + bold display name.
                     let (icon_rect, _) =
                         ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                     paint_icon(
                         ui.painter(),
                         icon_rect,
-                        icon_for_source_type(&type_id),
+                        if is_group_or_scene && type_id == "group" {
+                            Icon::GroupFolder
+                        } else {
+                            icon_for_source_type(&type_id)
+                        },
                         TEXT,
                     );
                     ui.label(egui::RichText::new(&source_name).color(TEXT).strong());
                     ui.separator();
 
-                    if context_bar_button(ui, Some(Icon::Gear), "Properties", true).clicked() {
+                    if context_bar_button(
+                        ui,
+                        Some(Icon::Gear),
+                        "Properties",
+                        !is_group_or_scene,
+                    )
+                    .clicked()
+                    {
                         ui_state.properties_source = Some(source_id);
                     }
                     if context_bar_button(ui, Some(Icon::Filters), "Filters", true).clicked() {
                         ui_state.filters_source = Some(source_id);
                     }
-                    if context_bar_button(ui, None, "Transform", true)
-                        .on_hover_text("Edit Transform...")
-                        .clicked()
-                    {
-                        ui_state.show_transform_dialog = true;
-                    }
 
-                    // Inline source-type-specific quick controls.
+                    // All 11 OBS 32 per-source inline quick controls.
                     match type_id.as_str() {
+                        // 1. Game Capture: Mode dropdown + conditional Window dropdown.
+                        "game_capture" => {
+                            ui.separator();
+                            ui.label(egui::RichText::new("Mode:").color(TEXT_MUTED));
+                            let cur_mode = {
+                                let eng = runtime.engine.read();
+                                let m = eng
+                                    .get_source(source_id)
+                                    .map(|s| s.settings.get_string("capture_mode"))
+                                    .unwrap_or_default();
+                                if m.is_empty() {
+                                    "any_fullscreen".to_owned()
+                                } else {
+                                    m
+                                }
+                            };
+                            let modes = [
+                                ("any_fullscreen", "Capture any fullscreen application"),
+                                ("window", "Capture specific window"),
+                                ("hotkey", "Capture foreground window with hotkey"),
+                            ];
+                            let cur_mode_label = modes
+                                .iter()
+                                .find(|(val, _)| *val == cur_mode)
+                                .map_or("Capture any fullscreen application", |(_, lbl)| *lbl);
+                            let mut next_mode: Option<&'static str> = None;
+                            egui::ComboBox::from_id_salt(("ctx_game_mode", source_id))
+                                .selected_text(cur_mode_label)
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    for (val, lbl) in modes {
+                                        if ui.selectable_label(cur_mode == val, lbl).clicked()
+                                            && cur_mode != val
+                                        {
+                                            next_mode = Some(val);
+                                        }
+                                    }
+                                });
+                            if let Some(m) = next_mode {
+                                {
+                                    let mut eng = runtime.engine.write();
+                                    if let Some(src) = eng.get_source_mut(source_id) {
+                                        src.settings.set_str("capture_mode", m);
+                                    }
+                                }
+                                runtime.sync_source_settings(source_id);
+                            }
+
+                            let effective_mode = next_mode.unwrap_or(cur_mode.as_str());
+                            if effective_mode == "window" {
+                                render_context_target_combo(
+                                    ui,
+                                    runtime,
+                                    source_id,
+                                    "ctx_game_window",
+                                    "Window:",
+                                    CaptureKind::Window,
+                                    "window",
+                                    Some("target_id"),
+                                    false,
+                                    "(No capturable windows)",
+                                    160.0,
+                                );
+                            }
+                        }
+                        // 2. Window Capture: Window dropdown ("window" with "target_id" fallback).
+                        "window_capture"
+                        | "xcomposite_input"
+                        | "pipewire-window-capture-source" => {
+                            ui.separator();
+                            render_context_target_combo(
+                                ui,
+                                runtime,
+                                source_id,
+                                "ctx_win_target",
+                                "Window:",
+                                CaptureKind::Window,
+                                "window",
+                                Some("target_id"),
+                                false,
+                                "(No capturable windows)",
+                                180.0,
+                            );
+                        }
+                        // 3. Display Capture: Display dropdown ("monitor_id" with "target_id" fallback).
+                        "display_capture"
+                        | "monitor_capture"
+                        | "xshm_input"
+                        | "screen_capture"
+                        | "pipewire-desktop-capture-source" => {
+                            ui.separator();
+                            render_context_target_combo(
+                                ui,
+                                runtime,
+                                source_id,
+                                "ctx_disp_target",
+                                "Display:",
+                                CaptureKind::Display,
+                                "monitor_id",
+                                Some("target_id"),
+                                false,
+                                "Primary Display",
+                                180.0,
+                            );
+                        }
+                        // 4. Image Source: compact 160px read-only path box + Browse button.
+                        "image_source" => {
+                            ui.separator();
+                            ui.label(egui::RichText::new("Image File:").color(TEXT_MUTED));
+                            let mut file_path = {
+                                let eng = runtime.engine.read();
+                                eng.get_source(source_id)
+                                    .map(|s| s.settings.get_string("file"))
+                                    .unwrap_or_default()
+                            };
+                            let full_tip = file_path.clone();
+                            let edit_resp = ui.add(
+                                egui::TextEdit::singleline(&mut file_path)
+                                    .desired_width(160.0)
+                                    .interactive(false)
+                                    .hint_text("No image selected"),
+                            );
+                            if !full_tip.is_empty() {
+                                edit_resp.on_hover_text(full_tip);
+                            }
+                            if context_bar_button(ui, None, "Browse", true).clicked() {
+                                if let Some(picked) = rfd::FileDialog::new()
+                                    .set_title("Select Image File")
+                                    .add_filter(
+                                        "Image Files",
+                                        &["png", "jpg", "jpeg", "bmp", "tga", "gif", "webp"],
+                                    )
+                                    .pick_file()
+                                {
+                                    let path_str = picked.display().to_string();
+                                    {
+                                        let mut eng = runtime.engine.write();
+                                        if let Some(src) = eng.get_source_mut(source_id) {
+                                            src.settings.set_str("file", path_str.clone());
+                                        }
+                                    }
+                                    runtime.sync_source_settings(source_id);
+                                    ui_state.set_status(format!("Updated image: {path_str}"));
+                                }
+                            }
+                        }
+                        // 5. Color Source: compact #RRGGBB swatch + live sRGBA color picker.
                         "color_source" | "color_source_v3" => {
                             ui.separator();
-                            ui.label(egui::RichText::new("Color:").color(TEXT_MUTED));
                             let packed = {
                                 let eng = runtime.engine.read();
                                 eng.get_source(source_id)
@@ -1912,6 +2774,18 @@ pub fn render_context_bar(
                                     .unwrap_or(0xFFD1_D1D1)
                             };
                             let mut color32 = unpack_abgr_to_color32(packed);
+                            let hex_label = format!(
+                                "#{:02X}{:02X}{:02X}",
+                                color32.r(),
+                                color32.g(),
+                                color32.b()
+                            );
+                            ui.label(
+                                egui::RichText::new(hex_label)
+                                    .monospace()
+                                    .color(TEXT_MUTED)
+                                    .size(11.5),
+                            );
                             if ui.color_edit_button_srgba(&mut color32).changed() {
                                 let new_packed = pack_color32_to_abgr(color32);
                                 {
@@ -1923,66 +2797,282 @@ pub fn render_context_bar(
                                 runtime.sync_source_settings(source_id);
                             }
                         }
-                        "text_source" | "text_gdiplus" | "text_gdiplus_v2" | "text_gdiplus_v3" => {
+                        // 6. Text Source: Select Color swatch + single-line Text input
+                        //    (hidden when read_from_file == true or multiline).
+                        "text_source"
+                        | "text_gdiplus"
+                        | "text_gdiplus_v2"
+                        | "text_gdiplus_v3"
+                        | "text_ft2_source"
+                        | "text_ft2_source_v2"
+                        | "text_pango_source" => {
                             ui.separator();
-                            ui.label(egui::RichText::new("Text:").color(TEXT_MUTED));
-                            let mut text = {
+                            let (packed_color, read_from_file, mut text) = {
                                 let eng = runtime.engine.read();
                                 eng.get_source(source_id)
-                                    .map(|s| s.settings.get_string("text"))
-                                    .unwrap_or_default()
+                                    .map(|s| {
+                                        let col = if s.settings.contains_key("color") {
+                                            s.settings.get_color("color")
+                                        } else {
+                                            0xFFFF_FFFF
+                                        };
+                                        (
+                                            col,
+                                            s.settings.get_bool("read_from_file"),
+                                            s.settings.get_string("text"),
+                                        )
+                                    })
+                                    .unwrap_or((0xFFFF_FFFF, false, String::new()))
                             };
-                            let edit = egui::TextEdit::singleline(&mut text)
-                                .desired_width(180.0)
-                                .hint_text("Enter text...");
-                            if ui.add(edit).changed() {
+                            let color_order = color_byte_order_for_source(&type_id);
+                            let rgba = unpack_color(packed_color, color_order);
+                            let mut color32 = egui::Color32::from_rgba_unmultiplied(
+                                rgba[0], rgba[1], rgba[2], rgba[3],
+                            );
+                            ui.label(egui::RichText::new("Select Color").color(TEXT_MUTED));
+                            if ui.color_edit_button_srgba(&mut color32).changed() {
+                                let new_packed =
+                                    pack_color(color32.to_srgba_unmultiplied(), color_order);
                                 {
                                     let mut eng = runtime.engine.write();
                                     if let Some(src) = eng.get_source_mut(source_id) {
-                                        src.settings.set_str("text", text);
+                                        src.settings.set_color("color", new_packed);
                                     }
                                 }
                                 runtime.sync_source_settings(source_id);
+                            }
+
+                            if should_show_inline_text_input(read_from_file, &text) {
+                                ui.separator();
+                                ui.label(egui::RichText::new("Text:").color(TEXT_MUTED));
+                                let edit = egui::TextEdit::singleline(&mut text)
+                                    .desired_width(170.0)
+                                    .hint_text("Enter text...");
+                                if ui.add(edit).changed() {
+                                    {
+                                        let mut eng = runtime.engine.write();
+                                        if let Some(src) = eng.get_source_mut(source_id) {
+                                            src.settings.set_str("text", text);
+                                        }
+                                    }
+                                    runtime.sync_source_settings(source_id);
+                                }
                             }
                         }
-                        "media_source" | "ffmpeg_source" => {
+                        // 7. Media Source: Play/Pause + Restart + Stop + Scrub Slider + MM:SS / MM:SS.
+                        "media_source" | "ffmpeg_source" | "vlc_source" => {
                             ui.separator();
-                            if context_bar_button(ui, None, "Play", true).clicked() {
-                                {
-                                    let mut eng = runtime.engine.write();
-                                    if let Some(src) = eng.get_source_mut(source_id) {
-                                        src.settings.set_str("media_action", "play");
-                                    }
+                            let status = runtime.media_status(source_id);
+                            let cursor_ms = status.cursor_ms.into_ms_u64();
+                            let duration_ms = status.duration_ms.into_ms_u64();
+
+                            let (toggle_icon, toggle_label) = if status.is_playing {
+                                (Icon::Pause, "Pause")
+                            } else {
+                                (Icon::MediaSource, "Play")
+                            };
+                            if context_bar_button(ui, Some(toggle_icon), toggle_label, true)
+                                .clicked()
+                            {
+                                if status.is_playing {
+                                    runtime.media_pause(source_id);
+                                    ui_state.set_status(format!("Paused '{source_name}'"));
+                                } else {
+                                    runtime.media_play(source_id);
+                                    ui_state.set_status(format!("Playing '{source_name}'"));
                                 }
-                                if let Some(rt) = runtime.source_runtimes.get_mut(&source_id) {
-                                    rt.set_showing(true);
-                                }
-                                runtime.sync_source_settings(source_id);
-                                ui_state.set_status(format!("Playing '{source_name}'"));
                             }
-                            if context_bar_button(ui, None, "Pause", true).clicked() {
-                                {
-                                    let mut eng = runtime.engine.write();
-                                    if let Some(src) = eng.get_source_mut(source_id) {
-                                        src.settings.set_str("media_action", "pause");
-                                    }
-                                }
-                                runtime.sync_source_settings(source_id);
-                                ui_state.set_status(format!("Paused '{source_name}'"));
-                            }
-                            if context_bar_button(ui, None, "Restart", true).clicked() {
-                                {
-                                    let mut eng = runtime.engine.write();
-                                    if let Some(src) = eng.get_source_mut(source_id) {
-                                        src.settings.set_str("media_action", "restart");
-                                    }
-                                }
-                                if let Some(rt) = runtime.source_runtimes.get_mut(&source_id) {
-                                    rt.set_showing(false);
-                                    rt.set_showing(true);
-                                }
-                                runtime.sync_source_settings(source_id);
+                            if context_bar_button(ui, Some(Icon::Replay), "Restart", true).clicked()
+                            {
+                                runtime.media_restart(source_id);
                                 ui_state.set_status(format!("Restarted '{source_name}'"));
+                            }
+                            if context_bar_button(ui, None, "Stop", true).clicked() {
+                                runtime.media_stop(source_id);
+                                ui_state.set_status(format!("Stopped '{source_name}'"));
+                            }
+
+                            let max_ms = duration_ms.max(1);
+                            let mut seek_ms = cursor_ms.min(max_ms);
+                            ui.scope(|ui| {
+                                ui.spacing_mut().slider_width = 120.0;
+                                let slider = egui::Slider::new(&mut seek_ms, 0..=max_ms)
+                                    .show_value(false)
+                                    .trailing_fill(true);
+                                let resp = ui.add_enabled(duration_ms > 0, slider);
+                                if resp.dragged() || resp.changed() {
+                                    runtime.media_seek_ms(source_id, seek_ms);
+                                }
+                            });
+
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} / {}",
+                                    format_media_time_ms(cursor_ms),
+                                    format_media_time_ms(duration_ms),
+                                ))
+                                .monospace()
+                                .color(TEXT_MUTED)
+                                .size(11.5),
+                            );
+                        }
+                        // 8. Slideshow: Play/Pause, Prev, Stop, Next + slide / total readout.
+                        "slideshow" | "slideshow_v2" => {
+                            ui.separator();
+                            let status = runtime.media_status(source_id);
+                            let (toggle_icon, toggle_label) = if status.is_playing {
+                                (Icon::Pause, "Pause")
+                            } else {
+                                (Icon::MediaSource, "Play")
+                            };
+                            if context_bar_button(ui, Some(toggle_icon), toggle_label, true)
+                                .clicked()
+                            {
+                                if status.is_playing {
+                                    runtime.media_pause(source_id);
+                                } else {
+                                    runtime.media_play(source_id);
+                                }
+                            }
+                            if context_bar_button(ui, None, "Prev", true).clicked() {
+                                runtime.media_previous(source_id);
+                            }
+                            if context_bar_button(ui, None, "Stop", true).clicked() {
+                                runtime.media_stop(source_id);
+                            }
+                            if context_bar_button(ui, None, "Next", true).clicked() {
+                                runtime.media_next(source_id);
+                            }
+                            let slide_readout = match status.slide_status {
+                                Some((idx, total)) if total > 0 => {
+                                    format!("{} / {}", (idx + 1).min(total), total)
+                                }
+                                _ => "0 / 0".to_owned(),
+                            };
+                            ui.label(
+                                egui::RichText::new(slide_readout)
+                                    .monospace()
+                                    .color(TEXT_MUTED)
+                                    .size(11.5),
+                            );
+                        }
+                        // 9. Audio Input / Output Capture: Device dropdown + "Default".
+                        "audio_input_capture"
+                        | "wasapi_input_capture"
+                        | "pulse_input_capture"
+                        | "coreaudio_input_capture"
+                        | "alsa_input_capture" => {
+                            ui.separator();
+                            render_context_target_combo(
+                                ui,
+                                runtime,
+                                source_id,
+                                "ctx_audio_in_dev",
+                                "Device:",
+                                CaptureKind::AudioInput,
+                                "device_id",
+                                None,
+                                true,
+                                "Default",
+                                180.0,
+                            );
+                        }
+                        "audio_output_capture"
+                        | "wasapi_output_capture"
+                        | "pulse_output_capture"
+                        | "coreaudio_output_capture" => {
+                            ui.separator();
+                            render_context_target_combo(
+                                ui,
+                                runtime,
+                                source_id,
+                                "ctx_audio_out_dev",
+                                "Device:",
+                                CaptureKind::AudioOutput,
+                                "device_id",
+                                None,
+                                true,
+                                "Default",
+                                180.0,
+                            );
+                        }
+                        // 10. Process / Application Audio Capture: Window dropdown.
+                        "process_audio_capture" | "wasapi_process_output_capture" => {
+                            ui.separator();
+                            render_context_target_combo(
+                                ui,
+                                runtime,
+                                source_id,
+                                "ctx_proc_audio_win",
+                                "Window:",
+                                CaptureKind::Window,
+                                "window",
+                                Some("target_id"),
+                                false,
+                                "(No active windows)",
+                                180.0,
+                            );
+                        }
+                        // 11. Browser Source: Refresh button + URL quick preview.
+                        "browser_source" => {
+                            ui.separator();
+                            if context_bar_button(ui, Some(Icon::Replay), "Refresh", true).clicked()
+                            {
+                                runtime.sync_source_settings(source_id);
+                                ui_state.set_status(format!("Refreshed '{source_name}'"));
+                            }
+                            let url_preview = {
+                                let eng = runtime.engine.read();
+                                eng.get_source(source_id)
+                                    .map(|s| {
+                                        if s.settings.get_bool("is_local_file") {
+                                            s.settings.get_string("local_file")
+                                        } else {
+                                            s.settings.get_string("url")
+                                        }
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            if !url_preview.is_empty() {
+                                let mut display_url = url_preview.clone();
+                                ui.label(egui::RichText::new("URL:").color(TEXT_MUTED));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut display_url)
+                                        .desired_width(180.0)
+                                        .interactive(false),
+                                )
+                                .on_hover_text(url_preview);
+                            }
+                        }
+                        // 12. Camera / Video Capture Device: Activate / Deactivate toggle.
+                        "camera_capture"
+                        | "dshow_input"
+                        | "v4l2_input"
+                        | "av_capture_input"
+                        | "av_capture_input_v2"
+                        | "video_capture" => {
+                            ui.separator();
+                            let toggle_label = if source_enabled {
+                                "Deactivate"
+                            } else {
+                                "Activate"
+                            };
+                            if context_bar_button(ui, Some(Icon::Camera), toggle_label, true)
+                                .clicked()
+                            {
+                                let next_enabled = !source_enabled;
+                                {
+                                    let mut eng = runtime.engine.write();
+                                    if let Some(rec) = eng.get_source_mut(source_id) {
+                                        rec.enabled = next_enabled;
+                                    }
+                                }
+                                runtime.sync_source_settings(source_id);
+                                ui_state.set_status(if next_enabled {
+                                    format!("Activated '{source_name}'")
+                                } else {
+                                    format!("Deactivated '{source_name}'")
+                                });
                             }
                         }
                         _ => {}
@@ -2189,7 +3279,8 @@ fn draw_safe_areas(painter: &egui::Painter, vp: &CanvasViewport) {
 }
 
 /// Draws hover outline, selection boxes, green dashed crop edges, 8 square resize handles,
-/// rotation stem + circle handle, and optional spacing helpers.
+/// rotation stem + circle handle, and optional spacing helpers, honoring
+/// [`AccessibilityConfig`] color overrides when enabled.
 fn draw_item_overlays(
     painter: &egui::Painter,
     engine: &StudioEngine,
@@ -2202,6 +3293,7 @@ fn draw_item_overlays(
         return;
     };
     let preview_locked = engine.global.ui.preview_locked;
+    let colors = resolve_preview_overlay_colors(&engine.global.accessibility);
 
     // 1. Hover outline on non-selected hovered item.
     if let Some(hovered_id) = preview.hovered_item {
@@ -2215,7 +3307,7 @@ fn draw_item_overlays(
                     vp.canvas_to_screen(comp.corners[2]),
                     vp.canvas_to_screen(comp.corners[3]),
                 ];
-                let hover_stroke = egui::Stroke::new(1.5, HOVER_BLUE);
+                let hover_stroke = egui::Stroke::new(1.5, colors.hover);
                 for i in 0..4 {
                     painter.line_segment([sc[i], sc[(i + 1) % 4]], hover_stroke);
                 }
@@ -2223,14 +3315,14 @@ fn draw_item_overlays(
         }
     }
 
-    // 2. Selected items: crisp 2px #FF0000 bounding box, dashed green crop edges,
-    //    8 solid red square resize handles, and rotation stem + circle handle.
+    // 2. Selected items: crisp 2px bounding box, dashed crop edges,
+    //    8 solid square resize handles, and rotation stem + circle handle.
     let mut single_selected_aabb: Option<Aabb> = None;
     let mut selected_visible_count = 0usize;
 
     let rotate_stem_canvas = ROTATE_STEM_SCREEN_PX / vp.scale.max(1e-4);
-    let sel_stroke = egui::Stroke::new(2.0, SELECT_RED);
-    let crop_stroke = egui::Stroke::new(2.0, CROP_GREEN);
+    let sel_stroke = egui::Stroke::new(2.0, colors.select);
+    let crop_stroke = egui::Stroke::new(2.0, colors.crop);
 
     for item in &scene.items {
         if !item.selected || !item.visible {
@@ -2272,38 +3364,39 @@ fn draw_item_overlays(
             let rot_screen = vp.canvas_to_screen(handles[8].1);
 
             // Perpendicular stem from TopCenter to Rotation handle.
-            painter.line_segment([tc_screen, rot_screen], egui::Stroke::new(1.5, SELECT_RED));
+            painter.line_segment([tc_screen, rot_screen], egui::Stroke::new(1.5, colors.select));
 
-            // 8 solid red square resize handles (7x7px #FF0000 fill, matching OBS 32.0.2).
+            // 8 solid square resize handles (7x7px fill, matching OBS 32.0.2).
             let handle_size = egui::vec2(HANDLE_SIZE_SCREEN_PX, HANDLE_SIZE_SCREEN_PX);
             for &(kind, canvas_pos) in &handles[..8] {
                 debug_assert_ne!(kind, HandleKind::Rotate);
                 let sp = vp.canvas_to_screen(canvas_pos);
                 let hrect = egui::Rect::from_center_size(sp, handle_size);
-                painter.rect_filled(hrect, egui::CornerRadius::ZERO, SELECT_RED);
+                painter.rect_filled(hrect, egui::CornerRadius::ZERO, colors.select);
             }
 
-            // Solid red circular rotation handle.
-            painter.circle_filled(rot_screen, ROTATE_HANDLE_RADIUS_PX, SELECT_RED);
+            // Solid circular rotation handle.
+            painter.circle_filled(rot_screen, ROTATE_HANDLE_RADIUS_PX, colors.select);
         }
     }
 
     // 3. Pixel spacing helpers when enabled and exactly 1 visible item is selected.
     if engine.global.ui.show_spacing_helpers && selected_visible_count == 1 {
         if let Some(aabb) = single_selected_aabb {
-            draw_spacing_helpers(painter, aabb, canvas_size, vp);
+            draw_spacing_helpers(painter, aabb, canvas_size, vp, colors.select);
         }
     }
 }
 
-/// Draws red edge-to-canvas distance lines with `"{N} px"` badges for a single selected item.
+/// Draws edge-to-canvas distance lines with `"{N} px"` badges for a single selected item.
 fn draw_spacing_helpers(
     painter: &egui::Painter,
     aabb: Aabb,
     canvas_size: Vec2,
     vp: &CanvasViewport,
+    accent_color: egui::Color32,
 ) {
-    let line_stroke = egui::Stroke::new(1.0, SELECT_RED);
+    let line_stroke = egui::Stroke::new(1.0, accent_color);
     let mid_x = aabb.center().x.clamp(0.0, canvas_size.x);
     let mid_y = aabb.center().y.clamp(0.0, canvas_size.y);
 
@@ -2991,5 +4084,63 @@ mod tests {
             assert!(transform_btn.rect.height() >= 24.0);
         });
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn format_media_time_ms_formats_mm_ss_and_h_mm_ss() {
+        assert_eq!(format_media_time_ms(0), "00:00");
+        assert_eq!(format_media_time_ms(999), "00:00");
+        assert_eq!(format_media_time_ms(1_000), "00:01");
+        assert_eq!(format_media_time_ms(59_000), "00:59");
+        assert_eq!(format_media_time_ms(60_000), "01:00");
+        assert_eq!(format_media_time_ms(65_432), "01:05");
+        assert_eq!(format_media_time_ms(3_599_000), "59:59");
+        assert_eq!(format_media_time_ms(3_600_000), "1:00:00");
+        assert_eq!(format_media_time_ms(3_661_500), "1:01:01");
+        assert_eq!(format_media_time_ms(36_000_000), "10:00:00");
+    }
+
+    #[test]
+    fn resolve_preview_overlay_colors_respects_accessibility_override_flag() {
+        // Default config (override_colors = false) uses standard Yami constants.
+        let mut cfg = AccessibilityConfig::default();
+        cfg.select_red = [0x11, 0x22, 0x33];
+        cfg.select_green = [0x44, 0x55, 0x66];
+        cfg.select_blue = [0x77, 0x88, 0x99];
+        let defaults = resolve_preview_overlay_colors(&cfg);
+        assert_eq!(defaults.select, SELECT_RED);
+        assert_eq!(defaults.crop, CROP_GREEN);
+        assert_eq!(defaults.hover, HOVER_BLUE);
+
+        // Enabling override_colors applies custom RGB overrides.
+        cfg.override_colors = true;
+        let custom = resolve_preview_overlay_colors(&cfg);
+        assert_eq!(custom.select, egui::Color32::from_rgb(0x11, 0x22, 0x33));
+        assert_eq!(custom.crop, egui::Color32::from_rgb(0x44, 0x55, 0x66));
+        assert_eq!(custom.hover, egui::Color32::from_rgb(0x77, 0x88, 0x99));
+
+        // Color-blind preset resolves cleanly to its palette.
+        let cb = AccessibilityConfig::color_blind_preset();
+        let cb_colors = resolve_preview_overlay_colors(&cb);
+        assert_eq!(cb_colors.select, egui::Color32::from_rgb(0xFF, 0x80, 0x00));
+        assert_eq!(cb_colors.crop, egui::Color32::from_rgb(0x00, 0xB8, 0xFF));
+        assert_eq!(cb_colors.hover, egui::Color32::from_rgb(0xCC, 0x79, 0xA7));
+    }
+
+    #[test]
+    fn group_and_scene_properties_disabled_and_inline_text_visibility_rules() {
+        assert!(is_group_or_scene_source(true, SourceKind::Input, "color_source"));
+        assert!(is_group_or_scene_source(false, SourceKind::Group, "group"));
+        assert!(is_group_or_scene_source(false, SourceKind::Scene, "scene"));
+        assert!(is_group_or_scene_source(false, SourceKind::Input, "group"));
+        assert!(is_group_or_scene_source(false, SourceKind::Input, "scene"));
+        assert!(!is_group_or_scene_source(false, SourceKind::Input, "text_source"));
+        assert!(!is_group_or_scene_source(false, SourceKind::Input, "game_capture"));
+
+        assert!(should_show_inline_text_input(false, "Single line"));
+        assert!(should_show_inline_text_input(false, ""));
+        assert!(!should_show_inline_text_input(true, "Single line"));
+        assert!(!should_show_inline_text_input(false, "Line 1\nLine 2"));
+        assert!(!should_show_inline_text_input(true, "Line 1\nLine 2"));
     }
 }

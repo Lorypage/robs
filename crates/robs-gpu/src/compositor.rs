@@ -7,7 +7,7 @@
 //! and configurable output resampling scalers (`Point`, `Bilinear`, `Bicubic`,
 //! `Lanczos`, and `Area`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use bytemuck::{Pod, Zeroable};
@@ -27,9 +27,9 @@ fn ortho_2d(left: f32, right: f32, bottom: f32, top: f32) -> Mat4 {
     )
 }
 use robs_core::engine::StudioEngine;
-use robs_core::ids::SourceId;
+use robs_core::ids::{SceneId, SourceId};
 use robs_core::scene::{Scene, SceneItem};
-use robs_core::types::{BlendMode, ScaleType};
+use robs_core::types::{BlendMode, ScaleType, SourceKind};
 use wgpu::util::DeviceExt;
 
 use crate::blend::{REPLACE_BLEND, blend_state_for_mode};
@@ -44,6 +44,9 @@ const COMPOSITE_SHADER_SRC: &str = include_str!("shaders/composite.wgsl");
 
 /// Embedded WGSL source for all five OBS-compatible output resampling scalers.
 const SCALERS_SHADER_SRC: &str = include_str!("shaders/scalers.wgsl");
+
+/// Maximum allowed nested scene recursion depth to prevent runaway nesting.
+const MAX_SCENE_RECURSION_DEPTH: usize = 8;
 
 /// All seven [`BlendMode`] variants in fixed array-index order.
 const ALL_BLEND_MODES: [BlendMode; 7] = [
@@ -814,6 +817,8 @@ impl SceneCompositor {
         elapsed_sec: f32,
     ) {
         self.clear_target(encoder, target);
+        let mut visited_scenes = HashSet::new();
+        visited_scenes.insert(scene.id);
         self.render_items_into(
             encoder,
             engine,
@@ -821,9 +826,54 @@ impl SceneCompositor {
             Mat4::IDENTITY,
             target,
             elapsed_sec,
+            &mut visited_scenes,
+            0,
         );
     }
 
+    /// Resolves a nested [`Scene`] referenced by `item` when it points to a scene source.
+    fn resolve_nested_scene<'a>(
+        engine: &'a StudioEngine,
+        item: &SceneItem,
+        source_rec: Option<&robs_core::source::SourceRecord>,
+    ) -> Option<&'a Scene> {
+        let target_scene_id = SceneId::from_uuid(item.source_id.as_uuid());
+
+        if let Some(rec) = source_rec {
+            if rec.kind == SourceKind::Scene || rec.type_id == "scene" {
+                return engine
+                    .collection
+                    .scenes
+                    .iter()
+                    .find(|s| s.id == target_scene_id)
+                    .or_else(|| {
+                        engine
+                            .collection
+                            .scenes
+                            .iter()
+                            .find(|s| s.name == rec.name)
+                    })
+                    .or_else(|| {
+                        engine
+                            .collection
+                            .scenes
+                            .iter()
+                            .find(|s| s.name == item.name)
+                    });
+            }
+            return None;
+        }
+
+        // Imported OBS nested scenes may reference a scene UUID directly via `item.source_id`
+        // without a separate `SourceRecord` entry in `collection.sources`.
+        engine
+            .collection
+            .scenes
+            .iter()
+            .find(|s| s.id == target_scene_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_items_into(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -832,6 +882,8 @@ impl SceneCompositor {
         parent_matrix: Mat4,
         target: &RenderTarget,
         elapsed_sec: f32,
+        visited_scenes: &mut HashSet<SceneId>,
+        depth: usize,
     ) {
         let canvas_w = target.width() as f32;
         let canvas_h = target.height() as f32;
@@ -857,12 +909,38 @@ impl SceneCompositor {
                     parent_matrix * group_mat,
                     target,
                     elapsed_sec,
+                    visited_scenes,
+                    depth,
                 );
                 continue;
             }
 
             let source_rec = engine.get_source(item.source_id);
             if source_rec.is_some_and(|rec| !rec.enabled) {
+                continue;
+            }
+
+            if let Some(nested_scene) = Self::resolve_nested_scene(engine, item, source_rec) {
+                if depth < MAX_SCENE_RECURSION_DEPTH && visited_scenes.insert(nested_scene.id) {
+                    let scene_mat = Mat4::from_translation(item.transform.pos.extend(0.0))
+                        * Mat4::from_rotation_z(item.transform.rot_deg.to_radians())
+                        * Mat4::from_scale(Vec3::new(
+                            item.transform.scale.x,
+                            item.transform.scale.y,
+                            1.0,
+                        ));
+                    self.render_items_into(
+                        encoder,
+                        engine,
+                        &nested_scene.items,
+                        parent_matrix * scene_mat,
+                        target,
+                        elapsed_sec,
+                        visited_scenes,
+                        depth + 1,
+                    );
+                    visited_scenes.remove(&nested_scene.id);
+                }
                 continue;
             }
 
@@ -1626,5 +1704,104 @@ mod tests {
             comp.resize_canvas(0, 32, 32, 16),
             Err(GpuError::InvalidDimensions(0, 32))
         ));
+    }
+
+    #[test]
+    fn headless_nested_scene_compositing_and_dag_reuse() {
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        let mut comp = SceneCompositor::new(ctx, 32, 16, 32, 16).expect("create compositor");
+
+        let mut engine = StudioEngine::new_default();
+        let parent_scene = engine.collection.current_scene.unwrap();
+        let child_scene = engine.create_scene("Overlay Scene").unwrap();
+
+        // Populate child scene with an 8x8 cyan source at (0, 0).
+        let cyan_src = engine
+            .create_source("image_source", "CyanBadge", SourceKind::Input, SourceCaps::VIDEO)
+            .unwrap();
+        engine.add_source_to_scene(child_scene, cyan_src).unwrap();
+        comp.upload_source_rgba(cyan_src, 8, 8, 1, &solid_rgba(8, 8, [0, 220, 240, 255]))
+            .unwrap();
+
+        // Create a scene-typed source matching child_scene by name and place two instances
+        // at different transforms in parent_scene (verifying both transform propagation and
+        // non-cyclic DAG reuse).
+        let nested_src = engine
+            .create_source(
+                "scene",
+                "Overlay Scene",
+                SourceKind::Scene,
+                SourceCaps::VIDEO | SourceCaps::COMPOSITE,
+            )
+            .unwrap();
+        let item_a = engine.add_source_to_scene(parent_scene, nested_src).unwrap();
+        let item_b = engine.add_source_to_scene(parent_scene, nested_src).unwrap();
+
+        {
+            let scene = engine.get_scene_mut(parent_scene).unwrap();
+            let a = scene.get_item_mut(item_a).unwrap();
+            a.transform.pos = Vec2::new(2.0, 2.0);
+            let b = scene.get_item_mut(item_b).unwrap();
+            b.transform.pos = Vec2::new(16.0, 0.0);
+            b.transform.scale = Vec2::new(2.0, 2.0);
+        }
+
+        comp.render_frame(&engine, 0.0, false).unwrap();
+        let (w, h, buf) = comp.readback_program_rgba().unwrap();
+        assert_eq!((w, h), (32, 16));
+
+        // Outside both nested instances -> transparent background.
+        assert_pixel_near(pixel_at(&buf, w, 0, 0), [0, 0, 0, 0], 1);
+        // Inside first nested instance (2..10, 2..10) -> cyan.
+        assert_pixel_near(pixel_at(&buf, w, 5, 5), [0, 220, 240, 255], 1);
+        // Inside second scaled nested instance (16..32, 0..16) -> cyan.
+        assert_pixel_near(pixel_at(&buf, w, 24, 12), [0, 220, 240, 255], 1);
+    }
+
+    #[test]
+    fn headless_nested_scene_cycle_guard_handles_self_and_mutual_cycles() {
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        let mut comp = SceneCompositor::new(ctx, 16, 16, 16, 16).expect("create compositor");
+
+        let mut engine = StudioEngine::new_default();
+        let scene_a = engine.collection.current_scene.unwrap();
+        let scene_a_name = engine.get_scene(scene_a).unwrap().name.clone();
+        let scene_b = engine.create_scene("Scene B").unwrap();
+
+        // Add a real green source in Scene B so we verify Scene B renders before the cycle terminates.
+        let green_src = engine
+            .create_source("image_source", "Green", SourceKind::Input, SourceCaps::VIDEO)
+            .unwrap();
+        engine.add_source_to_scene(scene_b, green_src).unwrap();
+        comp.upload_source_rgba(green_src, 16, 16, 1, &solid_rgba(16, 16, [0, 200, 40, 255]))
+            .unwrap();
+
+        // Self-reference: Scene A -> Scene A.
+        let self_ref_src = engine
+            .create_source(
+                "scene",
+                &scene_a_name,
+                SourceKind::Scene,
+                SourceCaps::VIDEO | SourceCaps::COMPOSITE,
+            )
+            .unwrap();
+        engine.add_source_to_scene(scene_a, self_ref_src).unwrap();
+
+        // Mutual cycle: Scene A -> Scene B -> Scene A.
+        let b_ref_src = engine
+            .create_source(
+                "scene",
+                "Scene B",
+                SourceKind::Scene,
+                SourceCaps::VIDEO | SourceCaps::COMPOSITE,
+            )
+            .unwrap();
+        engine.add_source_to_scene(scene_a, b_ref_src).unwrap();
+        engine.add_source_to_scene(scene_b, self_ref_src).unwrap();
+
+        // Must terminate cleanly without infinite recursion and render Scene B's green quad.
+        comp.render_frame(&engine, 0.0, false).unwrap();
+        let (w, _, buf) = comp.readback_program_rgba().unwrap();
+        assert_pixel_near(pixel_at(&buf, w, 8, 8), [0, 200, 40, 255], 1);
     }
 }

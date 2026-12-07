@@ -15,5 +15,6 @@ gif.workspace = true
 image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+symphonia.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

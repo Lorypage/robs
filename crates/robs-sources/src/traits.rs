@@ -155,6 +155,47 @@ pub trait SourceRuntime: Send {
 
     /// Notifies the source whether it is currently visible in an active scene or preview.
     fn set_showing(&mut self, _showing: bool) {}
+
+    /// Starts or resumes playback for media and slideshow sources.
+    fn media_play(&mut self) {}
+
+    /// Pauses playback for media and slideshow sources.
+    fn media_pause(&mut self) {}
+
+    /// Rewinds and restarts playback from the beginning.
+    fn media_restart(&mut self) {}
+
+    /// Stops playback and resets the playback cursor.
+    fn media_stop(&mut self) {}
+
+    /// Seeks media playback to `position_ms` milliseconds.
+    fn media_seek_ms(&mut self, _position_ms: u64) {}
+
+    /// Returns total media duration in milliseconds, if applicable.
+    fn media_duration_ms(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns the current media playback cursor position in milliseconds, if applicable.
+    fn media_cursor_ms(&self) -> Option<u64> {
+        None
+    }
+
+    /// Returns `true` if the media or slideshow source is currently playing.
+    fn media_is_playing(&self) -> bool {
+        false
+    }
+
+    /// Advances to the next slide or playlist item.
+    fn media_next(&mut self) {}
+
+    /// Steps backward to the previous slide or playlist item.
+    fn media_previous(&mut self) {}
+
+    /// Returns `(current_slide_index, total_slides)` for slideshow sources, if applicable.
+    fn media_slide_status(&self) -> Option<(usize, usize)> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -281,6 +322,19 @@ mod tests {
         assert!(src.video_frame().is_none());
         src.set_showing(true);
         assert!(src.showing);
+
+        // Verify default media/slideshow transport methods are safe no-ops.
+        src.media_play();
+        src.media_pause();
+        src.media_restart();
+        src.media_stop();
+        src.media_seek_ms(1_000);
+        src.media_next();
+        src.media_previous();
+        assert_eq!(src.media_duration_ms(), None);
+        assert_eq!(src.media_cursor_ms(), None);
+        assert!(!src.media_is_playing());
+        assert_eq!(src.media_slide_status(), None);
 
         // Verify trait object is Send.
         fn assert_send<T: Send>() {}
