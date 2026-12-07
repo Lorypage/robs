@@ -1,0 +1,19 @@
+[package]
+name = "robs-sources"
+description = "Built-in clean-room video, image, slideshow, text, test-pattern, and media sources for ROBS."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+robs-core.workspace = true
+ab_glyph.workspace = true
+fontdb.workspace = true
+gif.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

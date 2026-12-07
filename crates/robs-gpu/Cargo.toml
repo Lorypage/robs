@@ -1,0 +1,20 @@
+[package]
+name = "robs-gpu"
+description = "Clean-room wgpu + WGSL GPU compositor, scalers, video filters, and scene transitions for ROBS."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+robs-core.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+pollster.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu.workspace = true

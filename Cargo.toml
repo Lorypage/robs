@@ -3,13 +3,15 @@ resolver = "2"
 members = [
     "crates/robs-core",
     "crates/robs-audio",
+    "crates/robs-gpu",
+    "crates/robs-sources",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-2.0-or-later"
-repository = "https://github.com/LCGaming1/robs"
+repository = "https://github.com/robs-foundation/robs"
 authors = ["ROBS Contributors"]
 rust-version = "1.95"
 
@@ -17,6 +19,8 @@ rust-version = "1.95"
 # Internal crates
 robs-core = { path = "crates/robs-core" }
 robs-audio = { path = "crates/robs-audio" }
+robs-gpu = { path = "crates/robs-gpu" }
+robs-sources = { path = "crates/robs-sources" }
 
 # Core utilities
 bitflags = { version = "2.9", features = ["serde"] }
@@ -30,3 +34,13 @@ tracing = "0.1"
 uuid = { version = "1.16", features = ["v4", "serde"] }
 crossbeam-channel = "0.5"
 bytemuck = { version = "1.25", features = ["derive"] }
+
+# GPU & graphics (pinned to match egui-wgpu 0.38)
+wgpu = "30.0"
+pollster = "0.4"
+
+# Imaging & typography
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "gif", "webp"] }
+gif = "0.14"
+ab_glyph = "0.2"
+fontdb = "0.24"
