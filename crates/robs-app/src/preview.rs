@@ -607,8 +607,12 @@ fn render_studio_mode_viewports(
 
         ui.horizontal_top(|ui| {
             // Left: Preview Pane.
-            ui.allocate_ui(egui::vec2(pane_w, pane_h), |ui| {
-                ui.vertical(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(pane_w, pane_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_min_size(egui::vec2(pane_w, pane_h));
+                    ui.set_max_size(egui::vec2(pane_w, pane_h));
                     render_pane_header(ui, &format!("Preview: {preview_name}"), false, header_h);
                     render_interactive_canvas(
                         ui,
@@ -618,48 +622,62 @@ fn render_studio_mode_viewports(
                         preview_tex,
                         egui::Id::unique("studio_preview_canvas"),
                     );
-                });
-            });
+                },
+            );
 
             // Center: Transition Controls + T-Bar.
-            ui.allocate_ui(egui::vec2(controls_w, pane_h), |ui| {
-                render_studio_transition_controls(ui, runtime, ui_state, false);
-            });
+            ui.allocate_ui_with_layout(
+                egui::vec2(controls_w, pane_h),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    ui.set_min_size(egui::vec2(controls_w, pane_h));
+                    ui.set_max_size(egui::vec2(controls_w, pane_h));
+                    render_studio_transition_controls(ui, runtime, ui_state, false);
+                },
+            );
 
             // Right: Program Pane (read-only).
-            ui.allocate_ui(egui::vec2(pane_w, pane_h), |ui| {
-                ui.vertical(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(pane_w, pane_h),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_min_size(egui::vec2(pane_w, pane_h));
+                    ui.set_max_size(egui::vec2(pane_w, pane_h));
                     render_pane_header(ui, &format!("Program: {program_name}"), is_live, header_h);
                     render_readonly_program_canvas(ui, runtime, program_scene_id, program_tex);
-                });
-            });
+                },
+            );
         });
     }
 }
 
 /// Renders a compact OBS Studio Mode viewport header strip (`Preview: ...` or `Program: ...`).
 fn render_pane_header(ui: &mut egui::Ui, title: &str, live_dot: bool, height: f32) {
-    egui::Frame::new()
-        .fill(BG_BASE)
-        .stroke(egui::Stroke::new(1.0, GREY5))
-        .inner_margin(egui::Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.set_min_height((height - 4.0).max(16.0));
-            ui.horizontal_centered(|ui| {
-                if live_dot {
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 4.0, SELECT_RED);
-                }
-                ui.label(
-                    egui::RichText::new(title)
-                        .color(TEXT)
-                        .strong()
-                        .size(12.0),
-                );
-            });
-        });
+    let strip_w = ui.available_width().max(16.0);
+    let strip_h = height.max(18.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(strip_w, strip_h), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, BG_BASE);
+        painter.hline(
+            rect.min.x..=rect.max.x,
+            rect.max.y - 0.5,
+            egui::Stroke::new(1.0, GREY5),
+        );
+        let mut x = rect.min.x + 8.0;
+        let cy = rect.center().y;
+        if live_dot {
+            painter.circle_filled(egui::pos2(x + 4.0, cy), 4.0, SELECT_RED);
+            x += 14.0;
+        }
+        painter.text(
+            egui::pos2(x, cy),
+            egui::Align2::LEFT_CENTER,
+            title,
+            egui::FontId::proportional(12.0),
+            TEXT,
+        );
+    }
 }
 
 /// Renders the Studio Mode center Transition Controls panel: `Transition` button,

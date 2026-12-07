@@ -13,6 +13,16 @@ A full, clean-room rewrite of OBS Studio in Rust, powered by **`wgpu`** for GPU 
 
 > **Clean-Room Notice:** ROBS does not link against or wrap `libobs`. Every subsystem - scene graph, 6-track audio DSP mixer, WGSL GPU compositor, platform capture, Hybrid MP4/FLV/RTMP media pipeline, OBS WebSocket v5 server, 1:1 legacy OBS Studio auto-migrator, desktop Studio frontend, and native setup wizard - is written from scratch in pure Rust.
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/robs-studio.png" alt="ROBS Studio Main Window" width="100%" />
+</p>
+
+| Studio Mode (Preview / T-Bar / Program) | 9-Tab OBS 32 Settings Dialog |
+| :---: | :---: |
+| ![ROBS Studio Mode](docs/screenshots/robs-studio-mode.png) | ![ROBS Settings Dialog](docs/screenshots/robs-settings.png) |
+
 ## Highlights
 - **1:1 OBS Studio Parity, Dramatically Faster:** Zero-copy `wgpu` (DX12/Vulkan/Metal) compositing shared straight into `egui`, generation-tracked dirty texture upload elision, lock-free multi-track audio DSP, sub-second cold startup, and built-in fixes for upstream OBS issues (Studio Mode state desync #14217, recording timer drift #14268, start/stop leaks #13446/#13803).
 - **Automatic Legacy OBS Migration (`robs-migrate` + `robs-setup`):** Automatically detects `%APPDATA%/obs-studio` (`~/.config/obs-studio` / macOS App Support) and imports `global.ini`, `user.ini`, profiles (`basic.ini`, `service.json`, encoders, hotkeys), and v1/v2 scene collections (`basic/scenes/*.json`) non-destructively in 1 click.

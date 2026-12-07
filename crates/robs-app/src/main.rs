@@ -61,10 +61,23 @@ fn main() -> eframe::Result {
         ..eframe::NativeOptions::default()
     };
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let start_studio_mode = args.iter().any(|a| a == "--studio-mode");
+    let start_settings = args.iter().any(|a| a == "--settings");
+
     eframe::run_native(
         APP_TITLE,
         native_options,
-        Box::new(|cc| Ok(Box::new(robs_app::RobsApp::new(cc)))),
+        Box::new(move |cc| {
+            let mut app = robs_app::RobsApp::new(cc);
+            if start_studio_mode {
+                app.runtime.engine.write().set_studio_mode(true);
+            }
+            if start_settings {
+                app.ui_state.show_settings = true;
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
 

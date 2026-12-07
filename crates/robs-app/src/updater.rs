@@ -462,6 +462,19 @@ pub fn classify_update(
             Ordering::Greater => Some(UpdateKind::NewerVersion),
             Ordering::Less => None,
             Ordering::Equal => {
+                // For raw executable assets (Windows `.exe`), an identical byte size means this
+                // exact build is already running (avoiding false hotfix popups when a release
+                // upload finishes more than 60s after the local build timestamp).
+                let is_archive = release.asset_name.ends_with(".tar.gz")
+                    || release.asset_name.ends_with(".zip");
+                if !is_archive && release.asset_size > 0 {
+                    if let Some(local_sz) = current_exe_size {
+                        if local_sz == release.asset_size {
+                            return None;
+                        }
+                    }
+                }
+
                 // Check remote asset timestamp vs installed executable modification time.
                 let remote_ts = parse_rfc3339_utc_secs(&release.asset_updated_at)
                     .or_else(|| parse_rfc3339_utc_secs(&release.published_at));
@@ -476,8 +489,6 @@ pub fn classify_update(
                 }
 
                 // For uncompressed executable assets (Windows `.exe`), compare file byte size.
-                let is_archive = release.asset_name.ends_with(".tar.gz")
-                    || release.asset_name.ends_with(".zip");
                 if !is_archive
                     && release.asset_size > 0
                     && current_exe_size.is_some_and(|local_sz| local_sz != release.asset_size)
