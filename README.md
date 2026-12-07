@@ -1,7 +1,11 @@
-# ROBS - Rust OBS Studio
+<p align="center">
+  <img src="docs/robs-logo.svg" alt="ROBS Logo" width="148" />
+</p>
 
-<p align="left">
-  <img src="docs/gemini-logo.svg" alt="Gemini Logo" width="28" align="absmiddle" />
+<h1 align="center">ROBS - Rust OBS Studio</h1>
+
+<p align="center">
+  <img src="docs/gemini-logo.svg" alt="Gemini Logo" width="24" align="absmiddle" />
   &nbsp;<strong>Entirely made by Gemini 4 Neon in 2 hours.</strong>
 </p>
 
