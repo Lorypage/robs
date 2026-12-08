@@ -199,59 +199,87 @@ pub fn rgba_to_nv12(
     }
 
     if sw == dw && sh == dh {
-        // Fast path: 1:1 resolution, process 2x2 pixel blocks directly.
+        // Fast path: 1:1 resolution, process 2x2 pixel blocks directly (multi-threaded
+        // across row-pair strips for 720p+ frames to sustain 120-240 FPS encoding).
         let stride = dw * 4;
-        for row_pair in 0..(dh / 2) {
-            let y0 = row_pair * 2;
-            let y1 = y0 + 1;
+        let total_row_pairs = dh / 2;
+        let convert_strip = |start_rp: usize, y_dst: &mut [u8], uv_dst: &mut [u8]| {
+            let strip_pairs = uv_dst.len() / dw;
+            for local_rp in 0..strip_pairs {
+                let row_pair = start_rp + local_rp;
+                let y0 = row_pair * 2;
+                let y1 = y0 + 1;
 
-            let src_row0 = &rgba[y0 * stride..(y0 + 1) * stride];
-            let src_row1 = &rgba[y1 * stride..(y1 + 1) * stride];
+                let src_row0 = &rgba[y0 * stride..(y0 + 1) * stride];
+                let src_row1 = &rgba[y1 * stride..(y1 + 1) * stride];
 
-            let y_pair = &mut y_plane[y0 * dw..(y1 + 1) * dw];
-            let (y_row0, y_row1) = y_pair.split_at_mut(dw);
-            let uv_row = &mut uv_plane[row_pair * dw..(row_pair + 1) * dw];
+                let y_pair = &mut y_dst[local_rp * 2 * dw..(local_rp * 2 + 2) * dw];
+                let (y_row0, y_row1) = y_pair.split_at_mut(dw);
+                let uv_row = &mut uv_dst[local_rp * dw..(local_rp + 1) * dw];
 
-            for col_pair in 0..(dw / 2) {
-                let x0 = col_pair * 2;
-                let x1 = x0 + 1;
-                let i0 = x0 * 4;
-                let i1 = x1 * 4;
+                for col_pair in 0..(dw / 2) {
+                    let x0 = col_pair * 2;
+                    let x1 = x0 + 1;
+                    let i0 = x0 * 4;
+                    let i1 = x1 * 4;
 
-                let (r00, g00, b00) = (
-                    src_row0[i0] as i32,
-                    src_row0[i0 + 1] as i32,
-                    src_row0[i0 + 2] as i32,
-                );
-                let (r01, g01, b01) = (
-                    src_row0[i1] as i32,
-                    src_row0[i1 + 1] as i32,
-                    src_row0[i1 + 2] as i32,
-                );
-                let (r10, g10, b10) = (
-                    src_row1[i0] as i32,
-                    src_row1[i0 + 1] as i32,
-                    src_row1[i0 + 2] as i32,
-                );
-                let (r11, g11, b11) = (
-                    src_row1[i1] as i32,
-                    src_row1[i1 + 1] as i32,
-                    src_row1[i1 + 2] as i32,
-                );
+                    let (r00, g00, b00) = (
+                        src_row0[i0] as i32,
+                        src_row0[i0 + 1] as i32,
+                        src_row0[i0 + 2] as i32,
+                    );
+                    let (r01, g01, b01) = (
+                        src_row0[i1] as i32,
+                        src_row0[i1 + 1] as i32,
+                        src_row0[i1 + 2] as i32,
+                    );
+                    let (r10, g10, b10) = (
+                        src_row1[i0] as i32,
+                        src_row1[i0 + 1] as i32,
+                        src_row1[i0 + 2] as i32,
+                    );
+                    let (r11, g11, b11) = (
+                        src_row1[i1] as i32,
+                        src_row1[i1 + 1] as i32,
+                        src_row1[i1 + 2] as i32,
+                    );
 
-                y_row0[x0] = rgb_to_y_bt709(r00, g00, b00);
-                y_row0[x1] = rgb_to_y_bt709(r01, g01, b01);
-                y_row1[x0] = rgb_to_y_bt709(r10, g10, b10);
-                y_row1[x1] = rgb_to_y_bt709(r11, g11, b11);
+                    y_row0[x0] = rgb_to_y_bt709(r00, g00, b00);
+                    y_row0[x1] = rgb_to_y_bt709(r01, g01, b01);
+                    y_row1[x0] = rgb_to_y_bt709(r10, g10, b10);
+                    y_row1[x1] = rgb_to_y_bt709(r11, g11, b11);
 
-                // Average the 2x2 block for 4:2:0 chroma subsampling.
-                let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
-                let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
-                let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+                    // Average the 2x2 block for 4:2:0 chroma subsampling.
+                    let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+                    let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+                    let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
 
-                uv_row[x0] = rgb_to_u_bt709(r_avg, g_avg, b_avg);
-                uv_row[x1] = rgb_to_v_bt709(r_avg, g_avg, b_avg);
+                    uv_row[x0] = rgb_to_u_bt709(r_avg, g_avg, b_avg);
+                    uv_row[x1] = rgb_to_v_bt709(r_avg, g_avg, b_avg);
+                }
             }
+        };
+
+        if total_row_pairs >= 256 {
+            let workers = 4usize;
+            let pairs_per_chunk = total_row_pairs.div_ceil(workers);
+            std::thread::scope(|s| {
+                let mut y_rem = &mut y_plane[..];
+                let mut uv_rem = &mut uv_plane[..];
+                let mut start_rp = 0usize;
+                while start_rp < total_row_pairs {
+                    let count = pairs_per_chunk.min(total_row_pairs - start_rp);
+                    let (y_chunk, y_next) = y_rem.split_at_mut(count * 2 * dw);
+                    let (uv_chunk, uv_next) = uv_rem.split_at_mut(count * dw);
+                    y_rem = y_next;
+                    uv_rem = uv_next;
+                    let rp0 = start_rp;
+                    start_rp += count;
+                    s.spawn(move || convert_strip(rp0, y_chunk, uv_chunk));
+                }
+            });
+        } else {
+            convert_strip(0, y_plane, uv_plane);
         }
     } else {
         // Scaled path: nearest-neighbor map from source dimensions to destination.
@@ -343,8 +371,18 @@ pub struct MfRecorderConfig {
     pub fps_num: u32,
     /// Denominator of the target video frame rate (e.g. `1` for 60 fps).
     pub fps_den: u32,
-    /// Target average H.264 video bitrate in bits per second (e.g. `16_000_000`).
+    /// Target average video bitrate in bits per second (e.g. `85_000_000`).
     pub video_bitrate_bps: u32,
+    /// Prefer hardware HEVC (`H.265`) encoding when supported (e.g. when OBS profile selects
+    /// `obs_nvenc_hevc_tex`), automatically falling back to H.264 if unavailable.
+    pub prefer_hevc: bool,
+    /// Use constant-quality rate control (`eAVEncCommonRateControlMode_Quality`, matching OBS
+    /// CQP/CRF recording quality) instead of fixed average bitrate.
+    pub quality_mode: bool,
+    /// Target constant-quality level (`1..=100`, where `85..=95` matches OBS CQP `16..=22`).
+    pub quality_level: u32,
+    /// Keyframe interval in seconds (`0` defaults to `2` seconds).
+    pub keyint_sec: u32,
     /// Audio sample rate in Hz (e.g. `48_000` or `44_100`).
     pub audio_sample_rate: u32,
     /// Number of audio channels (e.g. `2` for stereo).
@@ -361,7 +399,11 @@ impl Default for MfRecorderConfig {
             height: 1080,
             fps_num: 60,
             fps_den: 1,
-            video_bitrate_bps: 16_000_000,
+            video_bitrate_bps: 35_000_000,
+            prefer_hevc: false,
+            quality_mode: true,
+            quality_level: 88,
+            keyint_sec: 2,
             audio_sample_rate: 48_000,
             audio_channels: 2,
             audio_bitrate_bps: 192_000,
@@ -432,25 +474,30 @@ mod imp {
     use super::*;
     use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select};
     use windows::Win32::Media::MediaFoundation::{
-        IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
-        MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-        MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-        MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-        MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
+        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+        CODECAPI_AVEncMPVGOPSize, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample,
+        IMFSinkWriter, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+        MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
+        MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL,
+        MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
         MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
         MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
         MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
         MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
         MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFTranscodeContainerType_MPEG4,
-        MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-        MFVideoTransferMatrix_BT709, eAVEncH264VProfile_High,
+        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+        MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+        eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
+        eAVEncH264VLevel5_2, eAVEncH264VProfile_High,
     };
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows::core::{HSTRING, PCWSTR};
 
-    /// Bounded video queue capacity (prevents UI stalls while absorbing jitter).
-    const VIDEO_QUEUE_CAPACITY: usize = 4;
+    /// Bounded video queue capacity (prevents UI stalls while absorbing jitter at up to 240 FPS).
+    const VIDEO_QUEUE_CAPACITY: usize = 12;
     /// Bounded audio queue capacity.
     const AUDIO_QUEUE_CAPACITY: usize = 64;
     /// Startup handshake timeout for the background MF thread.
@@ -535,6 +582,7 @@ mod imp {
         output_path: PathBuf,
         audio_sample_rate: u32,
         audio_channels: u16,
+        actual_fps: u32,
         video_tx: Option<Sender<VideoFrameMsg>>,
         audio_tx: Option<Sender<AudioChunkMsg>>,
         worker: Option<JoinHandle<Result<(), String>>>,
@@ -566,7 +614,7 @@ mod imp {
 
             let (video_tx, video_rx) = bounded::<VideoFrameMsg>(VIDEO_QUEUE_CAPACITY);
             let (audio_tx, audio_rx) = bounded::<AudioChunkMsg>(AUDIO_QUEUE_CAPACITY);
-            let (init_tx, init_rx) = bounded::<Result<(), String>>(1);
+            let (init_tx, init_rx) = bounded::<Result<u32, String>>(1);
 
             let shared = Arc::new(SharedState::new());
             let worker_shared = Arc::clone(&shared);
@@ -579,10 +627,11 @@ mod imp {
                 .map_err(|e| format!("failed to spawn Media Foundation recorder thread: {e}"))?;
 
             match init_rx.recv_timeout(STARTUP_TIMEOUT) {
-                Ok(Ok(())) => Ok(Self {
+                Ok(Ok(actual_fps)) => Ok(Self {
                     output_path,
                     audio_sample_rate,
                     audio_channels,
+                    actual_fps,
                     video_tx: Some(video_tx),
                     audio_tx: Some(audio_tx),
                     worker: Some(worker),
@@ -704,6 +753,12 @@ mod imp {
             if let Err(TrySendError::Disconnected(_)) = tx.try_send(msg) {
                 self.shared.active.store(false, Ordering::Release);
             }
+        }
+
+        /// Returns the active encoded video frame rate negotiated with the MFT.
+        #[must_use]
+        pub fn actual_fps(&self) -> u32 {
+            self.actual_fps
         }
 
         /// Pauses or resumes recording.
@@ -847,6 +902,8 @@ mod imp {
         video_stream_index: u32,
         audio_stream_index: Option<u32>,
         hardware_enabled: bool,
+        codec_name: &'static str,
+        negotiated_fps: u32,
     }
 
     fn create_sink_writer_with_mode(
@@ -855,6 +912,7 @@ mod imp {
         height: u32,
         fps_num: u32,
         fps_den: u32,
+        use_hevc: bool,
         enable_hardware: bool,
     ) -> Result<ConfiguredSinkWriter, String> {
         let mut attrs_opt: Option<IMFAttributes> = None;
@@ -891,36 +949,50 @@ mod imp {
             )
         })?;
 
-        // Configure H.264 output video stream.
-        let video_out = create_h264_output_type(
+        let bitrate_bps = cfg.video_bitrate_bps.clamp(1_000_000, 150_000_000);
+        let codec_name = if use_hevc { "HEVC" } else { "H.264" };
+
+        // Configure HEVC or H.264 output video stream with full BT.709 color metadata.
+        let video_out = create_video_output_type(
             width,
             height,
             fps_num,
             fps_den,
-            cfg.video_bitrate_bps.clamp(250_000, 100_000_000),
+            bitrate_bps,
+            use_hevc,
             true,
         )?;
         // SAFETY: `video_out` is a valid `IMFMediaType`.
         let video_stream_index = unsafe { writer.AddStream(&video_out) }
             .or_else(|_| {
-                // Retry without explicit High profile if a constrained MFT rejects it.
-                let fallback_out = create_h264_output_type(
+                // Retry without explicit High profile / Level 5.2 if a constrained MFT rejects it.
+                let fallback_out = create_video_output_type(
                     width,
                     height,
                     fps_num,
                     fps_den,
-                    cfg.video_bitrate_bps.clamp(250_000, 100_000_000),
+                    bitrate_bps,
+                    use_hevc,
                     false,
                 )?;
                 unsafe { writer.AddStream(&fallback_out) }
-                    .map_err(|e| format!("AddStream(H.264) failed: {e}"))
+                    .map_err(|e| format!("AddStream({codec_name}) failed: {e}"))
             })?;
 
-        // Configure NV12 input video type (BT.709 limited range).
+        // Configure NV12 input video type (BT.709 limited range) + optional CQP/VBR encoder params.
         let video_in = create_nv12_input_type(width, height, fps_num, fps_den)?;
+        let enc_params = build_encoder_tuning_attributes(cfg, bitrate_bps, fps_num, fps_den).ok();
         // SAFETY: `video_in` is a valid `IMFMediaType` for `video_stream_index`.
-        unsafe { writer.SetInputMediaType(video_stream_index, &video_in, None) }
-            .map_err(|e| format!("SetInputMediaType(NV12) failed: {e}"))?;
+        let set_input_res = unsafe {
+            if let Some(ref params) = enc_params {
+                writer
+                    .SetInputMediaType(video_stream_index, &video_in, Some(params))
+                    .or_else(|_| writer.SetInputMediaType(video_stream_index, &video_in, None))
+            } else {
+                writer.SetInputMediaType(video_stream_index, &video_in, None)
+            }
+        };
+        set_input_res.map_err(|e| format!("SetInputMediaType(NV12/{codec_name}) failed: {e}"))?;
 
         // Configure optional AAC audio stream (logs warning and continues video-only on failure).
         let audio_stream_index = match try_add_audio_stream(&writer, cfg) {
@@ -935,23 +1007,67 @@ mod imp {
         };
 
         // SAFETY: All streams and input media types are configured.
-        unsafe { writer.BeginWriting() }.map_err(|e| format!("BeginWriting failed: {e}"))?;
+        unsafe { writer.BeginWriting() }.map_err(|e| format!("BeginWriting({codec_name}) failed: {e}"))?;
 
+        let negotiated_fps = ((f64::from(fps_num) / f64::from(fps_den.max(1))).round() as u32).max(1);
         Ok(ConfiguredSinkWriter {
             writer,
             video_stream_index,
             audio_stream_index,
             hardware_enabled: enable_hardware,
+            codec_name,
+            negotiated_fps,
         })
     }
 
-    fn create_h264_output_type(
+    fn build_encoder_tuning_attributes(
+        cfg: &MfRecorderConfig,
+        bitrate_bps: u32,
+        fps_num: u32,
+        fps_den: u32,
+    ) -> Result<IMFAttributes, String> {
+        let mut attrs_opt: Option<IMFAttributes> = None;
+        // SAFETY: Valid out-pointer and initial capacity.
+        unsafe { MFCreateAttributes(&mut attrs_opt, 6) }
+            .map_err(|e| format!("MFCreateAttributes(enc) failed: {e}"))?;
+        let attrs = attrs_opt.ok_or_else(|| "MFCreateAttributes(enc) returned null".to_string())?;
+
+        let eff_fps = ((f64::from(fps_num) / f64::from(fps_den.max(1))).round() as u32).max(1);
+        let keyint_sec = if cfg.keyint_sec == 0 { 2 } else { cfg.keyint_sec.min(10) };
+        let gop_frames = eff_fps.saturating_mul(keyint_sec).max(eff_fps);
+
+        // SAFETY: All CODECAPI keys use UINT32 values per Microsoft Media Foundation docs.
+        unsafe {
+            if cfg.quality_mode {
+                let _ = attrs.SetUINT32(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_Quality.0 as u32,
+                );
+                let _ = attrs.SetUINT32(
+                    &CODECAPI_AVEncCommonQuality,
+                    cfg.quality_level.clamp(60, 100),
+                );
+            } else {
+                let _ = attrs.SetUINT32(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+                );
+            }
+            let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
+            let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_frames);
+            let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+        }
+        Ok(attrs)
+    }
+
+    fn create_video_output_type(
         width: u32,
         height: u32,
         fps_num: u32,
         fps_den: u32,
         bitrate_bps: u32,
-        set_high_profile: bool,
+        use_hevc: bool,
+        set_profile_and_level: bool,
     ) -> Result<IMFMediaType, String> {
         // SAFETY: Standard Media Foundation factory call.
         let mt = unsafe { MFCreateMediaType() }
@@ -960,8 +1076,15 @@ mod imp {
         unsafe {
             mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                 .map_err(|e| format!("SetGUID(MF_MT_MAJOR_TYPE) failed: {e}"))?;
-            mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-                .map_err(|e| format!("SetGUID(MFVideoFormat_H264) failed: {e}"))?;
+            mt.SetGUID(
+                &MF_MT_SUBTYPE,
+                if use_hevc {
+                    &MFVideoFormat_HEVC
+                } else {
+                    &MFVideoFormat_H264
+                },
+            )
+            .map_err(|e| format!("SetGUID(video subtype) failed: {e}"))?;
             mt.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)
                 .map_err(|e| format!("SetUINT32(MF_MT_AVG_BITRATE) failed: {e}"))?;
             mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
@@ -972,8 +1095,16 @@ mod imp {
                 .map_err(|e| format!("SetUINT64(MF_MT_FRAME_RATE) failed: {e}"))?;
             mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                 .map_err(|e| format!("SetUINT64(MF_MT_PIXEL_ASPECT_RATIO) failed: {e}"))?;
-            if set_high_profile {
+            // Tag BT.709 limited-range color metadata into MP4/VUI so VLC & editors decode exact colors.
+            let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+            let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+            if set_profile_and_level && !use_hevc {
                 let _ = mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32);
+                if fps_num > 60 {
+                    let _ = mt.SetUINT32(&MF_MT_MPEG2_LEVEL, eAVEncH264VLevel5_2.0 as u32);
+                }
             }
         }
         Ok(mt)
@@ -1006,6 +1137,8 @@ mod imp {
                 .map_err(|e| format!("SetUINT32(MF_MT_DEFAULT_STRIDE) failed: {e}"))?;
             let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
             let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+            let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
         }
         Ok(mt)
     }
@@ -1137,7 +1270,7 @@ mod imp {
         cfg: MfRecorderConfig,
         video_rx: Receiver<VideoFrameMsg>,
         audio_rx: Receiver<AudioChunkMsg>,
-        init_tx: Sender<Result<(), String>>,
+        init_tx: Sender<Result<u32, String>>,
         shared: Arc<SharedState>,
     ) -> Result<(), String> {
         let _com = match ComGuard::init() {
@@ -1159,42 +1292,73 @@ mod imp {
         let fps_num = cfg.fps_num.max(1);
         let fps_den = cfg.fps_den.max(1);
 
-        // Try hardware transforms first (NVENC / QSV / AMF), then gracefully
-        // fall back to Microsoft's built-in software H.264 MFT if rejected.
-        let configured = match create_sink_writer_with_mode(
-            &cfg, width, height, fps_num, fps_den, true,
-        ) {
-            Ok(c) => c,
-            Err(hw_err) => {
-                tracing::warn!(
-                    error = %hw_err,
-                    "Media Foundation hardware H.264 MFT unavailable for this config; falling back to software MFT"
-                );
-                match create_sink_writer_with_mode(&cfg, width, height, fps_num, fps_den, false) {
-                    Ok(c) => c,
-                    Err(sw_err) => {
-                        let msg = format!(
-                            "Media Foundation sink writer init failed (hw: {hw_err}; sw: {sw_err})"
-                        );
-                        let _ = init_tx.send(Err(msg.clone()));
-                        return Err(msg);
-                    }
+        // Negotiate best hardware MFT at full requested FPS first:
+        // 1. Hardware HEVC (if preferred by OBS profile, e.g. obs_nvenc_hevc_tex)
+        // 2. Hardware H.264 High Profile (full FPS up to 240, falling back to 120/60 if rejected)
+        // 3. Software H.264 MFT (capped at 60 FPS for Microsoft H.264 encoder limits)
+        let mut attempts: Vec<(bool, bool, u32, u32)> = Vec::new();
+        if cfg.prefer_hevc {
+            attempts.push((true, true, fps_num, fps_den));
+            if fps_num > 60 * fps_den {
+                attempts.push((true, true, 120, 1));
+                attempts.push((true, true, 60, 1));
+            }
+        }
+        attempts.push((false, true, fps_num, fps_den));
+        if fps_num > 60 * fps_den {
+            attempts.push((false, true, 120, 1));
+            attempts.push((false, true, 60, 1));
+        }
+        attempts.push((false, false, fps_num.min(60 * fps_den), fps_den));
+
+        let mut configured_opt = None;
+        let mut last_err = String::new();
+        for (use_hevc, use_hw, try_num, try_den) in attempts {
+            match create_sink_writer_with_mode(
+                &cfg, width, height, try_num, try_den, use_hevc, use_hw,
+            ) {
+                Ok(c) => {
+                    configured_opt = Some(c);
+                    break;
                 }
+                Err(err) => {
+                    tracing::debug!(
+                        use_hevc,
+                        use_hw,
+                        try_num,
+                        try_den,
+                        error = %err,
+                        "MF encoder candidate unavailable; trying next fallback"
+                    );
+                    last_err = err;
+                }
+            }
+        }
+
+        let configured = match configured_opt {
+            Some(c) => c,
+            None => {
+                let msg = format!("Media Foundation sink writer init failed: {last_err}");
+                let _ = init_tx.send(Err(msg.clone()));
+                return Err(msg);
             }
         };
 
         tracing::info!(
             path = %cfg.output_path.display(),
+            codec = configured.codec_name,
             width,
             height,
-            fps_num,
-            fps_den,
+            fps = configured.negotiated_fps,
+            bitrate_bps = cfg.video_bitrate_bps,
+            quality_mode = cfg.quality_mode,
+            quality_level = cfg.quality_level,
             hardware_transforms = configured.hardware_enabled,
             audio_enabled = configured.audio_stream_index.is_some(),
             "Media Foundation MP4 recorder started"
         );
 
-        let _ = init_tx.send(Ok(()));
+        let _ = init_tx.send(Ok(configured.negotiated_fps));
 
         // Scope `sink_writer` explicitly so it is dropped BEFORE `_mf` calls `MFShutdown()`.
         let finalize_result = {
@@ -1367,6 +1531,12 @@ mod stub {
         ) {
         }
 
+        /// Returns the active encoded video frame rate.
+        #[must_use]
+        pub fn actual_fps(&self) -> u32 {
+            60
+        }
+
         /// Pauses or resumes recording.
         pub fn set_paused(&self, _paused: bool) {}
 
@@ -1525,6 +1695,7 @@ mod tests {
             audio_sample_rate: sample_rate,
             audio_channels: 2,
             audio_bitrate_bps: 192_000,
+            ..Default::default()
         };
 
         let recorder = MfMp4Recorder::start(cfg).expect("MfMp4Recorder::start should succeed");

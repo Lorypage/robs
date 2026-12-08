@@ -162,6 +162,18 @@ unsafe extern "system" {
     fn PrintWindow(hwnd: *mut c_void, hdc_blt: *mut c_void, n_flags: u32) -> i32;
 }
 
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    /// Queries DWM window attributes such as `DWMWA_EXTENDED_FRAME_BOUNDS` (`9`), which
+    /// matches the exact outer bounds captured by Windows Graphics Capture (`WGC`).
+    fn DwmGetWindowAttribute(
+        hwnd: *mut c_void,
+        dw_attribute: u32,
+        pv_attribute: *mut c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
 // ---------------------------------------------------------------------------
 // RAII Win32 handle guards
 // ---------------------------------------------------------------------------
@@ -473,16 +485,34 @@ fn bgra_to_opaque_rgba8(bgra: &[u8]) -> Vec<u8> {
 /// into tightly packed opaque `RGBA8` (`alpha = 255`).
 ///
 /// Returns an empty vector if `width == 0`, `height == 0`, or `row_pitch < width * 4`.
+#[cfg(test)]
 fn bgra_pitched_to_opaque_rgba8(
     src: &[u8],
     width: u32,
     height: u32,
     row_pitch: usize,
 ) -> Vec<u8> {
+    bgra_pitched_subrect_to_opaque_rgba8(src, 0, 0, width, height, row_pitch)
+}
+
+/// Converts a sub-rectangle `(crop_x, crop_y, width, height)` inside a row-pitched BGRA8
+/// buffer into tightly packed opaque `RGBA8` (`alpha = 255`), avoiding extra copies when
+/// cropping WGC window frames to their client area.
+fn bgra_pitched_subrect_to_opaque_rgba8(
+    src: &[u8],
+    crop_x: u32,
+    crop_y: u32,
+    width: u32,
+    height: u32,
+    row_pitch: usize,
+) -> Vec<u8> {
+    let cx = crop_x as usize;
+    let cy = crop_y as usize;
     let w = width as usize;
     let h = height as usize;
+    let x_offset_bytes = cx.saturating_mul(4);
     let row_bytes = w.saturating_mul(4);
-    if w == 0 || h == 0 || row_pitch < row_bytes {
+    if w == 0 || h == 0 || row_pitch < x_offset_bytes.saturating_add(row_bytes) {
         return Vec::new();
     }
 
@@ -490,7 +520,10 @@ fn bgra_pitched_to_opaque_rgba8(
     let mut rgba = vec![0u8; total_bytes];
 
     for y in 0..h {
-        let src_start = y.saturating_mul(row_pitch);
+        let src_start = cy
+            .saturating_add(y)
+            .saturating_mul(row_pitch)
+            .saturating_add(x_offset_bytes);
         let Some(src_row) = src.get(src_start..src_start + row_bytes) else {
             break;
         };
@@ -505,6 +538,63 @@ fn bgra_pitched_to_opaque_rgba8(
     }
 
     rgba
+}
+
+/// Computes the client-area crop sub-rectangle `(x, y, w, h)` inside a WGC frame of size
+/// `(frame_w, frame_h)` for `hwnd`, removing the Windows title bar and frame border just
+/// like OBS's client-area capture.
+fn wgc_client_area_subrect(
+    hwnd: HWND,
+    frame_w: u32,
+    frame_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+
+    let mut outer = RECT::default();
+    // SAFETY: `outer` is valid stack storage for a `RECT`.
+    let dwm_hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd.0,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut outer as *mut RECT).cast::<c_void>(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if dwm_hr != 0 {
+        // SAFETY: Fallback to `GetWindowRect` when DWM extended bounds are unavailable.
+        if unsafe { GetWindowRect(hwnd, &mut outer) }.is_err() {
+            return None;
+        }
+    }
+
+    let mut client = RECT::default();
+    // SAFETY: `client` is valid stack storage.
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+        return None;
+    }
+    let client_w = client.right.saturating_sub(client.left);
+    let client_h = client.bottom.saturating_sub(client.top);
+    if client_w <= 0 || client_h <= 0 {
+        return None;
+    }
+
+    let mut client_origin = POINT { x: 0, y: 0 };
+    // SAFETY: `client_origin` is valid stack storage.
+    if !unsafe { ClientToScreen(hwnd, &mut client_origin) }.as_bool() {
+        return None;
+    }
+
+    let left = (client_origin.x - outer.left).max(0) as u32;
+    let top = (client_origin.y - outer.top).max(0) as u32;
+    if left >= frame_w || top >= frame_h {
+        return None;
+    }
+    let cw = (client_w as u32).min(frame_w - left);
+    let ch = (client_h as u32).min(frame_h - top);
+    if cw == 0 || ch == 0 {
+        return None;
+    }
+    Some((left, top, cw, ch))
 }
 
 /// Queries the global pointer cursor and optionally composites it into `dst_dc`.
@@ -1600,7 +1690,10 @@ impl WgcWindowCapture {
 
     /// Non-blocking poll for the newest captured frame, returning `(width, height, rgba8)`
     /// when a fresh frame has been presented, or `None` immediately if no new frame is ready.
-    fn try_grab_rgba(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+    ///
+    /// When `crop_client_area` is `true`, crops out the Windows title bar and frame border
+    /// so game/client captures match OBS 1:1.
+    fn try_grab_rgba(&mut self, crop_client_area: bool) -> Option<(u32, u32, Vec<u8>)> {
         ensure_thread_com_mta();
 
         let mut latest_frame = self.frame_pool.TryGetNextFrame().ok()?;
@@ -1616,7 +1709,7 @@ impl WgcWindowCapture {
             }
         }
 
-        let result = self.readback_frame(&latest_frame);
+        let result = self.readback_frame(&latest_frame, crop_client_area);
         let _ = latest_frame.Close();
         result
     }
@@ -1625,6 +1718,7 @@ impl WgcWindowCapture {
     fn readback_frame(
         &mut self,
         frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
+        crop_client_area: bool,
     ) -> Option<(u32, u32, Vec<u8>)> {
         let content_size = frame.ContentSize().ok()?;
         if content_size.Width <= 0 || content_size.Height <= 0 {
@@ -1744,12 +1838,21 @@ impl WgcWindowCapture {
         // SAFETY: `mapped.pData` remains mapped and readable for `slice_len` bytes while
         // `_unmap_guard` is alive.
         let src_bytes = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), slice_len) };
-        let rgba = bgra_pitched_to_opaque_rgba8(src_bytes, out_w, out_h, row_pitch);
-        if rgba.len() != (out_w as usize) * (out_h as usize) * 4 {
+
+        let (crop_x, crop_y, final_w, final_h) = if crop_client_area {
+            wgc_client_area_subrect(self.hwnd, out_w, out_h).unwrap_or((0, 0, out_w, out_h))
+        } else {
+            (0, 0, out_w, out_h)
+        };
+
+        let rgba = bgra_pitched_subrect_to_opaque_rgba8(
+            src_bytes, crop_x, crop_y, final_w, final_h, row_pitch,
+        );
+        if rgba.len() != (final_w as usize) * (final_h as usize) * 4 {
             return None;
         }
 
-        Some((out_w, out_h, rgba))
+        Some((final_w, final_h, rgba))
     }
 }
 
@@ -2052,7 +2155,7 @@ impl VideoCaptureSession for WinWindowSession {
 
         if let Some(wgc) = self.wgc.as_mut() {
             self.status = CaptureStatus::Active;
-            if let Some((width, height, data)) = wgc.try_grab_rgba() {
+            if let Some((width, height, data)) = wgc.try_grab_rgba(self.client_area) {
                 let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
                 return Ok(Some(CapturedVideoFrame {
                     timestamp_ns,
@@ -3170,7 +3273,7 @@ mod tests {
 
         // Poll a few times without blocking; if a frame arrives validate RGBA8 invariants.
         for _ in 0..5 {
-            if let Some((w, h, rgba)) = wgc.try_grab_rgba() {
+            if let Some((w, h, rgba)) = wgc.try_grab_rgba(true) {
                 assert!(w > 0 && h > 0);
                 assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
                 assert_eq!(rgba[3], 255);

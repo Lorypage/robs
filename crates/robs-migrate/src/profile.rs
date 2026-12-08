@@ -1690,6 +1690,7 @@ fn import_encoder_json(
         if let Some(br) = value.get("bitrate").and_then(serde_json::Value::as_u64) {
             if br > 0 && br <= u64::from(u32::MAX) {
                 profile.simple_output.video_bitrate_kbps = br as u32;
+                profile.advanced_output.bitrate_kbps = br as u32;
             }
         }
     }
@@ -1702,6 +1703,68 @@ fn import_encoder_json(
             .filter(|s| !s.is_empty())
         {
             profile.simple_output.encoder_preset = preset.to_owned();
+            profile.advanced_output.preset = preset.to_owned();
+        }
+    }
+
+    // Populate Advanced Recording encoder settings when reading `recordEncoder.json`
+    // (or Advanced Streaming fields when reading `streamEncoder.json`).
+    if label == "recordEncoder.json" {
+        if let Some(rc) = value
+            .get("rate_control")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            profile.advanced_output.rec_rate_control = rc.to_owned();
+        }
+        if let Some(cq) = value
+            .get("cqp")
+            .or_else(|| value.get("crf"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            if cq > 0 && cq <= 51 {
+                profile.advanced_output.rec_cq_level = cq as u32;
+            }
+        }
+        if let Some(br) = value.get("bitrate").and_then(serde_json::Value::as_u64) {
+            if br > 0 && br <= u64::from(u32::MAX) {
+                profile.advanced_output.rec_bitrate_kbps = br as u32;
+            }
+        }
+        if let Some(preset) = value
+            .get("preset2")
+            .or_else(|| value.get("preset"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            profile.advanced_output.rec_preset = preset.to_owned();
+        }
+        if let Some(prof) = value
+            .get("profile")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            profile.advanced_output.rec_profile = prof.to_owned();
+        }
+        if let Some(keyint) = value.get("keyint_sec").and_then(serde_json::Value::as_u64) {
+            if keyint <= 60 {
+                profile.advanced_output.rec_keyint_sec = keyint as u32;
+            }
+        }
+    } else if label == "streamEncoder.json" {
+        if let Some(rc) = value
+            .get("rate_control")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            profile.advanced_output.rate_control = rc.to_owned();
+        }
+        if let Some(prof) = value
+            .get("profile")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            profile.advanced_output.profile = prof.to_owned();
         }
     }
 }

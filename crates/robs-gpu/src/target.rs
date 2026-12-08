@@ -1,7 +1,12 @@
 //! Offscreen render targets and double-buffered CPU readback staging rings.
 
+use std::collections::VecDeque;
 use std::fmt;
-use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU8, Ordering},
+    mpsc,
+};
 
 use crate::context::GpuContext;
 use crate::error::{GpuError, GpuResult};
@@ -57,6 +62,7 @@ fn strip_row_padding(
 pub struct RenderTarget {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    unorm_view: wgpu::TextureView,
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
@@ -91,11 +97,13 @@ impl RenderTarget {
             return Err(GpuError::InvalidDimensions(width, height));
         }
 
-        let (texture, view) = Self::create_texture_and_view(device, width, height, format, label);
+        let (texture, view, unorm_view) =
+            Self::create_texture_and_view(device, width, height, format, label);
 
         Ok(Self {
             texture,
             view,
+            unorm_view,
             width,
             height,
             format,
@@ -109,7 +117,15 @@ impl RenderTarget {
         height: u32,
         format: wgpu::TextureFormat,
         label: &str,
-    ) -> (wgpu::Texture, wgpu::TextureView) {
+    ) -> (wgpu::Texture, wgpu::TextureView, wgpu::TextureView) {
+        let unorm_format = format.remove_srgb_suffix();
+        let alt_formats = [unorm_format];
+        let view_formats: &[wgpu::TextureFormat] = if unorm_format != format {
+            &alt_formats
+        } else {
+            &[]
+        };
+
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {
@@ -125,10 +141,14 @@ impl RenderTarget {
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+            view_formats,
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        (texture, view)
+        let unorm_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(unorm_format),
+            ..wgpu::TextureViewDescriptor::default()
+        });
+        (texture, view, unorm_view)
     }
 
     /// Resizes the render target if either dimension changed.
@@ -147,10 +167,11 @@ impl RenderTarget {
             return Ok(false);
         }
 
-        let (texture, view) =
+        let (texture, view, unorm_view) =
             Self::create_texture_and_view(device, width, height, self.format, &self.label);
         self.texture = texture;
         self.view = view;
+        self.unorm_view = unorm_view;
         self.width = width;
         self.height = height;
         Ok(true)
@@ -190,6 +211,17 @@ impl RenderTarget {
     #[must_use]
     pub fn view(&self) -> &wgpu::TextureView {
         &self.view
+    }
+
+    /// Returns a non-sRGB (`*Unorm`) [`wgpu::TextureView`] reinterpreting the exact same
+    /// backing texture without hardware sRGB-to-linear decode on sample.
+    ///
+    /// UI renderers such as `egui_wgpu` expect raw sRGB-encoded `Rgba8Unorm` textures and
+    /// apply gamma conversion in their own fragment shader; sampling this view prevents
+    /// double-gamma darkening and oversaturation in the Studio preview.
+    #[must_use]
+    pub fn unorm_view(&self) -> &wgpu::TextureView {
+        &self.unorm_view
     }
 
     /// Uploads tightly packed 8-bit RGBA pixel data (`width * height * 4` bytes) into this texture.
@@ -433,6 +465,183 @@ impl ReadbackRing {
         buffer.unmap();
 
         Ok(packed)
+    }
+}
+
+/// Non-blocking multi-buffered GPU-to-CPU staging ring for high-FPS recording readbacks.
+///
+/// Reuses 3 persistent `MAP_READ | COPY_DST` buffers and uses `wgpu::PollType::Poll` so the
+/// UI and compositor thread never block waiting for PCIe transfers, sustaining up to 240 FPS
+/// recording without stalling game capture or Studio preview rendering.
+pub struct AsyncReadbackRing {
+    slots: Vec<AsyncReadbackSlot>,
+    in_flight: VecDeque<usize>,
+    width: u32,
+    height: u32,
+    unpadded_bytes_per_row: u32,
+    padded_bytes_per_row: u32,
+}
+
+struct AsyncReadbackSlot {
+    buffer: wgpu::Buffer,
+    state: Arc<AtomicU8>,
+}
+
+const SLOT_IDLE: u8 = 0;
+const SLOT_PENDING: u8 = 1;
+const SLOT_READY: u8 = 2;
+const SLOT_FAILED: u8 = 3;
+
+impl fmt::Debug for AsyncReadbackRing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncReadbackRing")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("slots", &self.slots.len())
+            .field("in_flight", &self.in_flight.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsyncReadbackRing {
+    /// Allocates a 3-slot persistent non-blocking readback ring for `width`x`height` RGBA8 textures.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::InvalidDimensions`] if `width == 0`, `height == 0`, or stride overflows.
+    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> GpuResult<Self> {
+        if width == 0 || height == 0 {
+            return Err(GpuError::InvalidDimensions(width, height));
+        }
+        let unpadded_bytes_per_row = width
+            .checked_mul(4)
+            .ok_or(GpuError::InvalidDimensions(width, height))?;
+        let padded_bytes_per_row = align_bytes_per_row(unpadded_bytes_per_row)
+            .ok_or(GpuError::InvalidDimensions(width, height))?;
+        let buffer_size = u64::from(padded_bytes_per_row) * u64::from(height);
+
+        const NUM_SLOTS: usize = 3;
+        let mut slots = Vec::with_capacity(NUM_SLOTS);
+        for i in 0..NUM_SLOTS {
+            let label = format!("robs-gpu-async-readback-{i}");
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&label),
+                size: buffer_size,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            slots.push(AsyncReadbackSlot {
+                buffer,
+                state: Arc::new(AtomicU8::new(SLOT_IDLE)),
+            });
+        }
+
+        Ok(Self {
+            slots,
+            in_flight: VecDeque::with_capacity(NUM_SLOTS),
+            width,
+            height,
+            unpadded_bytes_per_row,
+            padded_bytes_per_row,
+        })
+    }
+
+    /// Returns the configured `(width, height)` in pixels.
+    #[must_use]
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Drains all completed frames in FIFO submission order without blocking the GPU.
+    pub fn try_drain_ready(&mut self, device: &wgpu::Device) -> Vec<Vec<u8>> {
+        let _ = device.poll(wgpu::PollType::Poll);
+        let mut out = Vec::new();
+
+        while let Some(&slot_idx) = self.in_flight.front() {
+            let st = self.slots[slot_idx].state.load(Ordering::Acquire);
+            match st {
+                SLOT_READY => {
+                    self.in_flight.pop_front();
+                    let slot = &self.slots[slot_idx];
+                    if let Ok(mapped) = slot.buffer.slice(..).get_mapped_range() {
+                        let packed = strip_row_padding(
+                            &mapped,
+                            self.unpadded_bytes_per_row as usize,
+                            self.padded_bytes_per_row as usize,
+                            self.height as usize,
+                        );
+                        out.push(packed);
+                    }
+                    slot.buffer.unmap();
+                    slot.state.store(SLOT_IDLE, Ordering::Release);
+                }
+                SLOT_FAILED => {
+                    self.in_flight.pop_front();
+                    self.slots[slot_idx].state.store(SLOT_IDLE, Ordering::Release);
+                }
+                _ => break,
+            }
+        }
+
+        out
+    }
+
+    /// Enqueues an asynchronous GPU texture copy into an idle staging slot without waiting.
+    ///
+    /// Returns `true` if a free slot was available and the copy was submitted, or `false` if
+    /// all staging slots are currently in flight.
+    pub fn try_enqueue(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+    ) -> bool {
+        let Some(slot_idx) = self
+            .slots
+            .iter()
+            .position(|s| s.state.load(Ordering::Acquire) == SLOT_IDLE)
+        else {
+            return false;
+        };
+
+        let slot = &self.slots[slot_idx];
+        slot.state.store(SLOT_PENDING, Ordering::Release);
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("robs-gpu-async-readback-copy"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &slot.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.padded_bytes_per_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let state_flag = Arc::clone(&slot.state);
+        slot.buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            state_flag.store(
+                if res.is_ok() { SLOT_READY } else { SLOT_FAILED },
+                Ordering::Release,
+            );
+        });
+        self.in_flight.push_back(slot_idx);
+        true
     }
 }
 

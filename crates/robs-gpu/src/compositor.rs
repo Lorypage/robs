@@ -36,7 +36,7 @@ use crate::blend::{REPLACE_BLEND, blend_state_for_mode};
 use crate::context::GpuContext;
 use crate::error::{GpuError, GpuResult};
 use crate::filters::{VideoFilterParams, VideoFilterPipeline};
-use crate::target::{DEFAULT_TARGET_FORMAT, RenderTarget, readback_texture_rgba8};
+use crate::target::{AsyncReadbackRing, DEFAULT_TARGET_FORMAT, RenderTarget, readback_texture_rgba8};
 use crate::transitions::{TransitionParams, TransitionPipeline};
 
 /// Embedded WGSL source for textured and solid-color quad compositing.
@@ -150,6 +150,7 @@ pub struct SceneCompositor {
     scratch_a: RenderTarget,
     scratch_b: RenderTarget,
     output_target: RenderTarget,
+    async_readback: Option<AsyncReadbackRing>,
 }
 
 impl fmt::Debug for SceneCompositor {
@@ -270,6 +271,7 @@ impl SceneCompositor {
             scratch_a,
             scratch_b,
             output_target,
+            async_readback: None,
         })
     }
 
@@ -534,6 +536,7 @@ impl SceneCompositor {
 
         self.base_size = (base_width, base_height);
         self.output_size = (output_width, output_height);
+        self.async_readback = None;
         Ok(())
     }
 
@@ -1426,6 +1429,36 @@ impl SceneCompositor {
             self.output_target.height(),
             bytes,
         ))
+    }
+
+    /// Non-blocking persistent-ring readback of the scaled Output target for high-FPS recording.
+    ///
+    /// Drains any previously submitted GPU copies that have finished transferring to CPU memory
+    /// and optionally enqueues a copy of the current output frame without ever stalling the
+    /// render loop.
+    pub fn poll_async_output_readback(&mut self, enqueue_current: bool) -> Vec<(u32, u32, Vec<u8>)> {
+        let (w, h) = self.output_target.size();
+        let needs_init = self
+            .async_readback
+            .as_ref()
+            .is_none_or(|r| r.size() != (w, h));
+        if needs_init {
+            self.async_readback = AsyncReadbackRing::new(self.ctx.device(), w, h).ok();
+        }
+        let Some(ring) = self.async_readback.as_mut() else {
+            return Vec::new();
+        };
+
+        let ready = ring.try_drain_ready(self.ctx.device());
+        if enqueue_current {
+            let _ = ring.try_enqueue(self.ctx.device(), self.ctx.queue(), self.output_target.texture());
+        }
+        ready.into_iter().map(|bytes| (w, h, bytes)).collect()
+    }
+
+    /// Releases the persistent async readback staging buffers when recording stops.
+    pub fn reset_async_readback(&mut self) {
+        self.async_readback = None;
     }
 }
 

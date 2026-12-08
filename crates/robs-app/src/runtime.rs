@@ -563,12 +563,12 @@ impl StudioRuntime {
                     let mut renderer = render_state.renderer.write();
                     let preview_id = renderer.register_native_texture(
                         &render_state.device,
-                        compositor.preview_target().view(),
+                        compositor.preview_target().unorm_view(),
                         wgpu::FilterMode::Linear,
                     );
                     let program_id = renderer.register_native_texture(
                         &render_state.device,
-                        compositor.program_target().view(),
+                        compositor.program_target().unorm_view(),
                         wgpu::FilterMode::Linear,
                     );
                     (preview_id, program_id)
@@ -844,17 +844,26 @@ impl StudioRuntime {
         if mf_recording_live {
             let mf_period = 1.0 / f64::from(self.mf_video_fps.max(1));
             self.mf_video_accum_sec += f64::from(dt);
-            if self.mf_video_accum_sec >= mf_period {
+            let enqueue_now = if self.mf_video_accum_sec >= mf_period {
                 // Keep accumulator bounded to avoid burst-readback stalls after hiccups.
                 self.mf_video_accum_sec = (self.mf_video_accum_sec - mf_period).min(mf_period);
-                if let (Some(compositor), Some(mf)) = (&self.compositor, &self.mf_recorder) {
-                    if let Ok((w, h, rgba)) = compositor.readback_output_rgba() {
-                        let fps = i128::from(self.mf_video_fps.max(1));
-                        let ts_hns = (i128::from(self.mf_video_frame_idx) * 10_000_000 / fps) as i64;
-                        let dur_hns = (10_000_000 / fps) as i64;
-                        self.mf_video_frame_idx = self.mf_video_frame_idx.saturating_add(1);
-                        mf.try_push_video_rgba(rgba, w, h, ts_hns, dur_hns);
-                    }
+                true
+            } else {
+                false
+            };
+            if let (Some(compositor), Some(mf)) = (&mut self.compositor, &self.mf_recorder) {
+                let completed = compositor.poll_async_output_readback(enqueue_now);
+                let fps = i128::from(self.mf_video_fps.max(1));
+                let dur_hns = (10_000_000 / fps).max(1) as i64;
+                let now_slot = ((self.recording_timer.elapsed().as_nanos() / 100) as i64) / dur_hns;
+                let count = completed.len();
+                for (idx, (w, h, rgba)) in completed.into_iter().enumerate() {
+                    let back_steps = (count - 1 - idx) as i64;
+                    let target_slot = now_slot.saturating_sub(back_steps).max(0) as u64;
+                    let next_slot = target_slot.max(self.mf_video_frame_idx);
+                    self.mf_video_frame_idx = next_slot.saturating_add(1);
+                    let ts_hns = (i128::from(next_slot) * 10_000_000 / fps) as i64;
+                    mf.try_push_video_rgba(rgba, w, h, ts_hns, dur_hns);
                 }
             }
         }
@@ -1516,22 +1525,57 @@ impl StudioRuntime {
             audio_bitrate_kbps,
             sample_rate,
             channels,
+            rec_encoder_name,
+            rec_rate_control,
+            rec_cq_level,
+            rec_keyint_sec,
         ) = {
             let eng = self.engine.read();
             let dir = resolve_recording_dir(&eng.profile, &self.config_dir);
-            let (fmt, pattern, v_kbps, a_kbps) = match eng.profile.output_mode {
+            let (
+                format_str,
+                filename_pattern,
+                v_kbps,
+                a_kbps,
+                rec_encoder_name,
+                rec_rate_control,
+                rec_cq_level,
+                rec_keyint_sec,
+            ) = match eng.profile.output_mode {
                 OutputMode::Simple => (
                     eng.profile.simple_output.recording_format.clone(),
                     eng.profile.advanced_output.filename_formatting.clone(),
-                    eng.profile.simple_output.video_bitrate_kbps.max(2500),
-                    eng.profile.simple_output.audio_bitrate_kbps.max(96),
+                    eng.profile.simple_output.video_bitrate_kbps.max(20_000),
+                    eng.profile.simple_output.audio_bitrate_kbps.max(160),
+                    eng.profile.simple_output.video_encoder.clone(),
+                    "CQP".to_owned(),
+                    18u32,
+                    2u32,
                 ),
-                OutputMode::Advanced => (
-                    eng.profile.advanced_output.record_format.clone(),
-                    eng.profile.advanced_output.filename_formatting.clone(),
-                    eng.profile.advanced_output.rec_bitrate_kbps.max(6000),
-                    eng.profile.advanced_output.track_bitrates[0].max(96),
-                ),
+                OutputMode::Advanced => {
+                    let adv = &eng.profile.advanced_output;
+                    let enc_name = if adv.rec_video_encoder.trim().is_empty()
+                        || adv.rec_video_encoder.eq_ignore_ascii_case("Use stream encoder")
+                    {
+                        adv.video_encoder.clone()
+                    } else {
+                        adv.rec_video_encoder.clone()
+                    };
+                    let base_kbps = adv
+                        .rec_bitrate_kbps
+                        .max(adv.ffmpeg_video_bitrate_kbps)
+                        .max(20_000);
+                    (
+                        adv.record_format.clone(),
+                        adv.filename_formatting.clone(),
+                        base_kbps,
+                        adv.track_bitrates[0].max(160),
+                        enc_name,
+                        adv.rec_rate_control.clone(),
+                        adv.rec_cq_level,
+                        adv.rec_keyint_sec,
+                    )
+                }
             };
             let split_bytes = if eng.profile.output_mode == OutputMode::Advanced {
                 eng.profile
@@ -1551,8 +1595,8 @@ impl StudioRuntime {
             };
             (
                 dir,
-                fmt,
-                pattern,
+                format_str,
+                filename_pattern,
                 split_bytes,
                 split_secs,
                 eng.profile.video.output_width.max(16),
@@ -1563,6 +1607,10 @@ impl StudioRuntime {
                 a_kbps,
                 eng.profile.audio.sample_rate.max(44_100),
                 eng.profile.audio.speakers.channels().min(2) as u16,
+                rec_encoder_name,
+                rec_rate_control,
+                rec_cq_level,
+                rec_keyint_sec,
             )
         };
 
@@ -1593,23 +1641,52 @@ impl StudioRuntime {
 
         let mut started_mf = false;
         if use_mf {
-            let eff_fps = ((f64::from(fps_num) / f64::from(fps_den)).round() as u32).clamp(1, 60);
+            let eff_fps = ((f64::from(fps_num) / f64::from(fps_den)).round() as u32).clamp(1, 240);
+            let enc_lower = rec_encoder_name.to_ascii_lowercase();
+            let prefer_hevc = enc_lower.contains("hevc") || enc_lower.contains("h265");
+            let rc_upper = rec_rate_control.trim().to_ascii_uppercase();
+            let quality_mode = matches!(
+                rc_upper.as_str(),
+                "CQP" | "CRF" | "ICQ" | "LA_ICQ" | "QVBR" | ""
+            );
+            // Map OBS CQP (typically 14..=28, lower = sharper) to Media Foundation quality (60..=98).
+            let cq = rec_cq_level.clamp(10, 35);
+            let quality_level = 108u32.saturating_sub(cq).clamp(72, 96);
+            // Scale target average bitrate smoothly with resolution and frame rate so high-FPS
+            // (120/240 FPS) gameplay stays razor sharp like OBS NVENC CQP (~85 Mbps at 1080p240).
+            let pixel_fps_scale = (f64::from(out_w) * f64::from(out_h) * f64::from(eff_fps))
+                / (1920.0 * 1080.0 * 60.0);
+            let quality_floor_kbps = if quality_mode {
+                (35_000.0 * pixel_fps_scale.max(0.5).powf(0.65)).round() as u32
+            } else {
+                0
+            };
+            let target_bitrate_bps = video_bitrate_kbps
+                .max(quality_floor_kbps)
+                .saturating_mul(1000)
+                .clamp(6_000_000, 150_000_000);
+
             let mf_cfg = MfRecorderConfig {
                 output_path: out_path.clone(),
                 width: out_w,
                 height: out_h,
                 fps_num: eff_fps,
                 fps_den: 1,
-                video_bitrate_bps: video_bitrate_kbps.saturating_mul(1000).clamp(2_000_000, 85_000_000),
+                video_bitrate_bps: target_bitrate_bps,
+                prefer_hevc,
+                quality_mode,
+                quality_level,
+                keyint_sec: rec_keyint_sec,
                 audio_sample_rate: sample_rate,
                 audio_channels: channels.max(1),
                 audio_bitrate_bps: audio_bitrate_kbps.saturating_mul(1000),
             };
             match MfMp4Recorder::start(mf_cfg) {
                 Ok(rec) => {
+                    let actual_fps = rec.actual_fps().max(1);
                     self.mf_recorder = Some(rec);
                     self.mf_output_path = Some(out_path.clone());
-                    self.mf_video_fps = eff_fps;
+                    self.mf_video_fps = actual_fps;
                     self.mf_video_frame_idx = 0;
                     self.mf_video_accum_sec = 0.0;
                     self.mf_audio_sample_idx = 0;
@@ -1664,6 +1741,9 @@ impl StudioRuntime {
     /// Returns an error string if no recording is active or finalizing the container fails.
     pub fn stop_recording(&mut self) -> Result<String, String> {
         if let Some(mf) = self.mf_recorder.take() {
+            if let Some(compositor) = &mut self.compositor {
+                compositor.reset_async_readback();
+            }
             let stats_before = mf.stats();
             self.recording_timer.stop();
             let out_path = mf.stop()?;
@@ -3819,7 +3899,7 @@ impl StudioRuntime {
             if let Some(prev_id) = self.preview_tex_id {
                 renderer.update_egui_texture_from_wgpu_texture(
                     &rs.device,
-                    compositor.preview_target().view(),
+                    compositor.preview_target().unorm_view(),
                     wgpu::FilterMode::Linear,
                     prev_id,
                 );
@@ -3827,7 +3907,7 @@ impl StudioRuntime {
             if let Some(prog_id) = self.program_tex_id {
                 renderer.update_egui_texture_from_wgpu_texture(
                     &rs.device,
-                    compositor.program_target().view(),
+                    compositor.program_target().unorm_view(),
                     wgpu::FilterMode::Linear,
                     prog_id,
                 );
