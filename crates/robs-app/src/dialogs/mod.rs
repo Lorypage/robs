@@ -127,6 +127,10 @@ pub fn render_dialogs(
         tools::render_remux_dialog(ctx, runtime, ui_state);
     }
 
+    if ui_state.show_clip_compressor {
+        tools::render_clip_compressor_dialog(ctx, runtime, ui_state);
+    }
+
     if ui_state.show_output_timer {
         tools::render_output_timer_dialog(ctx, runtime, ui_state);
     }

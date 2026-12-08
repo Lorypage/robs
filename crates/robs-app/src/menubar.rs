@@ -451,6 +451,10 @@ fn render_file_menu(
             ui_state.show_remux = true;
             ui.close();
         }
+        if ui.button("Compress Clip to Target Size...").clicked() {
+            ui_state.show_clip_compressor = true;
+            ui.close();
+        }
 
         ui.separator();
 
@@ -1317,6 +1321,10 @@ fn render_tools_menu(
         }
         if ui.button("Automatic Scene Switcher...").clicked() {
             ui_state.show_scene_switcher = true;
+            ui.close();
+        }
+        if ui.button("Compress Clip to Target Size...").clicked() {
+            ui_state.show_clip_compressor = true;
             ui.close();
         }
 

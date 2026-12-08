@@ -9,6 +9,7 @@
 #![warn(missing_docs)]
 
 pub mod amf0;
+pub mod clip_compressor;
 pub mod encoder;
 pub mod error;
 pub mod flv_mux;
@@ -22,6 +23,12 @@ pub mod rtmp;
 pub mod service;
 
 pub use crate::amf0::Amf0Value;
+pub use crate::clip_compressor::{
+    BYTES_PER_TARGET_MB, ClipCompressionConfig, ClipCompressionPlan, ClipCompressionResult,
+    ClipCompressorJob, ClipFpsCap, ClipProbeInfo, ClipResolutionCap, DEFAULT_SIZE_SAFETY_FACTOR,
+    compress_clip_blocking, compute_clip_compression_plan, default_compressed_clip_path,
+    probe_clip,
+};
 pub use crate::encoder::{
     AudioEncoder, AudioEncoderConfig, FfmpegCliRecorder, MjpegVideoEncoder, PcmS16AudioEncoder,
     RateControl, SyntheticH264Encoder, VideoEncoder, VideoEncoderConfig,

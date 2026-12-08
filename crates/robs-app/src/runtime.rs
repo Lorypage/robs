@@ -36,11 +36,13 @@ use robs_core::{
 };
 use robs_gpu::{GpuContext, SceneCompositor};
 use robs_media::{
-    AudioCodec, AudioEncoder, AudioEncoderConfig, EncoderPacket, HybridMp4Config, HybridMp4Muxer,
-    MfMp4Recorder, MfRecorderConfig, MjpegVideoEncoder, MonotonicTimer, Mp4AudioTrackConfig,
-    Mp4Flavor, Mp4VideoTrackConfig, NalPriority, PacketKind, PcmS16AudioEncoder, RecordingSession,
-    ReplayBuffer, ReplayBufferConfig, ServiceRegistry, SyntheticH264Encoder, VideoCodec,
-    VideoEncoder, VideoEncoderConfig, format_obs_filename,
+    AudioCodec, AudioEncoder, AudioEncoderConfig, BYTES_PER_TARGET_MB, ClipCompressionConfig,
+    ClipCompressorJob, ClipFpsCap, ClipResolutionCap, EncoderPacket, HybridMp4Config,
+    HybridMp4Muxer, MfMp4Recorder, MfRecorderConfig, MjpegVideoEncoder, MonotonicTimer,
+    Mp4AudioTrackConfig, Mp4Flavor, Mp4VideoTrackConfig, NalPriority, PacketKind,
+    PcmS16AudioEncoder, RecordingSession, ReplayBuffer, ReplayBufferConfig, ServiceRegistry,
+    SyntheticH264Encoder, VideoCodec, VideoEncoder, VideoEncoderConfig,
+    default_compressed_clip_path, format_obs_filename,
 };
 use robs_migrate::{
     MigrationOptions, MigrationReport, ObsMigrator, default_robs_config_dir,
@@ -451,6 +453,7 @@ pub struct StudioRuntime {
     mf_recorder: Option<MfMp4Recorder>,
     mf_output_path: Option<PathBuf>,
     mf_finalizers: Vec<FinalizingRecording>,
+    auto_compress_jobs: Vec<ClipCompressorJob>,
     finalized_status_queue: Vec<String>,
     mf_video_fps: u32,
     mf_video_frame_idx: u64,
@@ -598,6 +601,7 @@ impl StudioRuntime {
             mf_recorder: None,
             mf_output_path: None,
             mf_finalizers: Vec::new(),
+            auto_compress_jobs: Vec::new(),
             finalized_status_queue: Vec::new(),
             mf_video_fps: 60,
             mf_video_frame_idx: 0,
@@ -2057,32 +2061,71 @@ impl StudioRuntime {
         }
     }
 
-    /// Polls any in-flight background MP4 finalizers without blocking the UI or video thread.
+    /// Polls any in-flight background MP4 finalizers and optional auto-compress clip jobs
+    /// without blocking the UI or video thread.
     pub fn poll_finalizing_recordings(&mut self) {
-        if self.mf_finalizers.is_empty() {
-            return;
-        }
-        let finalizers = std::mem::take(&mut self.mf_finalizers);
-        let mut still_running = Vec::new();
-        for mut fin in finalizers {
-            match fin.done_rx.try_recv() {
-                Ok(result) => {
-                    if let Some(handle) = fin.worker.take() {
-                        let _ = handle.join();
+        if !self.mf_finalizers.is_empty() {
+            let finalizers = std::mem::take(&mut self.mf_finalizers);
+            let mut still_running = Vec::new();
+            for mut fin in finalizers {
+                match fin.done_rx.try_recv() {
+                    Ok(result) => {
+                        if let Some(handle) = fin.worker.take() {
+                            let _ = handle.join();
+                        }
+                        self.handle_finalizer_result(fin.output_path, fin.frames_encoded, result);
                     }
-                    self.handle_finalizer_result(fin.output_path, fin.frames_encoded, result);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    still_running.push(fin);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    if let Some(handle) = fin.worker.take() {
-                        let _ = handle.join();
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        still_running.push(fin);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        if let Some(handle) = fin.worker.take() {
+                            let _ = handle.join();
+                        }
                     }
                 }
             }
+            self.mf_finalizers = still_running;
         }
-        self.mf_finalizers = still_running;
+
+        if !self.auto_compress_jobs.is_empty() {
+            let jobs = std::mem::take(&mut self.auto_compress_jobs);
+            let mut still_compressing = Vec::new();
+            for mut job in jobs {
+                if let Some(res) = job.try_take_result() {
+                    match res {
+                        Ok(done) => {
+                            let in_mb = done.input_bytes as f64 / BYTES_PER_TARGET_MB;
+                            let out_mb = done.output_bytes as f64 / BYTES_PER_TARGET_MB;
+                            info!(
+                                output = %done.output_path.display(),
+                                input_bytes = done.input_bytes,
+                                output_bytes = done.output_bytes,
+                                backend = %done.backend,
+                                "auto-compressed saved replay clip"
+                            );
+                            self.finalized_status_queue.push(format!(
+                                "Auto-compressed clip: {} ({:.1} MB -> {:.1} MB)",
+                                done.output_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("clip.mp4"),
+                                in_mb,
+                                out_mb
+                            ));
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "auto-compress replay clip failed");
+                            self.finalized_status_queue
+                                .push(format!("Clip auto-compress error: {err}"));
+                        }
+                    }
+                } else {
+                    still_compressing.push(job);
+                }
+            }
+            self.auto_compress_jobs = still_compressing;
+        }
     }
 
     /// Waits cleanly for all background MP4 finalizers to finish writing their `moov` boxes
@@ -2603,11 +2646,13 @@ impl StudioRuntime {
     ///
     /// Returns an error string if the replay buffer is inactive, empty, or writing fails.
     pub fn save_replay_buffer(&mut self) -> Result<PathBuf, String> {
-        let (active, out_dir) = {
+        let (active, out_dir, auto_compress, target_mb) = {
             let eng = self.engine.read();
             (
                 eng.replay_buffer_active,
                 resolve_recording_dir(&eng.profile, &self.config_dir),
+                eng.global.auto_compress_replay_clips,
+                eng.global.clip_compress_target_mb.clamp(1, 2000),
             )
         };
 
@@ -2633,7 +2678,70 @@ impl StudioRuntime {
             saved_path: path.display().to_string(),
         });
         info!(path = %path.display(), "saved replay buffer clip");
+
+        if auto_compress {
+            let target_bytes = (f64::from(target_mb) * BYTES_PER_TARGET_MB).round() as u64;
+            let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if file_bytes > target_bytes {
+                let dst = default_compressed_clip_path(&path, f64::from(target_mb));
+                let cfg = ClipCompressionConfig {
+                    input_path: path.clone(),
+                    output_path: dst,
+                    target_size_mb: f64::from(target_mb),
+                    resolution_cap: ClipResolutionCap::Auto,
+                    fps_cap: ClipFpsCap::Auto,
+                    force_reencode_if_already_under: false,
+                };
+                match ClipCompressorJob::start(cfg) {
+                    Ok(job) => {
+                        self.auto_compress_jobs.push(job);
+                        self.finalized_status_queue.push(format!(
+                            "Auto-compressing replay clip under {target_mb} MB in background..."
+                        ));
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to start replay clip auto-compression");
+                    }
+                }
+            }
+        }
+
         Ok(path)
+    }
+
+    /// Returns the most recently modified video file inside [`Self::recordings_dir`], if any.
+    #[must_use]
+    pub fn latest_recording_file(&self) -> Option<PathBuf> {
+        let dir = self.recordings_dir();
+        let entries = fs::read_dir(&dir).ok()?;
+        let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let is_video = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "mp4" | "mov" | "mkv" | "flv" | "avi" | "wmv" | "webm" | "ts"
+                    )
+                });
+            if !is_video {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            if newest.as_ref().is_none_or(|(best, _)| modified > *best) {
+                newest = Some((modified, path));
+            }
+        }
+        newest.map(|(_, path)| path)
     }
 
     /// Toggles the Virtual Camera output state flag on the engine.

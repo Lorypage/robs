@@ -949,6 +949,10 @@ pub struct GlobalConfig {
     pub always_on_top: bool,
     /// Accessibility color override preset and RGB palette.
     pub accessibility: AccessibilityConfig,
+    /// Optional: automatically compress saved Replay Buffer clips to fit under [`Self::clip_compress_target_mb`].
+    pub auto_compress_replay_clips: bool,
+    /// Preferred target maximum file size in MB for the Clip Compressor tool (default `20` MB).
+    pub clip_compress_target_mb: u32,
 }
 
 impl Default for GlobalConfig {
@@ -993,6 +997,8 @@ impl Default for GlobalConfig {
             hotkey_focus_type: HotkeyFocusType::NeverDisable,
             always_on_top: false,
             accessibility: AccessibilityConfig::default(),
+            auto_compress_replay_clips: false,
+            clip_compress_target_mb: 20,
         }
     }
 }

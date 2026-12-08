@@ -298,6 +298,8 @@ pub struct UiState {
     pub copied_filters: Vec<FilterRecord>,
     /// Whether the Remux Recordings dialog (`File -> Remux Recordings`) is open.
     pub show_remux: bool,
+    /// Whether the Clip Compressor dialog (`Tools -> Compress Clip to Target Size...`) is open.
+    pub show_clip_compressor: bool,
     /// Whether the Output Timer tool dialog (`Tools -> Output Timer`) is open.
     pub show_output_timer: bool,
     /// Whether the Auto-Configuration Wizard dialog (`Tools -> Auto-Configuration Wizard`) is open.
@@ -361,6 +363,7 @@ impl UiState {
             copied_transform: None,
             copied_filters: Vec::new(),
             show_remux: false,
+            show_clip_compressor: false,
             show_output_timer: false,
             show_auto_config: false,
             show_scene_switcher: false,
@@ -464,6 +467,7 @@ mod tests {
         assert!(ui.copied_transform.is_none());
         assert!(ui.copied_filters.is_empty());
         assert!(!ui.show_remux);
+        assert!(!ui.show_clip_compressor);
         assert!(!ui.show_output_timer);
         assert!(!ui.show_auto_config);
         assert!(!ui.show_scene_switcher);

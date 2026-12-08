@@ -7,10 +7,18 @@
 //! never auto-grow uncontrollably across frames.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, StrokeKind, Vec2};
+use parking_lot::Mutex;
 use robs_capture::CaptureKind;
 use robs_core::{FpsType, OutputMode, ProfileConfig, ScaleType, SceneId, SourceId};
+use robs_media::{
+    BYTES_PER_TARGET_MB, ClipCompressionConfig, ClipCompressionResult, ClipCompressorJob,
+    ClipFpsCap, ClipProbeInfo, ClipResolutionCap, DEFAULT_SIZE_SAFETY_FACTOR,
+    compute_clip_compression_plan, default_compressed_clip_path, probe_clip,
+};
 
 use crate::dialogs::dialog_footer_height;
 use crate::icons::{Icon, flat_icon_button};
@@ -549,6 +557,595 @@ pub fn render_remux_dialog(
 
     if !open || close_clicked {
         ui_state.show_remux = false;
+    }
+
+    ctx.data_mut(|d| d.insert_temp(state_id, state));
+}
+
+// =============================================================================
+// 2b. Clip Compressor Dialog (`Tools/File -> Compress Clip to Target Size...`)
+// =============================================================================
+
+/// Quick target-size presets in MB (`8 MB`, `10 MB` Discord, `20 MB`, `25 MB`, `50 MB`, `100 MB`).
+const CLIP_SIZE_PRESETS_MB: &[(u32, &str)] = &[
+    (8, "8 MB"),
+    (10, "10 MB (Discord)"),
+    (20, "20 MB"),
+    (25, "25 MB"),
+    (50, "50 MB"),
+    (100, "100 MB"),
+];
+
+#[derive(Clone)]
+struct ClipCompressorUiState {
+    initialized: bool,
+    source_path: String,
+    target_path: String,
+    target_size_mb: u32,
+    resolution_cap: ClipResolutionCap,
+    fps_cap: ClipFpsCap,
+    force_reencode: bool,
+    probed_path: String,
+    probe_result: Option<Result<ClipProbeInfo, String>>,
+    active_job: Option<Arc<Mutex<ClipCompressorJob>>>,
+    last_result: Option<Result<ClipCompressionResult, String>>,
+}
+
+impl Default for ClipCompressorUiState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            source_path: String::new(),
+            target_path: String::new(),
+            target_size_mb: 20,
+            resolution_cap: ClipResolutionCap::Auto,
+            fps_cap: ClipFpsCap::Auto,
+            force_reencode: false,
+            probed_path: String::new(),
+            probe_result: None,
+            active_job: None,
+            last_result: None,
+        }
+    }
+}
+
+/// Renders the optional **Compress Clip to Target Size** tool (`ui_state.show_clip_compressor`).
+///
+/// Lets the user pick any recorded clip (or jump straight to their latest recording/replay),
+/// choose a target size ceiling (e.g. `10 MB` or `20 MB`), preview the exact bitrate/resolution
+/// plan, and run hardware-accelerated background compression without blocking the Studio UI.
+pub fn render_clip_compressor_dialog(
+    ctx: &egui::Context,
+    runtime: &mut StudioRuntime,
+    ui_state: &mut UiState,
+) {
+    let state_id = egui::Id::unique("robs_clip_compressor_state");
+    let mut state = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<ClipCompressorUiState>(state_id)
+            .clone()
+    });
+
+    if !state.initialized {
+        state.initialized = true;
+        let saved_target = runtime
+            .engine
+            .read()
+            .global
+            .clip_compress_target_mb
+            .clamp(1, 2000);
+        state.target_size_mb = saved_target;
+    }
+
+    // Poll active background compression job without blocking UI.
+    let mut running_progress: Option<(f32, String)> = None;
+    if let Some(job_arc) = state.active_job.clone() {
+        let mut job = job_arc.lock();
+        if let Some(result) = job.try_take_result() {
+            drop(job);
+            state.active_job = None;
+            match &result {
+                Ok(done) => {
+                    let in_mb = done.input_bytes as f64 / BYTES_PER_TARGET_MB;
+                    let out_mb = done.output_bytes as f64 / BYTES_PER_TARGET_MB;
+                    ui_state.set_status(format!(
+                        "Compressed clip: {:.1} MB -> {:.1} MB ({})",
+                        in_mb,
+                        out_mb,
+                        done.output_path.display()
+                    ));
+                }
+                Err(err) => {
+                    ui_state.set_status(format!("Clip compression failed: {err}"));
+                }
+            }
+            state.last_result = Some(result);
+        } else {
+            running_progress = Some((job.progress(), job.phase()));
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+    }
+
+    // Refresh clip probe automatically whenever source_path changes to a valid existing file.
+    let trimmed_src = state.source_path.trim().to_owned();
+    if trimmed_src != state.probed_path {
+        state.probed_path = trimmed_src.clone();
+        state.probe_result = if trimmed_src.is_empty() {
+            None
+        } else {
+            Some(probe_clip(Path::new(&trimmed_src)))
+        };
+    }
+
+    let is_running = running_progress.is_some();
+    let mut auto_compress_replay = runtime.engine.read().global.auto_compress_replay_clips;
+    let initial_auto_compress = auto_compress_replay;
+    let initial_target_mb = state.target_size_mb;
+
+    let mut open = ui_state.show_clip_compressor;
+    let mut close_clicked = false;
+    let mut start_compress = false;
+    let mut cancel_compress = false;
+    let mut open_out_folder: Option<PathBuf> = None;
+    let mut copy_out_path: Option<String> = None;
+
+    let can_compress = !is_running
+        && !state.source_path.trim().is_empty()
+        && !state.target_path.trim().is_empty();
+
+    egui::Window::new("Compress Clip to Target Size")
+        .id(egui::Id::unique("robs_clip_compressor_window"))
+        .open(&mut open)
+        .resizable(true)
+        .collapsible(false)
+        .constrain(true)
+        .default_size(Vec2::new(660.0, 480.0))
+        .min_size(Vec2::new(540.0, 400.0))
+        .show(ctx, |ui| {
+            let footer_h = dialog_footer_height(ui);
+            egui::Panel::bottom("robs_clip_compressor_footer")
+                .exact_size(footer_h)
+                .resizable(false)
+                .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(8, 6)))
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        if is_running {
+                            let cancel_btn =
+                                egui::Button::new(RichText::new("Cancel Compression").strong())
+                                    .fill(RED);
+                            if ui.add(cancel_btn).clicked() {
+                                cancel_compress = true;
+                            }
+                        } else {
+                            let compress_btn = egui::Button::new(
+                                RichText::new(format!(
+                                    "Compress Under {} MB",
+                                    state.target_size_mb
+                                ))
+                                .strong(),
+                            )
+                            .fill(PRIMARY);
+                            if ui.add_enabled(can_compress, compress_btn).clicked() {
+                                start_compress = true;
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                close_clicked = true;
+                            }
+                        });
+                    });
+                });
+
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.inner_margin(Margin::same(8)))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("robs_clip_compressor_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Shrink any recorded clip to fit strictly under a target file size (for example 10 MB or 20 MB for Discord) using GPU-accelerated H.264/AAC encoding.",
+                                )
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add_space(8.0);
+
+                            // Card 1: Source & Target Paths
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                                egui::Grid::new("robs_clip_compressor_paths")
+                                    .num_columns(3)
+                                    .spacing([8.0, 8.0])
+                                    .show(ui, |ui| {
+                                        let edit_w = (ui.available_width() - 255.0).max(160.0);
+                                        ui.label("Source Clip:");
+                                        let src_changed = ui
+                                            .add_enabled(
+                                                !is_running,
+                                                egui::TextEdit::singleline(&mut state.source_path)
+                                                    .desired_width(edit_w)
+                                                    .hint_text("Select a recorded video clip..."),
+                                            )
+                                            .changed();
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(!is_running, egui::Button::new("Browse..."))
+                                                .clicked()
+                                            {
+                                                let rec_dir = runtime.recordings_dir();
+                                                let mut dlg = rfd::FileDialog::new().add_filter(
+                                                    "Video Clips",
+                                                    &[
+                                                        "mp4", "mov", "mkv", "flv", "avi", "wmv",
+                                                        "webm", "ts",
+                                                    ],
+                                                );
+                                                if rec_dir.is_dir() {
+                                                    dlg = dlg.set_directory(&rec_dir);
+                                                }
+                                                if let Some(path) = dlg.pick_file() {
+                                                    state.target_path =
+                                                        default_compressed_clip_path(
+                                                            &path,
+                                                            f64::from(state.target_size_mb),
+                                                        )
+                                                        .display()
+                                                        .to_string();
+                                                    state.source_path = path.display().to_string();
+                                                    state.last_result = None;
+                                                }
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !is_running,
+                                                    egui::Button::new("Latest Clip"),
+                                                )
+                                                .on_hover_text(
+                                                    "Select the most recent video in your recordings folder",
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Some(latest) =
+                                                    runtime.latest_recording_file()
+                                                {
+                                                    state.target_path =
+                                                        default_compressed_clip_path(
+                                                            &latest,
+                                                            f64::from(state.target_size_mb),
+                                                        )
+                                                        .display()
+                                                        .to_string();
+                                                    state.source_path =
+                                                        latest.display().to_string();
+                                                    state.last_result = None;
+                                                } else {
+                                                    ui_state.set_status(
+                                                        "No video clips found in recordings folder",
+                                                    );
+                                                }
+                                            }
+                                        });
+                                        if src_changed && !state.source_path.trim().is_empty() {
+                                            let p = Path::new(state.source_path.trim());
+                                            state.target_path = default_compressed_clip_path(
+                                                p,
+                                                f64::from(state.target_size_mb),
+                                            )
+                                            .display()
+                                            .to_string();
+                                            state.last_result = None;
+                                        }
+                                        ui.end_row();
+
+                                        ui.label("Output MP4:");
+                                        ui.add_enabled(
+                                            !is_running,
+                                            egui::TextEdit::singleline(&mut state.target_path)
+                                                .desired_width(edit_w)
+                                                .hint_text("Compressed output .mp4 path..."),
+                                        );
+                                        if ui
+                                            .add_enabled(!is_running, egui::Button::new("Browse..."))
+                                            .clicked()
+                                        {
+                                            let rec_dir = runtime.recordings_dir();
+                                            let mut dlg = rfd::FileDialog::new()
+                                                .add_filter("MP4 Video", &["mp4"]);
+                                            if rec_dir.is_dir() {
+                                                dlg = dlg.set_directory(&rec_dir);
+                                            }
+                                            if let Some(path) = dlg.save_file() {
+                                                state.target_path = path.display().to_string();
+                                            }
+                                        }
+                                        ui.end_row();
+                                    });
+                            });
+
+                            ui.add_space(8.0);
+
+                            // Card 2: Target File Size & Quality Options
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                                ui.label(RichText::new("Target Size & Quality").strong());
+                                ui.add_space(4.0);
+
+                                let mut target_changed = false;
+                                ui.add_enabled_ui(!is_running, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("Presets:");
+                                        for &(mb, label) in CLIP_SIZE_PRESETS_MB {
+                                            let selected = state.target_size_mb == mb;
+                                            let mut btn = egui::Button::selectable(selected, label);
+                                            if selected {
+                                                btn = btn.fill(PRIMARY);
+                                            }
+                                            if ui.add(btn).clicked() {
+                                                state.target_size_mb = mb;
+                                                target_changed = true;
+                                            }
+                                        }
+                                    });
+
+                                    ui.add_space(6.0);
+                                    egui::Grid::new("robs_clip_compressor_opts")
+                                        .num_columns(2)
+                                        .spacing([12.0, 6.0])
+                                        .show(ui, |ui| {
+                                            ui.label("Max Output Size:");
+                                            let drag_resp = ui.add(
+                                                egui::DragValue::new(&mut state.target_size_mb)
+                                                    .speed(1)
+                                                    .range(1..=2000)
+                                                    .suffix(" MB"),
+                                            );
+                                            if drag_resp.changed() {
+                                                target_changed = true;
+                                            }
+                                            ui.end_row();
+
+                                            ui.label("Resolution Cap:");
+                                            egui::ComboBox::from_id_salt("clip_comp_res_cap")
+                                                .selected_text(state.resolution_cap.label())
+                                                .width(200.0)
+                                                .show_ui(ui, |ui| {
+                                                    for opt in ClipResolutionCap::ALL {
+                                                        ui.selectable_value(
+                                                            &mut state.resolution_cap,
+                                                            opt,
+                                                            opt.label(),
+                                                        );
+                                                    }
+                                                });
+                                            ui.end_row();
+
+                                            ui.label("Frame Rate Cap:");
+                                            egui::ComboBox::from_id_salt("clip_comp_fps_cap")
+                                                .selected_text(state.fps_cap.label())
+                                                .width(200.0)
+                                                .show_ui(ui, |ui| {
+                                                    for opt in ClipFpsCap::ALL {
+                                                        ui.selectable_value(
+                                                            &mut state.fps_cap,
+                                                            opt,
+                                                            opt.label(),
+                                                        );
+                                                    }
+                                                });
+                                            ui.end_row();
+                                        });
+
+                                    ui.add_space(4.0);
+                                    ui.checkbox(
+                                        &mut state.force_reencode,
+                                        "Force re-encode even if the clip is already under the target size",
+                                    );
+                                    ui.checkbox(
+                                        &mut auto_compress_replay,
+                                        format!(
+                                            "Automatically compress saved Replay Buffer clips under {} MB (optional)",
+                                            state.target_size_mb
+                                        ),
+                                    );
+                                });
+
+                                if target_changed && !state.source_path.trim().is_empty() {
+                                    let p = Path::new(state.source_path.trim());
+                                    state.target_path = default_compressed_clip_path(
+                                        p,
+                                        f64::from(state.target_size_mb),
+                                    )
+                                    .display()
+                                    .to_string();
+                                }
+                            });
+
+                            // Card 3: Live Probe & Calculated Bitrate Plan
+                            if let Some(probe_res) = &state.probe_result {
+                                ui.add_space(8.0);
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                                    match probe_res {
+                                        Ok(probe) => {
+                                            let plan = compute_clip_compression_plan(
+                                                probe,
+                                                f64::from(state.target_size_mb),
+                                                state.resolution_cap,
+                                                state.fps_cap,
+                                                DEFAULT_SIZE_SAFETY_FACTOR,
+                                            );
+                                            let orig_mb =
+                                                probe.file_size_bytes as f64 / BYTES_PER_TARGET_MB;
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Clip: {:.1} MB  |  {}  |  {}x{} @ {} fps  |  Audio: {}",
+                                                    orig_mb,
+                                                    format_countdown_hms(probe.duration_secs),
+                                                    probe.width,
+                                                    probe.height,
+                                                    probe.fps,
+                                                    if probe.has_audio { "Yes" } else { "None" }
+                                                ))
+                                                .strong(),
+                                            );
+                                            if plan.already_under_target && !state.force_reencode {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Already under {} MB ({:.1} MB). Click Compress to copy directly or check 'Force re-encode'.",
+                                                        state.target_size_mb, orig_mb
+                                                    ))
+                                                    .color(GREEN),
+                                                );
+                                            } else {
+                                                let audio_str = if plan.audio_bitrate_bps > 0 {
+                                                    format!("{} kbps AAC", plan.audio_bitrate_bps / 1000)
+                                                } else {
+                                                    "No audio".to_owned()
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Plan: {}x{} @ {} fps  |  Video: {} kbps H.264  |  Audio: {}  |  Target budget: {:.1} MB",
+                                                        plan.output_width,
+                                                        plan.output_height,
+                                                        plan.output_fps,
+                                                        plan.video_bitrate_bps / 1000,
+                                                        audio_str,
+                                                        plan.effective_budget_bytes as f64
+                                                            / BYTES_PER_TARGET_MB
+                                                    ))
+                                                    .color(PRIMARY_LIGHTER),
+                                                );
+                                            }
+                                        }
+                                        Err(err) => {
+                                            ui.label(
+                                                RichText::new(format!("Clip probe warning: {err}"))
+                                                    .color(YELLOW),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+
+                            // Active progress bar
+                            if let Some((progress, phase_text)) = &running_progress {
+                                ui.add_space(8.0);
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                                    ui.label(RichText::new(phase_text).strong());
+                                    ui.add_space(4.0);
+                                    ui.add(
+                                        egui::ProgressBar::new(*progress)
+                                            .show_percentage()
+                                            .animate(true),
+                                    );
+                                });
+                            }
+
+                            // Result card
+                            if let Some(res) = &state.last_result {
+                                ui.add_space(8.0);
+                                egui::Frame::group(ui.style()).show(ui, |ui| {
+                                    ui.set_min_width((ui.available_width() - 2.0).max(0.0));
+                                    match res {
+                                        Ok(done) => {
+                                            let in_mb =
+                                                done.input_bytes as f64 / BYTES_PER_TARGET_MB;
+                                            let out_mb =
+                                                done.output_bytes as f64 / BYTES_PER_TARGET_MB;
+                                            let target_mb =
+                                                done.target_bytes as f64 / BYTES_PER_TARGET_MB;
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Compressed {:.1} MB -> {:.1} MB (limit {:.0} MB) via {} [{}x{} @ {} fps]",
+                                                    in_mb,
+                                                    out_mb,
+                                                    target_mb,
+                                                    done.backend,
+                                                    done.output_dimensions.0,
+                                                    done.output_dimensions.1,
+                                                    done.output_fps
+                                                ))
+                                                .color(GREEN)
+                                                .strong(),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                if ui.button("Open Folder").clicked() {
+                                                    if let Some(parent) = done.output_path.parent()
+                                                    {
+                                                        open_out_folder =
+                                                            Some(parent.to_path_buf());
+                                                    }
+                                                }
+                                                if ui.button("Copy Output Path").clicked() {
+                                                    copy_out_path = Some(
+                                                        done.output_path.display().to_string(),
+                                                    );
+                                                }
+                                            });
+                                        }
+                                        Err(err) => {
+                                            ui.label(
+                                                RichText::new(format!("Compression error: {err}"))
+                                                    .color(RED),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                });
+        });
+
+    if auto_compress_replay != initial_auto_compress || state.target_size_mb != initial_target_mb {
+        {
+            let mut eng = runtime.engine.write();
+            eng.global.auto_compress_replay_clips = auto_compress_replay;
+            eng.global.clip_compress_target_mb = state.target_size_mb;
+        }
+        let _ = runtime.save_all();
+    }
+
+    if cancel_compress {
+        if let Some(job_arc) = &state.active_job {
+            job_arc.lock().cancel();
+        }
+    }
+
+    if start_compress {
+        let cfg = ClipCompressionConfig {
+            input_path: PathBuf::from(state.source_path.trim()),
+            output_path: PathBuf::from(state.target_path.trim()),
+            target_size_mb: f64::from(state.target_size_mb),
+            resolution_cap: state.resolution_cap,
+            fps_cap: state.fps_cap,
+            force_reencode_if_already_under: state.force_reencode,
+        };
+        state.last_result = None;
+        match ClipCompressorJob::start(cfg) {
+            Ok(job) => {
+                state.active_job = Some(Arc::new(Mutex::new(job)));
+                ctx.request_repaint();
+            }
+            Err(err) => {
+                state.last_result = Some(Err(err.clone()));
+                ui_state.set_status(format!("Clip compression error: {err}"));
+            }
+        }
+    }
+
+    if let Some(folder) = open_out_folder {
+        let _ = open_folder_in_os(&folder);
+    }
+    if let Some(path_str) = copy_out_path {
+        ctx.copy_text(path_str);
+        ui_state.set_status("Compressed clip path copied to clipboard");
+    }
+
+    if !open || close_clicked {
+        ui_state.show_clip_compressor = false;
     }
 
     ctx.data_mut(|d| d.insert_temp(state_id, state));
