@@ -602,12 +602,12 @@ fn attach_scene_context_menu(
     snap: &ScenesSnapshot,
     action: &mut Option<SceneAction>,
 ) {
-    let scene_name = name.to_owned();
     let grid_mode = snap.grid_mode;
     let default_dur = snap.default_transition_duration_ms;
-    let transitions = snap.transitions.clone();
 
     response.context_menu(|ui| {
+        let scene_name = name.to_owned();
+        let transitions = &snap.transitions;
         if ui.button("Filters").clicked() {
             *action = Some(SceneAction::OpenFilters(scene_id));
             ui.close();
@@ -680,7 +680,7 @@ fn attach_scene_context_menu(
             }
             if !transitions.is_empty() {
                 ui.separator();
-                for &(tr_id, ref tr_name, fixed_dur) in &transitions {
+                for &(tr_id, ref tr_name, fixed_dur) in transitions {
                     let selected = transition_override.is_some_and(|(id, _)| id == tr_id);
                     if ui.selectable_label(selected, tr_name).clicked() {
                         let dur = fixed_dur.unwrap_or(default_dur);

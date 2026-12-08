@@ -263,29 +263,84 @@ impl PlanarRingBuffer {
         }
     }
 
-    /// Drains up to `count` sample frames into a freshly allocated [`AudioFrame`],
-    /// zero-padding any remaining tail frames if fewer than `count` samples are buffered.
-    fn drain_frame(
+    /// Discards up to `count` sample frames from every plane with zero heap allocation.
+    fn discard(&mut self, count: usize) {
+        for plane in &mut self.planes {
+            let drop_n = plane.len().min(count);
+            plane.drain(..drop_n);
+        }
+    }
+
+    /// Drains up to `count` sample frames directly into all enabled destination tracks in
+    /// `tracks` (scaled by `gain`) using contiguous [`VecDeque::as_slices`] loops — zero
+    /// intermediate [`AudioFrame`] heap allocation per source.
+    fn drain_mix_add_tracks(
         &mut self,
         count: usize,
-        layout: SpeakerLayout,
-        timestamp_ns: u64,
-    ) -> AudioFrame {
-        let mut frame = AudioFrame::silence(self.sample_rate, layout, count, timestamp_ns);
-        let channel_count = self.planes.len().min(frame.planes.len());
-
-        for ch in 0..channel_count {
-            let src = &mut self.planes[ch];
-            let dst = &mut frame.planes[ch];
+        gain: f32,
+        mask: u8,
+        tracks: &mut [AudioFrame; MAX_AUDIO_TRACKS],
+    ) {
+        for (ch, src) in self.planes.iter_mut().enumerate() {
             let available = src.len().min(count);
-            for sample in dst.iter_mut().take(available) {
-                if let Some(s) = src.pop_front() {
-                    *sample = s;
+            if available == 0 {
+                continue;
+            }
+            {
+                let (first, second) = src.as_slices();
+                let n1 = first.len().min(available);
+                let n2 = available - n1;
+                let s1 = &first[..n1];
+                let s2 = &second[..n2];
+                for (track_idx, track) in tracks.iter_mut().enumerate() {
+                    if (mask & (1_u8 << track_idx)) == 0 {
+                        continue;
+                    }
+                    if let Some(dst_plane) = track.planes.get_mut(ch) {
+                        let d1_len = dst_plane.len().min(n1);
+                        for (d, &s) in dst_plane[..d1_len].iter_mut().zip(&s1[..d1_len]) {
+                            *d += s * gain;
+                        }
+                        if n2 > 0 && dst_plane.len() > n1 {
+                            let d2_end = dst_plane.len().min(n1 + n2);
+                            let d2_len = d2_end - n1;
+                            for (d, &s) in dst_plane[n1..d2_end].iter_mut().zip(&s2[..d2_len]) {
+                                *d += s * gain;
+                            }
+                        }
+                    }
                 }
             }
+            src.drain(..available);
         }
+    }
 
-        frame
+    /// Drains up to `count` sample frames directly into a single destination [`AudioFrame`]
+    /// (scaled by `gain`) using contiguous slices with zero intermediate allocation.
+    fn drain_mix_add_single(&mut self, count: usize, gain: f32, dst: &mut AudioFrame) {
+        for (ch, src) in self.planes.iter_mut().enumerate() {
+            let available = src.len().min(count);
+            if available == 0 {
+                continue;
+            }
+            if let Some(dst_plane) = dst.planes.get_mut(ch) {
+                let (first, second) = src.as_slices();
+                let n1 = first.len().min(available);
+                let n2 = available - n1;
+                let d1_len = dst_plane.len().min(n1);
+                for (d, &s) in dst_plane[..d1_len].iter_mut().zip(&first[..d1_len]) {
+                    *d += s * gain;
+                }
+                if n2 > 0 && dst_plane.len() > n1 {
+                    let d2_end = dst_plane.len().min(n1 + n2);
+                    let d2_len = d2_end - n1;
+                    for (d, &s) in dst_plane[n1..d2_end].iter_mut().zip(&second[..d2_len]) {
+                        *d += s * gain;
+                    }
+                }
+            }
+            src.drain(..available);
+        }
     }
 }
 
@@ -472,15 +527,66 @@ impl AudioMixer {
         }
     }
 
+    /// Owned variant of [`Self::push_source_audio`] that avoids cloning `frame` completely
+    /// when its sample rate and channel layout already match the mixer's format (the common
+    /// 48 kHz Stereo path).
+    pub fn push_source_audio_owned(&mut self, id: SourceId, frame: AudioFrame) {
+        let Some(ch) = self.channels.get_mut(&id) else {
+            return;
+        };
+        if frame.frames == 0 {
+            return;
+        }
+
+        // 1. Zero-clone bypass when already matching mixer format; otherwise resample & remix.
+        let mut processed = if frame.sample_rate == self.info.sample_rate
+            && frame.layout == self.info.speakers
+            && frame.planes.len() == self.info.speakers.channels()
+        {
+            frame
+        } else {
+            ch.resampler.process(&frame)
+        };
+        if processed.frames == 0 {
+            return;
+        }
+
+        // 2. Apply sine-law stereo balance.
+        processed.apply_balance_sine_law(ch.config.balance);
+
+        // 3. Apply force-mono downmix when requested.
+        if ch.config.force_mono {
+            processed.downmix_to_mono_in_place();
+        }
+
+        // 4. Execute per-source DSP filter chain.
+        ch.filters.process(&mut processed);
+
+        // 5. Feed post-filter volmeter with current volume & effective mute state.
+        let effective_muted = ch.config.effective_muted();
+        ch.volmeter
+            .process(&processed, ch.config.volume, effective_muted);
+
+        // 6. Push to output ring and/or monitor ring according to MonitoringType.
+        let sync_offset_ms = ch.config.sync_offset_ms;
+        if ch.config.monitoring != MonitoringType::MonitorOnly {
+            ch.output_ring.push_frame(&processed, sync_offset_ms);
+        }
+        if matches!(
+            ch.config.monitoring,
+            MonitoringType::MonitorOnly | MonitoringType::MonitorAndOutput
+        ) {
+            ch.monitor_ring.push_frame(&processed, sync_offset_ms);
+        }
+    }
+
     /// Mixes one [`AUDIO_FRAME_SIZE`] (`1024`-sample) audio quantum across all
     /// registered sources into 6 output tracks and the monitoring bus.
     ///
-    /// - Drains up to `1024` frames from each source's output ring and sums them
-    ///   (scaled by effective gain) into each track enabled in `mixers_mask`.
-    /// - Drains up to `1024` frames from each monitored source's monitor ring
-    ///   and sums them into `monitor_mix`.
-    /// - Clamps and sanitizes (`NaN`/`Inf` -> `0.0`, finite -> `[-1.0, 1.0]`)
-    ///   all 6 output tracks and `monitor_mix`.
+    /// - Drains up to `1024` frames directly from each source's ring buffers into enabled
+    ///   tracks without per-source temporary [`AudioFrame`] allocations.
+    /// - Clamps and sanitizes (`NaN`/`Inf` -> `0.0`, finite -> `[-1.0, 1.0]`) only tracks
+    ///   that received audio during this quantum.
     /// - Advances the monotonic mixer timestamp by one tick and advances every
     ///   source's volmeter ballistics by `AUDIO_FRAME_SIZE / sample_rate` seconds.
     #[must_use]
@@ -489,48 +595,71 @@ impl AudioMixer {
         let sample_rate = self.info.sample_rate;
         let layout = self.info.speakers;
 
-        let mut tracks: [AudioFrame; MAX_AUDIO_TRACKS] = std::array::from_fn(|_| {
-            AudioFrame::silence(sample_rate, layout, AUDIO_FRAME_SIZE, tick_ts)
-        });
-        let mut monitor_mix =
-            AudioFrame::silence(sample_rate, layout, AUDIO_FRAME_SIZE, tick_ts);
+        let mut out = MixedAudioTick {
+            timestamp_ns: tick_ts,
+            tracks: std::array::from_fn(|_| {
+                AudioFrame::silence(sample_rate, layout, AUDIO_FRAME_SIZE, tick_ts)
+            }),
+            monitor_mix: AudioFrame::silence(sample_rate, layout, AUDIO_FRAME_SIZE, tick_ts),
+        };
+        self.mix_tick_into_prepared(&mut out);
+        out
+    }
 
+    /// Zero-allocation variant of [`Self::mix_tick`] that reuses an existing [`MixedAudioTick`]
+    /// buffer across audio quanta.
+    pub fn mix_tick_into(&mut self, out: &mut MixedAudioTick) {
+        let tick_ts = self.current_ts_ns;
+        let sample_rate = self.info.sample_rate;
+        let layout = self.info.speakers;
+        out.timestamp_ns = tick_ts;
+        for track in &mut out.tracks {
+            track.reset_to_silence(sample_rate, layout, AUDIO_FRAME_SIZE, tick_ts);
+        }
+        out.monitor_mix
+            .reset_to_silence(sample_rate, layout, AUDIO_FRAME_SIZE, tick_ts);
+        self.mix_tick_into_prepared(out);
+    }
+
+    fn mix_tick_into_prepared(&mut self, out: &mut MixedAudioTick) {
+        let sample_rate = self.info.sample_rate;
         let dt_sec = if sample_rate > 0 {
             AUDIO_FRAME_SIZE as f32 / sample_rate as f32
         } else {
             0.0
         };
 
+        let mut dirty_tracks_mask: u8 = 0;
+        let mut monitor_dirty = false;
+
         for ch in self.channels.values_mut() {
             let gain = ch.config.effective_gain();
             let mask = ch.config.mixers_mask;
 
-            // Drain output ring (always drain to keep buffer advancing even if muted/unrouted).
+            // Drain output ring directly into enabled tracks (or discard zero-alloc if muted/unrouted).
             if ch.output_ring.buffered_frames() > 0 {
-                let drained = ch
-                    .output_ring
-                    .drain_frame(AUDIO_FRAME_SIZE, layout, tick_ts);
                 if gain > 0.0 && mask != 0 && ch.config.monitoring != MonitoringType::MonitorOnly {
-                    for (track_idx, track) in tracks.iter_mut().enumerate() {
-                        if (mask & (1_u8 << track_idx)) != 0 {
-                            track.mix_add(&drained, gain);
-                        }
-                    }
+                    ch.output_ring
+                        .drain_mix_add_tracks(AUDIO_FRAME_SIZE, gain, mask, &mut out.tracks);
+                    dirty_tracks_mask |= mask;
+                } else {
+                    ch.output_ring.discard(AUDIO_FRAME_SIZE);
                 }
             }
 
-            // Drain monitor ring for monitored sources.
+            // Drain monitor ring directly into monitor_mix (or discard zero-alloc).
             if ch.monitor_ring.buffered_frames() > 0 {
-                let drained = ch
-                    .monitor_ring
-                    .drain_frame(AUDIO_FRAME_SIZE, layout, tick_ts);
                 if gain > 0.0
                     && matches!(
                         ch.config.monitoring,
                         MonitoringType::MonitorOnly | MonitoringType::MonitorAndOutput
                     )
                 {
-                    monitor_mix.mix_add(&drained, gain);
+                    ch.monitor_ring
+                        .drain_mix_add_single(AUDIO_FRAME_SIZE, gain, &mut out.monitor_mix);
+                    monitor_dirty = true;
+                } else {
+                    ch.monitor_ring.discard(AUDIO_FRAME_SIZE);
                 }
             }
 
@@ -538,22 +667,20 @@ impl AudioMixer {
             ch.volmeter.tick_ballistics(dt_sec);
         }
 
-        // Clamp and sanitize all output buses to [-1.0, 1.0].
-        for track in &mut tracks {
-            track.clamp_and_sanitize();
+        // Clamp and sanitize only tracks that actually received mixed samples.
+        for (idx, track) in out.tracks.iter_mut().enumerate() {
+            if (dirty_tracks_mask & (1_u8 << idx)) != 0 {
+                track.clamp_and_sanitize();
+            }
         }
-        monitor_mix.clamp_and_sanitize();
+        if monitor_dirty {
+            out.monitor_mix.clamp_and_sanitize();
+        }
 
         // Advance monotonic mixer clock.
         self.current_ts_ns = self
             .current_ts_ns
             .saturating_add(audio_frames_to_ns(sample_rate, AUDIO_FRAME_SIZE));
-
-        MixedAudioTick {
-            timestamp_ns: tick_ts,
-            tracks,
-            monitor_mix,
-        }
     }
 
     /// Returns the latest [`VolmeterSnapshot`] for source `id`, if registered.

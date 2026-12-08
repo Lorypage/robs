@@ -147,10 +147,9 @@ impl HotkeyDispatcher {
             let focus_type = runtime.engine.read().global.hotkey_focus_type;
             let suppressed = matches!(focus_type, HotkeyFocusType::DisableOutOfFocus);
             let mods = poll_windows_modifiers();
-            let mut scratch_ui = UiState::new(crate::docks::default_dock_state());
-            self.poll_with_state(
+            self.poll_with_optional_state(
                 runtime,
-                &mut scratch_ui,
+                None,
                 suppressed,
                 is_windows_key_name_down,
                 mods,
@@ -172,11 +171,48 @@ impl HotkeyDispatcher {
         runtime: &mut StudioRuntime,
         ui_state: &mut UiState,
         suppressed: bool,
+        is_key_down: F,
+        mods_now: KeyModifiers,
+    ) where
+        F: FnMut(&str) -> bool,
+    {
+        self.poll_with_optional_state(runtime, Some(ui_state), suppressed, is_key_down, mods_now);
+    }
+
+    fn poll_with_optional_state<F>(
+        &mut self,
+        runtime: &mut StudioRuntime,
+        ui_state: Option<&mut UiState>,
+        suppressed: bool,
         mut is_key_down: F,
         mods_now: KeyModifiers,
     ) where
         F: FnMut(&str) -> bool,
     {
+        // Zero-allocation fast path: when no keys or bindings were held on the previous tick,
+        // probe bound keys directly under `engine.read()` without cloning any `HotkeyBinding`s
+        // or allocating `HashSet`/`String`s. If zero bound keys are pressed (99.99% of ticks),
+        // return immediately with zero heap allocations.
+        if self.prev_active_bindings.is_empty() && self.prev_down_keys.is_empty() {
+            let any_down = {
+                let eng = runtime.engine.read();
+                let mut found = false;
+                'probe: for b in eng.profile.hotkeys.bindings() {
+                    for combo in &b.combos {
+                        if !combo.key.trim().is_empty() && is_key_down(&combo.key) {
+                            found = true;
+                            break 'probe;
+                        }
+                    }
+                }
+                found
+            };
+            if !any_down {
+                self.prev_modifiers = mods_now;
+                return;
+            }
+        }
+
         let bindings: Vec<HotkeyBinding> = {
             let eng = runtime.engine.read();
             eng.profile
@@ -259,6 +295,14 @@ impl HotkeyDispatcher {
         // paired bindings (Start/Stop, Pause/Unpause, Mute/Unmute, Show/Hide)
         // evaluate atomically without cancelling each other on the same frame.
         let snapshot = capture_engine_snapshot(runtime);
+        let mut fallback_ui;
+        let ui_state = match ui_state {
+            Some(state) => state,
+            None => {
+                fallback_ui = UiState::new(crate::docks::default_dock_state());
+                &mut fallback_ui
+            }
+        };
 
         for action in &rising_actions {
             dispatch_rising_action(action, &snapshot, runtime, ui_state);

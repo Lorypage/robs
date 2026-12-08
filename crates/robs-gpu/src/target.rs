@@ -34,7 +34,7 @@ pub const fn align_bytes_per_row(unpadded_bytes_per_row: u32) -> Option<u32> {
 
 /// Strips 256-byte row alignment padding from a mapped staging buffer into `dst`,
 /// reusing its existing heap capacity to avoid per-frame `VirtualAlloc`/`VirtualFree`
-/// page faults and TLB shootdowns during 240/360 FPS recording.
+/// page faults and avoiding redundant zero-fill before full overwrite.
 fn strip_row_padding_into(
     padded: &[u8],
     unpadded_bytes_per_row: usize,
@@ -43,17 +43,31 @@ fn strip_row_padding_into(
     dst: &mut Vec<u8>,
 ) {
     let total_unpadded = unpadded_bytes_per_row * height;
-    dst.resize(total_unpadded, 0);
     if unpadded_bytes_per_row == padded_bytes_per_row {
-        dst.copy_from_slice(&padded[..total_unpadded]);
+        if dst.len() == total_unpadded {
+            dst.copy_from_slice(&padded[..total_unpadded]);
+        } else {
+            dst.clear();
+            dst.reserve(total_unpadded);
+            dst.extend_from_slice(&padded[..total_unpadded]);
+        }
         return;
     }
 
-    for row in 0..height {
-        let src_start = row * padded_bytes_per_row;
-        let dst_start = row * unpadded_bytes_per_row;
-        dst[dst_start..dst_start + unpadded_bytes_per_row]
-            .copy_from_slice(&padded[src_start..src_start + unpadded_bytes_per_row]);
+    if dst.len() == total_unpadded {
+        for row in 0..height {
+            let src_start = row * padded_bytes_per_row;
+            let dst_start = row * unpadded_bytes_per_row;
+            dst[dst_start..dst_start + unpadded_bytes_per_row]
+                .copy_from_slice(&padded[src_start..src_start + unpadded_bytes_per_row]);
+        }
+    } else {
+        dst.clear();
+        dst.reserve(total_unpadded);
+        for row in 0..height {
+            let src_start = row * padded_bytes_per_row;
+            dst.extend_from_slice(&padded[src_start..src_start + unpadded_bytes_per_row]);
+        }
     }
 }
 
@@ -748,6 +762,138 @@ impl AsyncReadbackRing {
         });
         self.in_flight.push_back(slot_idx);
         true
+    }
+}
+
+/// Non-blocking persistent ring of `MAP_READ | COPY_DST` staging buffers for tightly packed
+/// GPU compute-buffer readbacks (e.g. compute-shader NV12) with zero row-alignment padding
+/// and support for recording into an existing [`wgpu::CommandEncoder`] so compositing and
+/// readback share a single `queue.submit()`.
+pub struct AsyncBufferReadbackRing {
+    slots: Vec<AsyncReadbackSlot>,
+    in_flight: VecDeque<usize>,
+    byte_size: usize,
+}
+
+impl AsyncBufferReadbackRing {
+    /// Creates an 8-slot non-blocking buffer readback ring of exact size `byte_size` (must be
+    /// non-zero and a multiple of 4 bytes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::ReadbackFailed`] if `byte_size == 0` or not 4-byte aligned.
+    pub fn new(device: &wgpu::Device, byte_size: usize) -> GpuResult<Self> {
+        if byte_size == 0 || !byte_size.is_multiple_of(4) {
+            return Err(GpuError::ReadbackFailed(format!(
+                "buffer readback size must be non-zero and 4-byte aligned, got {byte_size}"
+            )));
+        }
+
+        let mut slots = Vec::with_capacity(ASYNC_READBACK_SLOTS);
+        for i in 0..ASYNC_READBACK_SLOTS {
+            let label = format!("robs-gpu-async-buf-readback-{i}");
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&label),
+                size: byte_size as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            slots.push(AsyncReadbackSlot {
+                buffer,
+                state: Arc::new(AtomicU8::new(SLOT_IDLE)),
+            });
+        }
+
+        Ok(Self {
+            slots,
+            in_flight: VecDeque::with_capacity(ASYNC_READBACK_SLOTS),
+            byte_size,
+        })
+    }
+
+    /// Returns the exact tightly packed payload size in bytes.
+    #[must_use]
+    pub fn byte_size(&self) -> usize {
+        self.byte_size
+    }
+
+    /// Drains all completed tightly packed frames in FIFO order using a single bulk `memcpy`,
+    /// reusing pre-allocated buffers from `pool`.
+    pub fn try_drain_ready_with_pool(
+        &mut self,
+        device: &wgpu::Device,
+        pool: &mut Vec<Vec<u8>>,
+    ) -> Vec<Vec<u8>> {
+        let _ = device.poll(wgpu::PollType::Poll);
+        let mut out = Vec::new();
+
+        while let Some(&slot_idx) = self.in_flight.front() {
+            let st = self.slots[slot_idx].state.load(Ordering::Acquire);
+            match st {
+                SLOT_READY => {
+                    self.in_flight.pop_front();
+                    let slot = &self.slots[slot_idx];
+                    if let Ok(mapped) = slot.buffer.slice(..).get_mapped_range() {
+                        let mut packed = pool.pop().unwrap_or_default();
+                        if packed.len() == self.byte_size {
+                            packed.copy_from_slice(&mapped[..self.byte_size]);
+                        } else {
+                            packed.clear();
+                            packed.reserve(self.byte_size);
+                            packed.extend_from_slice(&mapped[..self.byte_size]);
+                        }
+                        out.push(packed);
+                    }
+                    slot.buffer.unmap();
+                    slot.state.store(SLOT_IDLE, Ordering::Release);
+                }
+                SLOT_FAILED => {
+                    self.in_flight.pop_front();
+                    self.slots[slot_idx].state.store(SLOT_IDLE, Ordering::Release);
+                }
+                _ => break,
+            }
+        }
+
+        out
+    }
+
+    /// Reserves an idle staging slot, invokes `before_copy(encoder)` (e.g. NV12 compute dispatch),
+    /// and records `copy_buffer_to_buffer` into `encoder`. Call [`Self::finish_enqueue`] right
+    /// after `queue.submit()` to schedule the non-blocking `map_async`.
+    pub fn try_record_into_encoder<F>(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        src_buffer: &wgpu::Buffer,
+        before_copy: F,
+    ) -> Option<usize>
+    where
+        F: FnOnce(&mut wgpu::CommandEncoder),
+    {
+        let slot_idx = self
+            .slots
+            .iter()
+            .position(|s| s.state.load(Ordering::Acquire) == SLOT_IDLE)?;
+        let slot = &self.slots[slot_idx];
+        slot.state.store(SLOT_PENDING, Ordering::Release);
+
+        before_copy(encoder);
+        encoder.copy_buffer_to_buffer(src_buffer, 0, &slot.buffer, 0, self.byte_size as u64);
+        Some(slot_idx)
+    }
+
+    /// Arms `map_async` for a slot recorded via [`Self::try_record_into_encoder`] immediately
+    /// after the encoder has been submitted to `queue`.
+    pub fn finish_enqueue(&mut self, slot_idx: usize) {
+        let slot = &self.slots[slot_idx];
+        let state_flag = Arc::clone(&slot.state);
+        slot.buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            state_flag.store(
+                if res.is_ok() { SLOT_READY } else { SLOT_FAILED },
+                Ordering::Release,
+            );
+        });
+        self.in_flight.push_back(slot_idx);
     }
 }
 

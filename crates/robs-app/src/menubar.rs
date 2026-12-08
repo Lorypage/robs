@@ -1092,11 +1092,10 @@ fn render_profile_menu(
     runtime: &mut StudioRuntime,
     ui_state: &mut UiState,
 ) {
-    let active_profile = runtime.engine.read().profile.name.clone();
-    let profiles = runtime.list_profiles();
-    let can_remove = profiles.len() > 1;
-
     ui.menu_button("Profile", |ui| {
+        let active_profile = runtime.engine.read().profile.name.clone();
+        let profiles = runtime.list_profiles();
+        let can_remove = profiles.len() > 1;
         if ui.button("New...").clicked() {
             open_name_prompt(ctx, NamePromptKind::NewProfile, "");
             ui.close();
@@ -1188,11 +1187,10 @@ fn render_scene_collection_menu(
     runtime: &mut StudioRuntime,
     ui_state: &mut UiState,
 ) {
-    let active_collection = runtime.engine.read().collection.name.clone();
-    let collections = runtime.list_scene_collections();
-    let can_remove = collections.len() > 1;
-
     ui.menu_button("Scene Collection", |ui| {
+        let active_collection = runtime.engine.read().collection.name.clone();
+        let collections = runtime.list_scene_collections();
+        let can_remove = collections.len() > 1;
         if ui.button("New...").clicked() {
             open_name_prompt(ctx, NamePromptKind::NewCollection, "");
             ui.close();

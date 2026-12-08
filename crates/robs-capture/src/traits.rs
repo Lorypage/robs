@@ -418,9 +418,15 @@ pub trait VideoCaptureSession: Send {
     /// Returns `Ok(None)` if no new frame is ready yet.
     fn try_next_frame(&mut self) -> CaptureResult<Option<CapturedVideoFrame>>;
 
-    /// Non-blocking poll for the next captured video frame that may reuse `reuse` as the
+    /// Non-blocking poll for the next captured video frame that reuses `reuse` as the
     /// backing pixel allocation to eliminate per-frame heap/VM allocation overhead at high FPS.
-    fn try_next_frame_with_buf(&mut self, _reuse: Vec<u8>) -> CaptureResult<Option<CapturedVideoFrame>> {
+    ///
+    /// Taking `&mut Vec<u8>` guarantees that returning `Ok(None)` or `Err(_)` leaves the
+    /// caller's recycled allocation intact instead of dropping an 8+ MB buffer back to the OS.
+    fn try_next_frame_with_buf(
+        &mut self,
+        _reuse: &mut Vec<u8>,
+    ) -> CaptureResult<Option<CapturedVideoFrame>> {
         self.try_next_frame()
     }
 

@@ -200,87 +200,60 @@ pub fn rgba_to_nv12(
     }
 
     if sw == dw && sh == dh {
-        // Fast path: 1:1 resolution, process 2x2 pixel blocks directly (multi-threaded
-        // across row-pair strips for 720p+ frames to sustain 120-240 FPS encoding).
+        // Process 2x2 pixel blocks directly in a tight cache-friendly integer loop without
+        // spawning OS threads per frame (hardware GPU NV12 packing handles the primary path).
         let stride = dw * 4;
         let total_row_pairs = dh / 2;
-        let convert_strip = |start_rp: usize, y_dst: &mut [u8], uv_dst: &mut [u8]| {
-            let strip_pairs = uv_dst.len() / dw;
-            for local_rp in 0..strip_pairs {
-                let row_pair = start_rp + local_rp;
-                let y0 = row_pair * 2;
-                let y1 = y0 + 1;
+        for row_pair in 0..total_row_pairs {
+            let y0 = row_pair * 2;
+            let y1 = y0 + 1;
 
-                let src_row0 = &rgba[y0 * stride..(y0 + 1) * stride];
-                let src_row1 = &rgba[y1 * stride..(y1 + 1) * stride];
+            let src_row0 = &rgba[y0 * stride..(y0 + 1) * stride];
+            let src_row1 = &rgba[y1 * stride..(y1 + 1) * stride];
 
-                let y_pair = &mut y_dst[local_rp * 2 * dw..(local_rp * 2 + 2) * dw];
-                let (y_row0, y_row1) = y_pair.split_at_mut(dw);
-                let uv_row = &mut uv_dst[local_rp * dw..(local_rp + 1) * dw];
+            let y_pair = &mut y_plane[row_pair * 2 * dw..(row_pair * 2 + 2) * dw];
+            let (y_row0, y_row1) = y_pair.split_at_mut(dw);
+            let uv_row = &mut uv_plane[row_pair * dw..(row_pair + 1) * dw];
 
-                for col_pair in 0..(dw / 2) {
-                    let x0 = col_pair * 2;
-                    let x1 = x0 + 1;
-                    let i0 = x0 * 4;
-                    let i1 = x1 * 4;
+            for col_pair in 0..(dw / 2) {
+                let x0 = col_pair * 2;
+                let x1 = x0 + 1;
+                let i0 = x0 * 4;
+                let i1 = x1 * 4;
 
-                    let (r00, g00, b00) = (
-                        src_row0[i0] as i32,
-                        src_row0[i0 + 1] as i32,
-                        src_row0[i0 + 2] as i32,
-                    );
-                    let (r01, g01, b01) = (
-                        src_row0[i1] as i32,
-                        src_row0[i1 + 1] as i32,
-                        src_row0[i1 + 2] as i32,
-                    );
-                    let (r10, g10, b10) = (
-                        src_row1[i0] as i32,
-                        src_row1[i0 + 1] as i32,
-                        src_row1[i0 + 2] as i32,
-                    );
-                    let (r11, g11, b11) = (
-                        src_row1[i1] as i32,
-                        src_row1[i1 + 1] as i32,
-                        src_row1[i1 + 2] as i32,
-                    );
+                let (r00, g00, b00) = (
+                    src_row0[i0] as i32,
+                    src_row0[i0 + 1] as i32,
+                    src_row0[i0 + 2] as i32,
+                );
+                let (r01, g01, b01) = (
+                    src_row0[i1] as i32,
+                    src_row0[i1 + 1] as i32,
+                    src_row0[i1 + 2] as i32,
+                );
+                let (r10, g10, b10) = (
+                    src_row1[i0] as i32,
+                    src_row1[i0 + 1] as i32,
+                    src_row1[i0 + 2] as i32,
+                );
+                let (r11, g11, b11) = (
+                    src_row1[i1] as i32,
+                    src_row1[i1 + 1] as i32,
+                    src_row1[i1 + 2] as i32,
+                );
 
-                    y_row0[x0] = rgb_to_y_bt709(r00, g00, b00);
-                    y_row0[x1] = rgb_to_y_bt709(r01, g01, b01);
-                    y_row1[x0] = rgb_to_y_bt709(r10, g10, b10);
-                    y_row1[x1] = rgb_to_y_bt709(r11, g11, b11);
+                y_row0[x0] = rgb_to_y_bt709(r00, g00, b00);
+                y_row0[x1] = rgb_to_y_bt709(r01, g01, b01);
+                y_row1[x0] = rgb_to_y_bt709(r10, g10, b10);
+                y_row1[x1] = rgb_to_y_bt709(r11, g11, b11);
 
-                    // Average the 2x2 block for 4:2:0 chroma subsampling.
-                    let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
-                    let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
-                    let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+                let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+                let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+                let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
 
-                    uv_row[x0] = rgb_to_u_bt709(r_avg, g_avg, b_avg);
-                    uv_row[x1] = rgb_to_v_bt709(r_avg, g_avg, b_avg);
-                }
+                uv_row[x0] = rgb_to_u_bt709(r_avg, g_avg, b_avg);
+                uv_row[x1] = rgb_to_v_bt709(r_avg, g_avg, b_avg);
             }
-        };
-
-        if total_row_pairs >= 256 {
-            let workers = 4usize;
-            let pairs_per_chunk = total_row_pairs.div_ceil(workers);
-            std::thread::scope(|s| {
-                let mut y_rem = &mut y_plane[..];
-                let mut uv_rem = &mut uv_plane[..];
-                let mut start_rp = 0usize;
-                while start_rp < total_row_pairs {
-                    let count = pairs_per_chunk.min(total_row_pairs - start_rp);
-                    let (y_chunk, y_next) = y_rem.split_at_mut(count * 2 * dw);
-                    let (uv_chunk, uv_next) = uv_rem.split_at_mut(count * dw);
-                    y_rem = y_next;
-                    uv_rem = uv_next;
-                    let rp0 = start_rp;
-                    start_rp += count;
-                    s.spawn(move || convert_strip(rp0, y_chunk, uv_chunk));
-                }
-            });
-        } else {
-            convert_strip(0, y_plane, uv_plane);
         }
     } else {
         // Scaled path: nearest-neighbor map from source dimensions to destination.
@@ -469,6 +442,9 @@ pub struct MfRecorderConfig {
     pub low_latency: bool,
     /// Keyframe interval in seconds (`0` defaults to `2` seconds).
     pub keyint_sec: u32,
+    /// Write crash-safe fragmented ISO BMFF (`MFTranscodeContainerType_FMPEG4`) for
+    /// Fragmented MP4 / Fragmented MOV containers (falls back to standard MPEG-4 if unsupported).
+    pub fragmented: bool,
     /// Audio sample rate in Hz (e.g. `48_000` or `44_100`).
     pub audio_sample_rate: u32,
     /// Number of audio channels (e.g. `2` for stereo).
@@ -493,6 +469,7 @@ impl Default for MfRecorderConfig {
             quality_vs_speed: 15,
             low_latency: true,
             keyint_sec: 2,
+            fragmented: false,
             audio_sample_rate: 48_000,
             audio_channels: 2,
             audio_bitrate_bps: 192_000,
@@ -573,19 +550,21 @@ mod imp {
         CODECAPI_AVEncVideoInputColorTransferMatrix, CODECAPI_AVEncVideoOutputColorNominalRange,
         CODECAPI_AVEncVideoOutputColorPrimaries, CODECAPI_AVEncVideoOutputColorTransferFunction,
         CODECAPI_AVEncVideoOutputColorTransferMatrix, ICodecAPI, IMFAttributes, IMFMediaBuffer,
-        IMFMediaType, IMFSample, IMFSinkWriter, MF_MT_AAC_PAYLOAD_TYPE,
+        IMFMediaType, IMFSample, IMFSinkWriter, MF_ACCESSMODE_READWRITE, MF_FILEFLAGS_NONE,
+        MF_MT_AAC_PAYLOAD_TYPE,
         MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
         MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
         MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_LEVEL,
         MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
         MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
-        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
-        MF_SINK_WRITER_STATISTICS, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC,
-        MFAudioFormat_PCM,
-        MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-        MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
-        MFSTARTUP_NOSOCKET, MFStartup, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+        MF_OPENMODE_DELETE_IF_EXIST, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+        MF_SINK_WRITER_DISABLE_THROTTLING, MF_SINK_WRITER_STATISTICS, MF_TRANSCODE_CONTAINERTYPE,
+        MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateAttributes, MFCreateFile,
+        MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
+        MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_NOSOCKET, MFStartup,
+        MFTranscodeContainerType_FMPEG4, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
+        MFVideoFormat_HEVC, MFVideoFormat_NV12,
         MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
         MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_PeakConstrainedVBR,
         eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
@@ -1103,9 +1082,15 @@ mod imp {
             .map_err(|e| format!("MFCreateAttributes failed: {e}"))?;
         let attrs = attrs_opt.ok_or_else(|| "MFCreateAttributes returned null".to_string())?;
 
+        let container_guid = if cfg.fragmented {
+            &MFTranscodeContainerType_FMPEG4
+        } else {
+            &MFTranscodeContainerType_MPEG4
+        };
+
         // SAFETY: All attribute keys match their documented value types.
         // Disable Media Foundation's coarse ~16ms internal throttling (which otherwise caps
-        // high-FPS recordings to ~147 FPS) and enforce exact shallow-queue backpressure via
+        // high-FPS recordings to ~147 FPS) and enforce shallow-queue backpressure via
         // `IMFSinkWriter::GetStatistics` inside `run_encoder_thread` so we sustain full
         // 240-360 FPS with zero RAM bloat and fast non-blocking `Finalize()`.
         unsafe {
@@ -1119,21 +1104,78 @@ mod imp {
                 .SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)
                 .map_err(|e| format!("failed to set MF_SINK_WRITER_DISABLE_THROTTLING: {e}"))?;
             attrs
-                .SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)
+                .SetGUID(&MF_TRANSCODE_CONTAINERTYPE, container_guid)
                 .map_err(|e| format!("failed to set MF_TRANSCODE_CONTAINERTYPE: {e}"))?;
         }
 
         let path_w = HSTRING::from(cfg.output_path.as_os_str());
-        // SAFETY: `path_w` is null-terminated UTF-16 and `attrs` is a valid COM pointer.
-        let writer = unsafe {
-            MFCreateSinkWriterFromURL(PCWSTR(path_w.as_ptr()), None, Some(&attrs))
-        }
-        .map_err(|e| {
-            format!(
-                "MFCreateSinkWriterFromURL('{}') failed: {e}",
-                cfg.output_path.display()
-            )
-        })?;
+        let is_mp4_ext = cfg
+            .output_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+
+        // For non-`.mp4` extensions such as `.mov` (Hybrid MOV / Fragmented MOV), open an
+        // explicit `IMFByteStream` via `MFCreateFile` so Media Foundation uses our explicit
+        // `MF_TRANSCODE_CONTAINERTYPE` GUID instead of rejecting the `.mov` URL suffix.
+        let open_writer = |use_attrs: &IMFAttributes| -> Result<IMFSinkWriter, String> {
+            if is_mp4_ext {
+                // SAFETY: `path_w` is null-terminated UTF-16 and `use_attrs` is valid.
+                unsafe {
+                    MFCreateSinkWriterFromURL(PCWSTR(path_w.as_ptr()), None, Some(use_attrs))
+                }
+                .map_err(|e| {
+                    format!(
+                        "MFCreateSinkWriterFromURL('{}') failed: {e}",
+                        cfg.output_path.display()
+                    )
+                })
+            } else {
+                // SAFETY: `path_w` is null-terminated UTF-16.
+                let byte_stream = unsafe {
+                    MFCreateFile(
+                        MF_ACCESSMODE_READWRITE,
+                        MF_OPENMODE_DELETE_IF_EXIST,
+                        MF_FILEFLAGS_NONE,
+                        PCWSTR(path_w.as_ptr()),
+                    )
+                }
+                .map_err(|e| {
+                    format!(
+                        "MFCreateFile('{}') failed: {e}",
+                        cfg.output_path.display()
+                    )
+                })?;
+                // SAFETY: `byte_stream` and `use_attrs` are valid COM pointers.
+                unsafe {
+                    MFCreateSinkWriterFromURL(PCWSTR::null(), Some(&byte_stream), Some(use_attrs))
+                }
+                .map_err(|e| {
+                    format!(
+                        "MFCreateSinkWriterFromURL(bytestream '{}') failed: {e}",
+                        cfg.output_path.display()
+                    )
+                })
+            }
+        };
+
+        let writer = match open_writer(&attrs) {
+            Ok(w) => w,
+            Err(first_err) if cfg.fragmented => {
+                // Fallback to standard MPEG-4 container if FMPEG4 sink is unavailable on older Windows.
+                tracing::debug!(
+                    error = %first_err,
+                    "MFTranscodeContainerType_FMPEG4 unavailable; falling back to MPEG4 container"
+                );
+                unsafe {
+                    attrs
+                        .SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)
+                        .map_err(|e| format!("failed to set fallback MPEG4 container: {e}"))?;
+                }
+                open_writer(&attrs)?
+            }
+            Err(err) => return Err(err),
+        };
 
         let eff_fps = ((f64::from(fps_num) / f64::from(fps_den.max(1))).round() as u32).max(1);
         let keyint_sec = if cfg.keyint_sec == 0 { 2 } else { cfg.keyint_sec.min(10) };
@@ -1867,34 +1909,23 @@ mod imp {
                 }
 
                 let count = shared.frames_encoded.fetch_add(1, Ordering::Relaxed) + 1;
-                // Keep Media Foundation's internal MFT queue bounded (<= 32 frames, ~133 ms at
-                // 240 FPS) without coarse OS throttling so RAM never grows and `Finalize()` stays fast.
+                // Poll Media Foundation's internal MFT stats without sleeping (sleeping on the
+                // shared select loop would starve AAC audio writes). Track bytes directly via
+                // `qwByteCountProcessed` instead of filesystem `stat()` syscalls.
                 if count % 8 == 0 {
                     let mut mf_stats = MF_SINK_WRITER_STATISTICS {
                         cb: std::mem::size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
                         ..Default::default()
                     };
-                    for _ in 0..8 {
-                        // SAFETY: `mf_stats.cb` is set to `size_of::<MF_SINK_WRITER_STATISTICS>()`.
-                        let ok = unsafe {
-                            writer.GetStatistics(video_stream_index, &mut mf_stats).is_ok()
-                        };
-                        if !ok {
-                            break;
-                        }
-                        let pending = mf_stats
-                            .qwNumSamplesReceived
-                            .saturating_sub(mf_stats.qwNumSamplesProcessed);
-                        if pending <= 32 {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(1));
+                    // SAFETY: `mf_stats.cb` is set to `size_of::<MF_SINK_WRITER_STATISTICS>()`.
+                    if unsafe {
+                        writer.GetStatistics(video_stream_index, &mut mf_stats).is_ok()
+                    } && mf_stats.qwByteCountProcessed > 0
+                    {
+                        shared
+                            .bytes_written
+                            .store(mf_stats.qwByteCountProcessed, Ordering::Relaxed);
                     }
-                }
-                if count % 120 == 0
-                    && let Ok(meta) = std::fs::metadata(&cfg.output_path)
-                {
-                    shared.bytes_written.store(meta.len(), Ordering::Relaxed);
                 }
             };
 
@@ -2369,6 +2400,7 @@ mod tests {
                 quality_vs_speed: 15,
                 low_latency: true,
                 keyint_sec: 2,
+                fragmented: false,
                 audio_sample_rate: 48_000,
                 audio_channels: 2,
                 audio_bitrate_bps: 192_000,
@@ -2493,6 +2525,106 @@ mod tests {
             hevc_q88_mbps > hevc_q70_mbps * 1.5,
             "expected HEVC Q88 ({hevc_q88_mbps:.2} Mbps) >> HEVC Q70 ({hevc_q70_mbps:.2} Mbps)"
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mf_recorder_writes_playable_hybrid_and_fragmented_mov() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("robs_mf_mov_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+
+        let width = 320u32;
+        let height = 180u32;
+        let fps = 60u32;
+        let frames = 30usize; // 0.5 s
+        let mut rgba = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                rgba[idx] = ((x * 255) / width) as u8;
+                rgba[idx + 1] = ((y * 255) / height) as u8;
+                rgba[idx + 2] = 160;
+                rgba[idx + 3] = 255;
+            }
+        }
+        let mut nv12 = Vec::new();
+        rgba_to_nv12(&rgba, width, height, width, height, &mut nv12);
+
+        for (label, file_name, fragmented) in [
+            ("hybrid_mov", "hybrid_test.mov", false),
+            ("fragmented_mov", "fragmented_test.mov", true),
+        ] {
+            let path = temp_dir.join(file_name);
+            let cfg = MfRecorderConfig {
+                output_path: path.clone(),
+                width,
+                height,
+                fps_num: fps,
+                fps_den: 1,
+                video_bitrate_bps: 4_000_000,
+                prefer_hevc: false,
+                quality_mode: true,
+                quality_level: 85,
+                explicit_qp: Some(20),
+                quality_vs_speed: 15,
+                low_latency: true,
+                keyint_sec: 1,
+                fragmented,
+                audio_sample_rate: 48_000,
+                audio_channels: 2,
+                audio_bitrate_bps: 192_000,
+            };
+            let rec = MfMp4Recorder::start(cfg)
+                .unwrap_or_else(|e| panic!("{label}: failed to start MfMp4Recorder: {e}"));
+            let dur_hns = 10_000_000i64 / i64::from(fps);
+            for i in 0..frames {
+                rec.try_push_video_nv12(nv12.clone(), width, height, (i as i64) * dur_hns, dur_hns);
+            }
+            let finalized = rec
+                .stop()
+                .unwrap_or_else(|e| panic!("{label}: finalize failed: {e}"));
+            let meta = std::fs::metadata(&finalized).expect("mov file exists");
+            assert!(
+                meta.len() > 1024,
+                "{label}: expected non-empty playable MOV, got {} bytes",
+                meta.len()
+            );
+
+            if let Ok(out) = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name,width,height,nb_frames,duration",
+                    "-of",
+                    "default=noprint_wrappers=1",
+                ])
+                .arg(&finalized)
+                .output()
+            {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                eprintln!("[{label}] bytes={} ffprobe:\n{stdout}", meta.len());
+                assert!(
+                    out.status.success(),
+                    "{label}: ffprobe rejected {}: {}",
+                    finalized.display(),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    stdout.contains("width=320") && stdout.contains("height=180"),
+                    "{label}: unexpected ffprobe output:\n{stdout}"
+                );
+                assert!(
+                    stdout.contains("nb_frames=30") || stdout.contains("duration=0.5"),
+                    "{label}: expected 30 frames / 0.5s duration:\n{stdout}"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

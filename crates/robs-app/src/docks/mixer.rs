@@ -867,10 +867,13 @@ fn render_horizontal_source_strip(
                 if entry.volume_locked {
                     slider_resp.on_disabled_hover_text("Volume locked - unlock from menu");
                 } else {
-                    slider_resp.on_hover_text(format!(
-                        "{} (double-click to reset to 0.0 dB)",
-                        format_db_readout(entry.volume)
-                    ));
+                    let vol = entry.volume;
+                    slider_resp.on_hover_ui(move |ui| {
+                        ui.label(format!(
+                            "{} (double-click to reset to 0.0 dB)",
+                            format_db_readout(vol)
+                        ));
+                    });
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1062,10 +1065,13 @@ fn render_vertical_source_column(
                         if entry.volume_locked {
                             slider_resp.on_disabled_hover_text("Volume locked - unlock from menu");
                         } else {
-                            slider_resp.on_hover_text(format!(
-                                "{} (double-click to reset to 0.0 dB)",
-                                format_db_readout(entry.volume)
-                            ));
+                            let vol = entry.volume;
+                            slider_resp.on_hover_ui(move |ui| {
+                                ui.label(format!(
+                                    "{} (double-click to reset to 0.0 dB)",
+                                    format_db_readout(vol)
+                                ));
+                            });
                         }
 
                         paint_volume_meter_sized(
@@ -1932,7 +1938,7 @@ fn paint_volume_meter_sized(
             painter.text(
                 pos2(label_x, label_y),
                 Align2::LEFT_CENTER,
-                format!("{}", db as i32),
+                static_db_tick_label(db as i32),
                 font.clone(),
                 scale_label_color,
             );
@@ -2079,10 +2085,31 @@ fn paint_volume_meter_sized(
             painter.text(
                 pos2(x, label_y),
                 align,
-                format!("{db_i}"),
+                static_db_tick_label(db_i),
                 font.clone(),
                 scale_label_color,
             );
+        }
+    }
+
+    /// Zero-allocation static label lookup for standard OBS audio meter dB tick marks.
+    #[inline]
+    const fn static_db_tick_label(db: i32) -> &'static str {
+        match db {
+            -60 => "-60",
+            -55 => "-55",
+            -50 => "-50",
+            -45 => "-45",
+            -40 => "-40",
+            -35 => "-35",
+            -30 => "-30",
+            -25 => "-25",
+            -20 => "-20",
+            -15 => "-15",
+            -10 => "-10",
+            -5 => "-5",
+            0 => "0",
+            _ => "",
         }
     }
 

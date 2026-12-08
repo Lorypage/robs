@@ -844,7 +844,6 @@ fn attach_source_context_menu(
 ) {
     let item_id = row.item_id;
     let source_id = row.source_id;
-    let name = row.name.clone();
     let is_group = row.is_group;
     let is_child = row.is_child;
     let has_audio = row.has_audio;
@@ -855,6 +854,7 @@ fn attach_source_context_menu(
     let current_method = row.blend_method;
 
     response.context_menu(|ui| {
+        let name = row.name.clone();
         ui.menu_button("Add", |ui| {
             render_add_source_menu_items(ui, action);
         });

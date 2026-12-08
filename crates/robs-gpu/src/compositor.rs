@@ -36,7 +36,10 @@ use crate::blend::{REPLACE_BLEND, blend_state_for_mode};
 use crate::context::GpuContext;
 use crate::error::{GpuError, GpuResult};
 use crate::filters::{VideoFilterParams, VideoFilterPipeline};
-use crate::target::{AsyncReadbackRing, DEFAULT_TARGET_FORMAT, RenderTarget, readback_texture_rgba8};
+use crate::target::{
+    AsyncBufferReadbackRing, AsyncReadbackRing, DEFAULT_TARGET_FORMAT, RenderTarget,
+    readback_texture_rgba8,
+};
 use crate::transitions::{TransitionParams, TransitionPipeline};
 
 /// Embedded WGSL source for textured and solid-color quad compositing.
@@ -45,8 +48,14 @@ const COMPOSITE_SHADER_SRC: &str = include_str!("shaders/composite.wgsl");
 /// Embedded WGSL source for all five OBS-compatible output resampling scalers.
 const SCALERS_SHADER_SRC: &str = include_str!("shaders/scalers.wgsl");
 
-/// Embedded WGSL source for GPU RGBA8 -> BT.709 limited-range NV12 packing.
+/// Embedded WGSL source for GPU RGBA8 -> BT.709 limited-range NV12 packing (fragment fallback).
 const NV12_PACK_SHADER_SRC: &str = include_str!("shaders/nv12_pack.wgsl");
+
+/// Embedded WGSL source for high-throughput compute-shader tightly-packed NV12 encoding.
+const NV12_PACK_COMPUTE_SHADER_SRC: &str = include_str!("shaders/nv12_pack_compute.wgsl");
+
+/// Initial number of dynamic-offset [`CompositeUniforms`] slots in the persistent GPU uniform buffer.
+const INITIAL_COMPOSITE_UNIFORM_SLOTS: usize = 256;
 
 /// Maximum allowed nested scene recursion depth to prevent runaway nesting.
 const MAX_SCENE_RECURSION_DEPTH: usize = 8;
@@ -106,23 +115,41 @@ struct Nv12PackUniforms {
     out_height: u32,
 }
 
-/// Precompiled GPU pipeline for packing `output_target` into an `R8Unorm` BT.709 NV12 frame.
+/// Precompiled GPU pipelines for packing `program`/`output` into BT.709 NV12 frames.
 struct Nv12PackPipeline {
     bind_group_layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    compute_bgl: wgpu::BindGroupLayout,
+    compute_pipeline: wgpu::ComputePipeline,
 }
 
-/// Lazily allocated GPU `R8Unorm` target, cached bind group, and 4-slot async readback ring
-/// for zero-CPU-cost BT.709 NV12 frame readback.
+/// Active GPU-to-CPU NV12 readback backend (tightly packed compute buffer or fragment fallback).
+enum Nv12ReadbackBackend {
+    /// Zero-padding compute-shader path (`nv12_w % 4 == 0`): 1/3rd texture reads, single `memcpy`.
+    Compute {
+        packed_buf: wgpu::Buffer,
+        ring: AsyncBufferReadbackRing,
+        bind_group: wgpu::BindGroup,
+        workgroups_x: u32,
+        workgroups_y: u32,
+    },
+    /// Fragment fallback for resolutions whose even width is not divisible by 4 (e.g. `1366x768`).
+    Fragment {
+        target: RenderTarget,
+        ring: AsyncReadbackRing,
+        bind_group: wgpu::BindGroup,
+    },
+}
+
+/// Lazily allocated GPU NV12 packer state and 8-slot async readback ring.
 struct Nv12ReadbackState {
-    target: RenderTarget,
-    ring: AsyncReadbackRing,
-    bind_group: wgpu::BindGroup,
+    backend: Nv12ReadbackBackend,
     src_size: (u32, u32),
     nv12_size: (u32, u32),
+    uses_program_target: bool,
 }
 
-/// Uploaded GPU texture and generation stamp for a video source.
+/// Uploaded GPU texture, cached compositor bind groups, and generation stamp for a video source.
 pub struct SourceTexture {
     /// Width of the uploaded texture in pixels.
     pub width: u32,
@@ -136,6 +163,10 @@ pub struct SourceTexture {
     pub texture: wgpu::Texture,
     /// Default 2D texture view covering mip level 0.
     pub view: wgpu::TextureView,
+    /// Cached compositor bind group using the linear sampler and dynamic uniform buffer.
+    linear_bg: wgpu::BindGroup,
+    /// Cached compositor bind group using the nearest-neighbor sampler and dynamic uniform buffer.
+    nearest_bg: wgpu::BindGroup,
     /// Monotonic frame generation used to skip redundant uploads.
     pub generation: u64,
 }
@@ -168,6 +199,12 @@ pub struct SceneCompositor {
     format: wgpu::TextureFormat,
     composite_bgl: wgpu::BindGroupLayout,
     composite_pipelines: [wgpu::RenderPipeline; 7],
+    /// Persistent dynamic-offset uniform buffer shared across all quads in a frame (zero per-quad GPU allocs).
+    composite_uniform_buf: wgpu::Buffer,
+    composite_uniform_stride: u32,
+    composite_uniform_capacity: usize,
+    /// Reusable CPU byte staging buffer uploaded in one `queue.write_buffer` per frame.
+    uniform_staging: Vec<u8>,
     scalers: ScalerPipelines,
     nv12_pack: Nv12PackPipeline,
     filters: VideoFilterPipeline,
@@ -176,6 +213,11 @@ pub struct SceneCompositor {
     nearest_sampler: wgpu::Sampler,
     _fallback_white_tex: wgpu::Texture,
     fallback_white_view: wgpu::TextureView,
+    fallback_white_bg: wgpu::BindGroup,
+    scratch_a_linear_bg: wgpu::BindGroup,
+    scratch_a_nearest_bg: wgpu::BindGroup,
+    scratch_b_linear_bg: wgpu::BindGroup,
+    scratch_b_nearest_bg: wgpu::BindGroup,
     sources: HashMap<SourceId, SourceTexture>,
     preview_target: RenderTarget,
     program_target: RenderTarget,
@@ -184,6 +226,10 @@ pub struct SceneCompositor {
     scratch_a: RenderTarget,
     scratch_b: RenderTarget,
     output_target: RenderTarget,
+    /// When `true`, Normal Mode skipped copying `program_target -> preview_target`.
+    preview_shares_program: bool,
+    /// When `true`, `base_size == output_size` skipped copying `program_target -> output_target`.
+    output_shares_program: bool,
     async_readback: Option<AsyncReadbackRing>,
     async_nv12_readback: Option<Nv12ReadbackState>,
 }
@@ -235,6 +281,20 @@ impl SceneCompositor {
 
         let (fallback_white_tex, fallback_white_view) = Self::create_fallback_white(&ctx, format);
 
+        let align = device
+            .limits()
+            .min_uniform_buffer_offset_alignment
+            .max(256);
+        let uniform_size = std::mem::size_of::<CompositeUniforms>() as u32;
+        let composite_uniform_stride = uniform_size.div_ceil(align) * align;
+        let composite_uniform_capacity = INITIAL_COMPOSITE_UNIFORM_SLOTS;
+        let composite_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("robs-gpu-composite-uniform-ring"),
+            size: u64::from(composite_uniform_stride) * (composite_uniform_capacity as u64),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let preview_target = RenderTarget::new(
             device,
             base_width,
@@ -285,6 +345,42 @@ impl SceneCompositor {
             "robs-gpu-output",
         )?;
 
+        let fallback_white_bg = Self::make_composite_bg(
+            device,
+            &composite_bgl,
+            &composite_uniform_buf,
+            &fallback_white_view,
+            &nearest_sampler,
+        );
+        let scratch_a_linear_bg = Self::make_composite_bg(
+            device,
+            &composite_bgl,
+            &composite_uniform_buf,
+            scratch_a.view(),
+            &linear_sampler,
+        );
+        let scratch_a_nearest_bg = Self::make_composite_bg(
+            device,
+            &composite_bgl,
+            &composite_uniform_buf,
+            scratch_a.view(),
+            &nearest_sampler,
+        );
+        let scratch_b_linear_bg = Self::make_composite_bg(
+            device,
+            &composite_bgl,
+            &composite_uniform_buf,
+            scratch_b.view(),
+            &linear_sampler,
+        );
+        let scratch_b_nearest_bg = Self::make_composite_bg(
+            device,
+            &composite_bgl,
+            &composite_uniform_buf,
+            scratch_b.view(),
+            &nearest_sampler,
+        );
+
         Ok(Self {
             ctx,
             base_size: (base_width, base_height),
@@ -292,6 +388,12 @@ impl SceneCompositor {
             format,
             composite_bgl,
             composite_pipelines,
+            composite_uniform_buf,
+            composite_uniform_stride,
+            composite_uniform_capacity,
+            uniform_staging: Vec::with_capacity(
+                (composite_uniform_stride as usize) * 16,
+            ),
             scalers,
             nv12_pack,
             filters,
@@ -300,6 +402,11 @@ impl SceneCompositor {
             nearest_sampler,
             _fallback_white_tex: fallback_white_tex,
             fallback_white_view,
+            fallback_white_bg,
+            scratch_a_linear_bg,
+            scratch_a_nearest_bg,
+            scratch_b_linear_bg,
+            scratch_b_nearest_bg,
             sources: HashMap::new(),
             preview_target,
             program_target,
@@ -308,9 +415,98 @@ impl SceneCompositor {
             scratch_a,
             scratch_b,
             output_target,
+            preview_shares_program: false,
+            output_shares_program: base_width == output_width && base_height == output_height,
             async_readback: None,
             async_nv12_readback: None,
         })
+    }
+
+    fn make_composite_bg(
+        device: &wgpu::Device,
+        bgl: &wgpu::BindGroupLayout,
+        uniform_buf: &wgpu::Buffer,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        let binding_size = std::num::NonZeroU64::new(std::mem::size_of::<CompositeUniforms>() as u64);
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("robs-gpu-composite-bg"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: uniform_buf,
+                        offset: 0,
+                        size: binding_size,
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        })
+    }
+
+    fn rebuild_cached_bind_groups(&mut self) {
+        let device = self.ctx.device();
+        self.fallback_white_bg = Self::make_composite_bg(
+            device,
+            &self.composite_bgl,
+            &self.composite_uniform_buf,
+            &self.fallback_white_view,
+            &self.nearest_sampler,
+        );
+        self.scratch_a_linear_bg = Self::make_composite_bg(
+            device,
+            &self.composite_bgl,
+            &self.composite_uniform_buf,
+            self.scratch_a.view(),
+            &self.linear_sampler,
+        );
+        self.scratch_a_nearest_bg = Self::make_composite_bg(
+            device,
+            &self.composite_bgl,
+            &self.composite_uniform_buf,
+            self.scratch_a.view(),
+            &self.nearest_sampler,
+        );
+        self.scratch_b_linear_bg = Self::make_composite_bg(
+            device,
+            &self.composite_bgl,
+            &self.composite_uniform_buf,
+            self.scratch_b.view(),
+            &self.linear_sampler,
+        );
+        self.scratch_b_nearest_bg = Self::make_composite_bg(
+            device,
+            &self.composite_bgl,
+            &self.composite_uniform_buf,
+            self.scratch_b.view(),
+            &self.nearest_sampler,
+        );
+        for tex in self.sources.values_mut() {
+            tex.linear_bg = Self::make_composite_bg(
+                device,
+                &self.composite_bgl,
+                &self.composite_uniform_buf,
+                &tex.view,
+                &self.linear_sampler,
+            );
+            tex.nearest_bg = Self::make_composite_bg(
+                device,
+                &self.composite_bgl,
+                &self.composite_uniform_buf,
+                &tex.view,
+                &self.nearest_sampler,
+            );
+        }
     }
 
     fn build_composite_pipelines(
@@ -330,8 +526,10 @@ impl SceneCompositor {
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<CompositeUniforms>() as u64,
+                        ),
                     },
                     count: None,
                 },
@@ -566,9 +764,64 @@ impl SceneCompositor {
             cache: None,
         });
 
+        let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("robs-gpu-nv12-pack-compute-shader"),
+            source: wgpu::ShaderSource::Wgsl(NV12_PACK_COMPUTE_SHADER_SRC.into()),
+        });
+        let compute_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("robs-gpu-nv12-pack-compute-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let compute_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("robs-gpu-nv12-pack-compute-layout"),
+            bind_group_layouts: &[Some(&compute_bgl)],
+            immediate_size: 0,
+        });
+        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("robs-gpu-nv12-pack-compute-pipeline"),
+            layout: Some(&compute_layout),
+            module: &compute_shader,
+            entry_point: Some("cs_nv12_pack"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
         Nv12PackPipeline {
             bind_group_layout,
             pipeline,
+            compute_bgl,
+            compute_pipeline,
         }
     }
 
@@ -652,8 +905,10 @@ impl SceneCompositor {
 
         self.base_size = (base_width, base_height);
         self.output_size = (output_width, output_height);
+        self.output_shares_program = base_width == output_width && base_height == output_height;
         self.async_readback = None;
         self.async_nv12_readback = None;
+        self.rebuild_cached_bind_groups();
         Ok(())
     }
 
@@ -801,6 +1056,21 @@ impl SceneCompositor {
         );
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let device = self.ctx.device();
+        let linear_bg = Self::make_composite_bg(
+            device,
+            &self.composite_bgl,
+            &self.composite_uniform_buf,
+            &view,
+            &self.linear_sampler,
+        );
+        let nearest_bg = Self::make_composite_bg(
+            device,
+            &self.composite_bgl,
+            &self.composite_uniform_buf,
+            &view,
+            &self.nearest_sampler,
+        );
         self.sources.insert(
             source_id,
             SourceTexture {
@@ -810,6 +1080,8 @@ impl SceneCompositor {
                 force_opaque,
                 texture,
                 view,
+                linear_bg,
+                nearest_bg,
                 generation,
             },
         );
@@ -824,13 +1096,13 @@ impl SceneCompositor {
     /// Renders the current Preview, Program (including any active scene transition), and
     /// optionally scaled Output frame from `engine`.
     ///
-    /// - When Studio Mode is disabled and no transition is active, the Program render is
-    ///   copied directly into [`Self::preview_target`] without re-rendering the scene.
-    /// - When `engine.active_transition` is active, outgoing (`from_scene`) and incoming
-    ///   (`to_scene`) scenes are rendered into `transition_a` and `transition_b` and blended
-    ///   into [`Self::program_target`] via [`TransitionPipeline`].
-    /// - When `scale_output` is `true`, [`Self::program_target`] is resampled into
-    ///   [`Self::output_target`] using `engine.profile.video.scale_type`.
+    /// - When Studio Mode is disabled and no transition is active, skips the redundant
+    ///   `program_target -> preview_target` GPU VRAM copy and shares `program_target` directly.
+    /// - When `base_size == output_size`, skips the redundant `program_target -> output_target`
+    ///   GPU VRAM copy and samples `program_target` directly during output readback / NV12 pack.
+    /// - All quad uniforms for the frame are batched into a single persistent dynamic-offset
+    ///   uniform buffer with cached per-source bind groups (zero per-frame GPU buffer/bind-group
+    ///   allocations) and direct quads are drawn in a single `RenderPass`.
     ///
     /// # Errors
     ///
@@ -841,6 +1113,42 @@ impl SceneCompositor {
         elapsed_sec: f32,
         scale_output: bool,
     ) -> GpuResult<()> {
+        let mut empty_pool = Vec::new();
+        let _ = self.render_frame_inner(engine, elapsed_sec, scale_output, false, &mut empty_pool)?;
+        Ok(())
+    }
+
+    /// Single-submission fast path for high-FPS recording: composites the scene, scales output
+    /// (only if `base_size != output_size`), dispatches GPU compute NV12 packing, and schedules
+    /// async staging readback in **one `CommandEncoder` and one `queue.submit()`** per frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`GpuError`] if GPU command encoding or resource access fails.
+    pub fn render_frame_and_poll_nv12_with_pool(
+        &mut self,
+        engine: &StudioEngine,
+        elapsed_sec: f32,
+        scale_output: bool,
+        enqueue_nv12: bool,
+        pool: &mut Vec<Vec<u8>>,
+    ) -> GpuResult<Vec<(u32, u32, Vec<u8>)>> {
+        self.render_frame_inner(engine, elapsed_sec, scale_output, enqueue_nv12, pool)
+    }
+
+    fn render_frame_inner(
+        &mut self,
+        engine: &StudioEngine,
+        elapsed_sec: f32,
+        scale_output: bool,
+        enqueue_nv12: bool,
+        nv12_pool: &mut Vec<Vec<u8>>,
+    ) -> GpuResult<Vec<(u32, u32, Vec<u8>)>> {
+        let mut uniform_staging = std::mem::take(&mut self.uniform_staging);
+        uniform_staging.clear();
+        let stride = self.composite_uniform_stride;
+        let capacity = self.composite_uniform_capacity;
+
         let mut encoder =
             self.ctx
                 .device()
@@ -859,6 +1167,9 @@ impl SceneCompositor {
                     from_scene,
                     &self.transition_a,
                     elapsed_sec,
+                    stride,
+                    capacity,
+                    &mut uniform_staging,
                 );
             } else {
                 self.clear_target(&mut encoder, &self.transition_a);
@@ -871,6 +1182,9 @@ impl SceneCompositor {
                     to_scene,
                     &self.transition_b,
                     elapsed_sec,
+                    stride,
+                    capacity,
+                    &mut uniform_staging,
                 );
             } else {
                 self.clear_target(&mut encoder, &self.transition_b);
@@ -902,55 +1216,110 @@ impl SceneCompositor {
                 program_scene,
                 &self.program_target,
                 elapsed_sec,
+                stride,
+                capacity,
+                &mut uniform_staging,
             );
         } else {
             self.clear_target(&mut encoder, &self.program_target);
         }
 
-        // 2. Render Preview target (share Program render when Studio Mode is off and no
-        //    transition is active).
+        // 2. Preview target: in Normal Mode without an active transition, `program_target` IS the
+        //    preview — skip the full-canvas VRAM copy (saves ~2-8 GB/s GPU bandwidth at 240 FPS).
         let can_share_program = !studio_mode && engine.active_transition.is_none();
-        if can_share_program {
-            encoder.copy_texture_to_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: self.program_target.texture(),
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: self.preview_target.texture(),
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: self.base_size.0,
-                    height: self.base_size.1,
-                    depth_or_array_layers: 1,
-                },
-            );
-        } else if let Some(preview_scene) =
-            engine.preview_scene().or_else(|| engine.program_scene())
-        {
-            self.render_scene_into(
-                &mut encoder,
-                engine,
-                preview_scene,
-                &self.preview_target,
-                elapsed_sec,
-            );
-        } else {
-            self.clear_target(&mut encoder, &self.preview_target);
+        self.preview_shares_program = can_share_program;
+        if !can_share_program {
+            if let Some(preview_scene) =
+                engine.preview_scene().or_else(|| engine.program_scene())
+            {
+                self.render_scene_into(
+                    &mut encoder,
+                    engine,
+                    preview_scene,
+                    &self.preview_target,
+                    elapsed_sec,
+                    stride,
+                    capacity,
+                    &mut uniform_staging,
+                );
+            } else {
+                self.clear_target(&mut encoder, &self.preview_target);
+            }
         }
 
-        // 3. Optionally rescale Program into Output target.
-        if scale_output {
+        // 3. Optionally rescale Program into Output target (skip 1:1 VRAM copy when base == output).
+        self.output_shares_program = self.base_size == self.output_size;
+        if scale_output && !self.output_shares_program {
             self.scale_program_to_output(&mut encoder, engine.profile.video.scale_type);
         }
 
+        // Upload all batched quad uniforms in one call before submitting the command buffer.
+        if !uniform_staging.is_empty() {
+            let max_bytes = (self.composite_uniform_stride as usize) * self.composite_uniform_capacity;
+            let upload_len = uniform_staging.len().min(max_bytes);
+            self.ctx
+                .queue()
+                .write_buffer(&self.composite_uniform_buf, 0, &uniform_staging[..upload_len]);
+        }
+        self.uniform_staging = uniform_staging;
+
+        // 4. Optionally drain completed NV12 frames AND record GPU compute NV12 + staging copy
+        //    directly into the SAME CommandEncoder (single queue.submit() per frame!).
+        let mut nv12_ready = Vec::new();
+        let mut pending_compute_slot: Option<usize> = None;
+        let mut fallback_enqueue_separate = false;
+
+        if enqueue_nv12 {
+            self.ensure_nv12_readback_state();
+            if let Some(state) = self.async_nv12_readback.as_mut() {
+                let (nv12_w, nv12_h) = state.nv12_size;
+                let device = self.ctx.device();
+                match &mut state.backend {
+                    Nv12ReadbackBackend::Compute {
+                        packed_buf,
+                        ring,
+                        bind_group,
+                        workgroups_x,
+                        workgroups_y,
+                    } => {
+                        for bytes in ring.try_drain_ready_with_pool(device, nv12_pool) {
+                            nv12_ready.push((nv12_w, nv12_h, bytes));
+                        }
+                        let pipeline = &self.nv12_pack.compute_pipeline;
+                        let bg = &*bind_group;
+                        let wg_x = *workgroups_x;
+                        let wg_y = *workgroups_y;
+                        pending_compute_slot =
+                            ring.try_record_into_encoder(&mut encoder, packed_buf, |enc| {
+                                let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("robs-gpu-nv12-pack-compute"),
+                                    timestamp_writes: None,
+                                });
+                                cpass.set_pipeline(pipeline);
+                                cpass.set_bind_group(0, bg, &[]);
+                                cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                            });
+                    }
+                    Nv12ReadbackBackend::Fragment { .. } => {
+                        fallback_enqueue_separate = true;
+                    }
+                }
+            }
+        }
+
         self.ctx.queue().submit(std::iter::once(encoder.finish()));
-        Ok(())
+
+        if let Some(slot_idx) = pending_compute_slot {
+            if let Some(state) = self.async_nv12_readback.as_mut() {
+                if let Nv12ReadbackBackend::Compute { ring, .. } = &mut state.backend {
+                    ring.finish_enqueue(slot_idx);
+                }
+            }
+        } else if fallback_enqueue_separate {
+            nv12_ready = self.poll_async_output_nv12_with_pool(true, nv12_pool);
+        }
+
+        Ok(nv12_ready)
     }
 
     fn clear_target(&self, encoder: &mut wgpu::CommandEncoder, target: &RenderTarget) {
@@ -972,6 +1341,7 @@ impl SceneCompositor {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_scene_into(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -979,10 +1349,14 @@ impl SceneCompositor {
         scene: &Scene,
         target: &RenderTarget,
         elapsed_sec: f32,
+        stride: u32,
+        capacity: usize,
+        uniform_staging: &mut Vec<u8>,
     ) {
-        self.clear_target(encoder, target);
         let mut visited_scenes = HashSet::new();
         visited_scenes.insert(scene.id);
+        let mut pending_batch: Vec<(&wgpu::BindGroup, BlendMode, u32)> = Vec::new();
+        let mut target_cleared = false;
         self.render_items_into(
             encoder,
             engine,
@@ -992,7 +1366,17 @@ impl SceneCompositor {
             elapsed_sec,
             &mut visited_scenes,
             0,
+            stride,
+            capacity,
+            uniform_staging,
+            &mut pending_batch,
+            &mut target_cleared,
         );
+        if !pending_batch.is_empty() {
+            self.flush_quad_batch(encoder, target, &pending_batch, !target_cleared);
+        } else if !target_cleared {
+            self.clear_target(encoder, target);
+        }
     }
 
     /// Resolves a nested [`Scene`] referenced by `item` when it points to a scene source.
@@ -1038,8 +1422,8 @@ impl SceneCompositor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_items_into(
-        &self,
+    fn render_items_into<'a>(
+        &'a self,
         encoder: &mut wgpu::CommandEncoder,
         engine: &StudioEngine,
         items: &[SceneItem],
@@ -1048,6 +1432,11 @@ impl SceneCompositor {
         elapsed_sec: f32,
         visited_scenes: &mut HashSet<SceneId>,
         depth: usize,
+        stride: u32,
+        capacity: usize,
+        uniform_staging: &mut Vec<u8>,
+        pending_batch: &mut Vec<(&'a wgpu::BindGroup, BlendMode, u32)>,
+        target_cleared: &mut bool,
     ) {
         let canvas_w = target.width() as f32;
         let canvas_h = target.height() as f32;
@@ -1075,6 +1464,11 @@ impl SceneCompositor {
                     elapsed_sec,
                     visited_scenes,
                     depth,
+                    stride,
+                    capacity,
+                    uniform_staging,
+                    pending_batch,
+                    target_cleared,
                 );
                 continue;
             }
@@ -1102,17 +1496,18 @@ impl SceneCompositor {
                         elapsed_sec,
                         visited_scenes,
                         depth + 1,
+                        stride,
+                        capacity,
+                        uniform_staging,
+                        pending_batch,
+                        target_cleared,
                     );
                     visited_scenes.remove(&nested_scene.id);
                 }
                 continue;
             }
 
-            let sampler = if item.scale_filter == ScaleType::Point {
-                &self.nearest_sampler
-            } else {
-                &self.linear_sampler
-            };
+            let use_nearest = item.scale_filter == ScaleType::Point;
 
             if let Some(src_tex) = self.sources.get(&item.source_id) {
                 let src_w = src_tex.width as f32;
@@ -1128,42 +1523,67 @@ impl SceneCompositor {
                 );
 
                 let opaque_flag = if src_tex.force_opaque { 1.0 } else { 0.0 };
+                let src_bg = if use_nearest {
+                    &src_tex.nearest_bg
+                } else {
+                    &src_tex.linear_bg
+                };
                 if active_filters.is_empty() {
-                    self.draw_quad(
-                        encoder,
-                        target,
-                        &src_tex.view,
-                        sampler,
-                        item.blend_mode,
-                        wgpu::LoadOp::Load,
+                    if let Some(offset) = Self::stage_uniform(
+                        uniform_staging,
+                        stride,
+                        capacity,
                         CompositeUniforms {
                             mvp: mvp.to_cols_array_2d(),
                             uv_rect,
                             color: [1.0, 1.0, 1.0, 1.0],
                             flags: [0.0, 1.0, 1.0, opaque_flag],
                         },
-                    );
+                    ) {
+                        pending_batch.push((src_bg, item.blend_mode, offset));
+                    }
                 } else {
-                    let filtered_view = self.run_filter_chain_from_texture(
+                    if !pending_batch.is_empty() {
+                        self.flush_quad_batch(encoder, target, pending_batch, !*target_cleared);
+                        pending_batch.clear();
+                        *target_cleared = true;
+                    } else if !*target_cleared {
+                        self.clear_target(encoder, target);
+                        *target_cleared = true;
+                    }
+                    let result_is_a = self.run_filter_chain_from_bg(
                         encoder,
-                        &src_tex.view,
+                        &src_tex.linear_bg,
                         opaque_flag,
                         &active_filters,
+                        stride,
+                        capacity,
+                        uniform_staging,
                     );
-                    self.draw_quad(
-                        encoder,
-                        target,
-                        filtered_view,
-                        sampler,
-                        item.blend_mode,
-                        wgpu::LoadOp::Load,
+                    let filtered_bg = match (result_is_a, use_nearest) {
+                        (true, false) => &self.scratch_a_linear_bg,
+                        (true, true) => &self.scratch_a_nearest_bg,
+                        (false, false) => &self.scratch_b_linear_bg,
+                        (false, true) => &self.scratch_b_nearest_bg,
+                    };
+                    if let Some(offset) = Self::stage_uniform(
+                        uniform_staging,
+                        stride,
+                        capacity,
                         CompositeUniforms {
                             mvp: mvp.to_cols_array_2d(),
                             uv_rect,
                             color: [1.0, 1.0, 1.0, 1.0],
                             flags: [0.0, 1.0, 0.0, 0.0],
                         },
-                    );
+                    ) {
+                        self.flush_quad_batch(
+                            encoder,
+                            target,
+                            &[(filtered_bg, item.blend_mode, offset)],
+                            false,
+                        );
+                    }
                 }
             } else if let Some(rec) = source_rec {
                 if matches!(rec.type_id.as_str(), "color_source" | "color_source_v3") {
@@ -1200,40 +1620,64 @@ impl SceneCompositor {
                     );
 
                     if active_filters.is_empty() {
-                        self.draw_quad(
-                            encoder,
-                            target,
-                            &self.fallback_white_view,
-                            &self.nearest_sampler,
-                            item.blend_mode,
-                            wgpu::LoadOp::Load,
+                        if let Some(offset) = Self::stage_uniform(
+                            uniform_staging,
+                            stride,
+                            capacity,
                             CompositeUniforms {
                                 mvp: mvp.to_cols_array_2d(),
                                 uv_rect,
                                 color: color_rgba,
                                 flags: [1.0, 1.0, 0.0, 0.0],
                             },
-                        );
+                        ) {
+                            pending_batch.push((
+                                &self.fallback_white_bg,
+                                item.blend_mode,
+                                offset,
+                            ));
+                        }
                     } else {
-                        let filtered_view = self.run_filter_chain_from_solid(
+                        if !pending_batch.is_empty() {
+                            self.flush_quad_batch(encoder, target, pending_batch, !*target_cleared);
+                            pending_batch.clear();
+                            *target_cleared = true;
+                        } else if !*target_cleared {
+                            self.clear_target(encoder, target);
+                            *target_cleared = true;
+                        }
+                        let result_is_a = self.run_filter_chain_from_solid(
                             encoder,
                             color_rgba,
                             &active_filters,
+                            stride,
+                            capacity,
+                            uniform_staging,
                         );
-                        self.draw_quad(
-                            encoder,
-                            target,
-                            filtered_view,
-                            sampler,
-                            item.blend_mode,
-                            wgpu::LoadOp::Load,
+                        let filtered_bg = match (result_is_a, use_nearest) {
+                            (true, false) => &self.scratch_a_linear_bg,
+                            (true, true) => &self.scratch_a_nearest_bg,
+                            (false, false) => &self.scratch_b_linear_bg,
+                            (false, true) => &self.scratch_b_nearest_bg,
+                        };
+                        if let Some(offset) = Self::stage_uniform(
+                            uniform_staging,
+                            stride,
+                            capacity,
                             CompositeUniforms {
                                 mvp: mvp.to_cols_array_2d(),
                                 uv_rect,
                                 color: [1.0, 1.0, 1.0, 1.0],
                                 flags: [0.0, 1.0, 0.0, 0.0],
                             },
-                        );
+                        ) {
+                            self.flush_quad_batch(
+                                encoder,
+                                target,
+                                &[(filtered_bg, item.blend_mode, offset)],
+                                false,
+                            );
+                        }
                     }
                 }
             }
@@ -1293,55 +1737,95 @@ impl SceneCompositor {
             .collect()
     }
 
+    /// Appends `uniforms` into the frame's dynamic uniform staging buffer and returns its byte offset.
+    #[inline]
+    fn stage_uniform(
+        staging: &mut Vec<u8>,
+        stride: u32,
+        capacity: usize,
+        uniforms: CompositeUniforms,
+    ) -> Option<u32> {
+        let stride_usize = stride as usize;
+        let slot_idx = staging.len() / stride_usize;
+        if slot_idx >= capacity {
+            return None;
+        }
+        let offset = (slot_idx * stride_usize) as u32;
+        let raw = bytemuck::bytes_of(&uniforms);
+        staging.extend_from_slice(raw);
+        let pad = stride_usize - raw.len();
+        if pad > 0 {
+            staging.resize(staging.len() + pad, 0);
+        }
+        Some(offset)
+    }
+
     /// Blits a fullscreen unit quad `[0, 1]^2` into `scratch_a` (converting straight alpha
     /// to premultiplied) and ping-pongs all `active_filters` across `scratch_a`/`scratch_b`.
-    fn run_filter_chain_from_texture(
+    /// Returns `true` if the final output resides in `scratch_a`, `false` if in `scratch_b`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_filter_chain_from_bg(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        src_view: &wgpu::TextureView,
+        src_bg: &wgpu::BindGroup,
         opaque_flag: f32,
         active_filters: &[VideoFilterParams],
-    ) -> &wgpu::TextureView {
+        stride: u32,
+        capacity: usize,
+        uniform_staging: &mut Vec<u8>,
+    ) -> bool {
         let fullscreen_mvp = ortho_2d(0.0, 1.0, 1.0, 0.0);
-        self.draw_quad(
-            encoder,
-            &self.scratch_a,
-            src_view,
-            &self.linear_sampler,
-            BlendMode::Normal,
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        if let Some(offset) = Self::stage_uniform(
+            uniform_staging,
+            stride,
+            capacity,
             CompositeUniforms {
                 mvp: fullscreen_mvp.to_cols_array_2d(),
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                 color: [1.0, 1.0, 1.0, 1.0],
                 flags: [0.0, 1.0, 1.0, opaque_flag],
             },
-        );
+        ) {
+            self.flush_quad_batch(
+                encoder,
+                &self.scratch_a,
+                &[(src_bg, BlendMode::Normal, offset)],
+                true,
+            );
+        }
         self.ping_pong_filters(encoder, active_filters)
     }
 
     /// Fills `scratch_a` with a solid color and ping-pongs all `active_filters`.
+    /// Returns `true` if the final output resides in `scratch_a`, `false` if in `scratch_b`.
     fn run_filter_chain_from_solid(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         color_rgba: [f32; 4],
         active_filters: &[VideoFilterParams],
-    ) -> &wgpu::TextureView {
+        stride: u32,
+        capacity: usize,
+        uniform_staging: &mut Vec<u8>,
+    ) -> bool {
         let fullscreen_mvp = ortho_2d(0.0, 1.0, 1.0, 0.0);
-        self.draw_quad(
-            encoder,
-            &self.scratch_a,
-            &self.fallback_white_view,
-            &self.nearest_sampler,
-            BlendMode::Normal,
-            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        if let Some(offset) = Self::stage_uniform(
+            uniform_staging,
+            stride,
+            capacity,
             CompositeUniforms {
                 mvp: fullscreen_mvp.to_cols_array_2d(),
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                 color: color_rgba,
                 flags: [1.0, 1.0, 0.0, 0.0],
             },
-        );
+        ) {
+            self.flush_quad_batch(
+                encoder,
+                &self.scratch_a,
+                &[(&self.fallback_white_bg, BlendMode::Normal, offset)],
+                true,
+            );
+        }
         self.ping_pong_filters(encoder, active_filters)
     }
 
@@ -1349,7 +1833,7 @@ impl SceneCompositor {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         active_filters: &[VideoFilterParams],
-    ) -> &wgpu::TextureView {
+    ) -> bool {
         let mut src_is_a = true;
         for params in active_filters {
             let (src, dst) = if src_is_a {
@@ -1361,62 +1845,31 @@ impl SceneCompositor {
                 .apply(&self.ctx, encoder, src, dst, params, None, None);
             src_is_a = !src_is_a;
         }
-        if src_is_a {
-            self.scratch_a.view()
-        } else {
-            self.scratch_b.view()
-        }
+        src_is_a
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_quad(
+    /// Draws an entire batch of quads in a **single `wgpu::RenderPass`** using cached bind groups
+    /// and dynamic uniform buffer offsets (zero GPU buffer or bind-group allocations per frame).
+    fn flush_quad_batch(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &RenderTarget,
-        src_view: &wgpu::TextureView,
-        sampler: &wgpu::Sampler,
-        blend_mode: BlendMode,
-        load_op: wgpu::LoadOp<wgpu::Color>,
-        uniforms: CompositeUniforms,
+        batch: &[(&wgpu::BindGroup, BlendMode, u32)],
+        clear: bool,
     ) {
-        let uniform_buf =
-            self.ctx
-                .device()
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("robs-gpu-composite-uniforms"),
-                    contents: bytemuck::bytes_of(&uniforms),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-
-        let bind_group = self.ctx.device().create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("robs-gpu-composite-bg"),
-            layout: &self.composite_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(src_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(sampler),
-                },
-            ],
-        });
-
-        let pipeline = &self.composite_pipelines[blend_mode_index(blend_mode)];
-
+        let load = if clear {
+            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+        } else {
+            wgpu::LoadOp::Load
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("robs-gpu-composite-pass"),
+            label: Some("robs-gpu-composite-batch-pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target.view(),
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: load_op,
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -1425,9 +1878,15 @@ impl SceneCompositor {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.draw(0..6, 0..1);
+        let mut last_mode: Option<BlendMode> = None;
+        for &(bind_group, blend_mode, dyn_offset) in batch {
+            if last_mode != Some(blend_mode) {
+                pass.set_pipeline(&self.composite_pipelines[blend_mode_index(blend_mode)]);
+                last_mode = Some(blend_mode);
+            }
+            pass.set_bind_group(0, bind_group, &[dyn_offset]);
+            pass.draw(0..6, 0..1);
+        }
     }
 
     fn scale_program_to_output(
@@ -1576,12 +2035,13 @@ impl SceneCompositor {
     ///
     /// Returns [`GpuError::ReadbackFailed`] if GPU readback fails.
     pub fn readback_preview_rgba(&self) -> GpuResult<(u32, u32, Vec<u8>)> {
-        let bytes = readback_texture_rgba8(&self.ctx, &self.preview_target)?;
-        Ok((
-            self.preview_target.width(),
-            self.preview_target.height(),
-            bytes,
-        ))
+        let target = if self.preview_shares_program {
+            &self.program_target
+        } else {
+            &self.preview_target
+        };
+        let bytes = readback_texture_rgba8(&self.ctx, target)?;
+        Ok((target.width(), target.height(), bytes))
     }
 
     /// Synchronously reads back the scaled Output render target as `(width, height, rgba8_bytes)`.
@@ -1590,12 +2050,13 @@ impl SceneCompositor {
     ///
     /// Returns [`GpuError::ReadbackFailed`] if GPU readback fails.
     pub fn readback_output_rgba(&self) -> GpuResult<(u32, u32, Vec<u8>)> {
-        let bytes = readback_texture_rgba8(&self.ctx, &self.output_target)?;
-        Ok((
-            self.output_target.width(),
-            self.output_target.height(),
-            bytes,
-        ))
+        let target = if self.output_shares_program {
+            &self.program_target
+        } else {
+            &self.output_target
+        };
+        let bytes = readback_texture_rgba8(&self.ctx, target)?;
+        Ok((target.width(), target.height(), bytes))
     }
 
     /// Non-blocking persistent-ring readback of the scaled Output target for high-FPS recording.
@@ -1604,7 +2065,12 @@ impl SceneCompositor {
     /// and optionally enqueues a copy of the current output frame without ever stalling the
     /// render loop.
     pub fn poll_async_output_readback(&mut self, enqueue_current: bool) -> Vec<(u32, u32, Vec<u8>)> {
-        let (w, h) = self.output_target.size();
+        let src_target = if self.output_shares_program {
+            &self.program_target
+        } else {
+            &self.output_target
+        };
+        let (w, h) = src_target.size();
         let needs_init = self
             .async_readback
             .as_ref()
@@ -1616,21 +2082,141 @@ impl SceneCompositor {
             return Vec::new();
         };
 
+        let src_tex = if self.output_shares_program {
+            self.program_target.texture()
+        } else {
+            self.output_target.texture()
+        };
         let ready = ring.try_drain_ready(self.ctx.device());
         if enqueue_current {
-            let _ = ring.try_enqueue(self.ctx.device(), self.ctx.queue(), self.output_target.texture());
+            let _ = ring.try_enqueue(self.ctx.device(), self.ctx.queue(), src_tex);
         }
         ready.into_iter().map(|bytes| (w, h, bytes)).collect()
     }
 
+    fn ensure_nv12_readback_state(&mut self) {
+        let use_program = self.output_shares_program;
+        let src_target = if use_program {
+            &self.program_target
+        } else {
+            &self.output_target
+        };
+        let (out_w, out_h) = src_target.size();
+        let nv12_w = (out_w & !1).max(2);
+        let nv12_h = (out_h & !1).max(2);
+
+        let needs_init = self.async_nv12_readback.as_ref().is_none_or(|st| {
+            st.src_size != (out_w, out_h)
+                || st.nv12_size != (nv12_w, nv12_h)
+                || st.uses_program_target != use_program
+        });
+        if !needs_init {
+            return;
+        }
+
+        let device = self.ctx.device();
+        let src_unorm_view = src_target.unorm_view();
+        let uniforms = Nv12PackUniforms {
+            src_width: out_w,
+            src_height: out_h,
+            out_width: nv12_w,
+            out_height: nv12_h,
+        };
+        let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("robs-gpu-nv12-pack-uniforms"),
+            contents: bytemuck::bytes_of(&uniforms),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
+        let state: GpuResult<Nv12ReadbackState> = if nv12_w.is_multiple_of(4) {
+            (|| {
+                let byte_size = ((nv12_w as usize) * (nv12_h as usize) * 3) / 2;
+                let packed_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("robs-gpu-nv12-packed-storage"),
+                    size: byte_size as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                let ring = AsyncBufferReadbackRing::new(device, byte_size)?;
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("robs-gpu-nv12-compute-bg"),
+                    layout: &self.nv12_pack.compute_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(src_unorm_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: packed_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+                let workgroups_x = (nv12_w / 4).div_ceil(16);
+                let workgroups_y = (nv12_h / 2).div_ceil(16);
+                Ok(Nv12ReadbackState {
+                    backend: Nv12ReadbackBackend::Compute {
+                        packed_buf,
+                        ring,
+                        bind_group,
+                        workgroups_x,
+                        workgroups_y,
+                    },
+                    src_size: (out_w, out_h),
+                    nv12_size: (nv12_w, nv12_h),
+                    uses_program_target: use_program,
+                })
+            })()
+        } else {
+            (|| {
+                let packed_h = nv12_h + nv12_h / 2;
+                let target = RenderTarget::new(
+                    device,
+                    nv12_w,
+                    packed_h,
+                    wgpu::TextureFormat::R8Unorm,
+                    "robs-gpu-output-nv12",
+                )?;
+                let ring = AsyncReadbackRing::new_with_bpp(device, nv12_w, packed_h, 1)?;
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("robs-gpu-nv12-pack-bg"),
+                    layout: &self.nv12_pack.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(src_unorm_view),
+                        },
+                    ],
+                });
+                Ok(Nv12ReadbackState {
+                    backend: Nv12ReadbackBackend::Fragment {
+                        target,
+                        ring,
+                        bind_group,
+                    },
+                    src_size: (out_w, out_h),
+                    nv12_size: (nv12_w, nv12_h),
+                    uses_program_target: use_program,
+                })
+            })()
+        };
+        self.async_nv12_readback = state.ok();
+    }
+
     /// Non-blocking persistent-ring GPU-packed BT.709 NV12 readback of the scaled Output target.
     ///
-    /// Lazily allocates an `R8Unorm` target of size `nv12_w × (nv12_h * 3 / 2)` (2.67× smaller
-    /// PCIe payload than RGBA8) and a 4-slot persistent [`AsyncReadbackRing`]. When
-    /// `enqueue_current` is `true` and a staging slot is free, converts [`Self::output_target`]
-    /// directly on the GPU via `nv12_pack.wgsl` (sampling `output_target.unorm_view()` to preserve
-    /// exact sRGB gamma values) and schedules an asynchronous GPU-to-CPU copy in a single command
-    /// submission with zero `device.poll(Wait)` stalls.
+    /// Uses the tightly-packed compute shader (`nv12_pack_compute.wgsl`) for all widths
+    /// divisible by 4 (3× fewer texture reads, zero `R8Unorm` clear, zero 256-byte row
+    /// alignment padding, single bulk `memcpy`), with automatic fallback to `nv12_pack.wgsl`
+    /// for odd-div-2 widths.
     ///
     /// Returns completed tightly packed NV12 frames as `(nv12_w, nv12_h, nv12_bytes)` where
     /// `nv12_bytes.len() == (nv12_w * nv12_h * 3 / 2) as usize`.
@@ -1646,108 +2232,91 @@ impl SceneCompositor {
         enqueue_current: bool,
         pool: &mut Vec<Vec<u8>>,
     ) -> Vec<(u32, u32, Vec<u8>)> {
-        let (out_w, out_h) = self.output_target.size();
-        let nv12_w = (out_w & !1).max(2);
-        let nv12_h = (out_h & !1).max(2);
-        let packed_h = nv12_h + nv12_h / 2;
-
-        let needs_init = self
-            .async_nv12_readback
-            .as_ref()
-            .is_none_or(|st| st.src_size != (out_w, out_h) || st.nv12_size != (nv12_w, nv12_h));
-        if needs_init {
-            let device = self.ctx.device();
-            let state = (|| -> GpuResult<Nv12ReadbackState> {
-                let target = RenderTarget::new(
-                    device,
-                    nv12_w,
-                    packed_h,
-                    wgpu::TextureFormat::R8Unorm,
-                    "robs-gpu-output-nv12",
-                )?;
-                let ring = AsyncReadbackRing::new_with_bpp(device, nv12_w, packed_h, 1)?;
-                let uniforms = Nv12PackUniforms {
-                    src_width: out_w,
-                    src_height: out_h,
-                    out_width: nv12_w,
-                    out_height: nv12_h,
-                };
-                let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("robs-gpu-nv12-pack-uniforms"),
-                    contents: bytemuck::bytes_of(&uniforms),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("robs-gpu-nv12-pack-bg"),
-                    layout: &self.nv12_pack.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: uniform_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(
-                                self.output_target.unorm_view(),
-                            ),
-                        },
-                    ],
-                });
-                Ok(Nv12ReadbackState {
-                    target,
-                    ring,
-                    bind_group,
-                    src_size: (out_w, out_h),
-                    nv12_size: (nv12_w, nv12_h),
-                })
-            })();
-            self.async_nv12_readback = state.ok();
-        }
-
+        self.ensure_nv12_readback_state();
         let Some(state) = self.async_nv12_readback.as_mut() else {
             return Vec::new();
         };
 
+        let (nv12_w, nv12_h) = state.nv12_size;
         let device = self.ctx.device();
         let queue = self.ctx.queue();
-        let pipeline = &self.nv12_pack.pipeline;
 
-        let ready = state.ring.try_drain_ready_with_pool(device, pool);
-        if enqueue_current {
-            let target_view = state.target.view();
-            let bind_group = &state.bind_group;
-            let _ = state.ring.try_enqueue_after(
-                device,
-                queue,
-                state.target.texture(),
-                |encoder| {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("robs-gpu-nv12-pack-pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: target_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
+        match &mut state.backend {
+            Nv12ReadbackBackend::Compute {
+                packed_buf,
+                ring,
+                bind_group,
+                workgroups_x,
+                workgroups_y,
+            } => {
+                let ready = ring.try_drain_ready_with_pool(device, pool);
+                if enqueue_current {
+                    let mut encoder =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("robs-gpu-nv12-compute-copy"),
+                        });
+                    let pipeline = &self.nv12_pack.compute_pipeline;
+                    let bg = &*bind_group;
+                    let wg_x = *workgroups_x;
+                    let wg_y = *workgroups_y;
+                    if let Some(slot_idx) =
+                        ring.try_record_into_encoder(&mut encoder, packed_buf, |enc| {
+                            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("robs-gpu-nv12-pack-compute"),
+                                timestamp_writes: None,
+                            });
+                            cpass.set_pipeline(pipeline);
+                            cpass.set_bind_group(0, bg, &[]);
+                            cpass.dispatch_workgroups(wg_x, wg_y, 1);
+                        })
+                    {
+                        queue.submit(std::iter::once(encoder.finish()));
+                        ring.finish_enqueue(slot_idx);
+                    }
+                }
+                ready
+                    .into_iter()
+                    .map(|bytes| (nv12_w, nv12_h, bytes))
+                    .collect()
+            }
+            Nv12ReadbackBackend::Fragment {
+                target,
+                ring,
+                bind_group,
+            } => {
+                let pipeline = &self.nv12_pack.pipeline;
+                let ready = ring.try_drain_ready_with_pool(device, pool);
+                if enqueue_current {
+                    let target_view = target.view();
+                    let bg = &*bind_group;
+                    let _ = ring.try_enqueue_after(device, queue, target.texture(), |encoder| {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("robs-gpu-nv12-pack-pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: target_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, bg, &[]);
+                        pass.draw(0..3, 0..1);
                     });
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, bind_group, &[]);
-                    pass.draw(0..3, 0..1);
-                },
-            );
+                }
+                ready
+                    .into_iter()
+                    .map(|bytes| (nv12_w, nv12_h, bytes))
+                    .collect()
+            }
         }
-
-        ready
-            .into_iter()
-            .map(|bytes| (nv12_w, nv12_h, bytes))
-            .collect()
     }
 
     /// Releases the persistent async readback staging buffers (both RGBA and NV12) when recording stops.

@@ -273,14 +273,20 @@ pub fn format_fps_compact(active_fps: f64) -> String {
     format!("{active:.2} fps")
 }
 
-/// Formats combined OBS status bar telemetry as `"CPU: X.X%, XX.XX fps"`.
+/// Formats combined OBS status bar telemetry as `"CPU: X.X%, XX.XX fps"` in a single allocation.
 #[must_use]
 pub fn format_cpu_fps(cpu_percent: f32, active_fps: f64) -> String {
-    format!(
-        "{}, {}",
-        format_cpu_percent(cpu_percent),
-        format_fps_compact(active_fps)
-    )
+    let cpu = if cpu_percent.is_finite() {
+        cpu_percent.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let fps = if active_fps.is_finite() && active_fps >= 0.0 {
+        active_fps
+    } else {
+        0.0
+    };
+    format!("CPU: {cpu:.1}%, {fps:.2} fps")
 }
 
 /// Formats active and target frame rates as `"XX.XX / XX.XX FPS"`.

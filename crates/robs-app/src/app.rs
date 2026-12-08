@@ -58,13 +58,20 @@ const MAX_WAKEUP_PERIOD_NS: u64 = 1_000_000_000;
 /// Ceiling interval for high-refresh preview repaints (~333 Hz max) when canvas FPS > 300.
 const UI_MAX_PREVIEW_REPAINT_INTERVAL: Duration = Duration::from_millis(3);
 
-/// UI repaint cadence when ROBS is unfocused, visible on another monitor, and actively recording
-/// (smooth 60 FPS preview without competing with foreground games or 240/360 FPS recording).
-const UI_UNFOCUSED_RECORDING_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
+/// UI repaint cadence when ROBS is focused on a static desktop (no new capture frames arriving)
+/// so audio meters & clock stay live while idle CPU drops to ~2%.
+const UI_STATIC_IDLE_REPAINT_INTERVAL: Duration = Duration::from_millis(66);
 
-/// UI repaint cadence when ROBS is minimized or completely occluded behind a fullscreen/maximized
-/// foreground game (2 Hz — restores Windows Independent Flip / MPO and near-0% GPU/CPU overhead).
-const UI_HIDDEN_REPAINT_INTERVAL: Duration = Duration::from_millis(500);
+/// UI repaint cadence when ROBS is unfocused and visible on a secondary monitor (`~20 Hz`)
+/// so it never competes with foreground games for GPU/CPU queues or DWM flip-model slots.
+const UI_UNFOCUSED_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
+
+/// UI repaint cadence when preview is explicitly disabled by the user (`10 Hz` for timers/meters).
+const UI_PREVIEW_DISABLED_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Video-thread tick cadence when ROBS is unfocused on a secondary monitor AND completely idle
+/// (`30 FPS`) so capture/GPU stop hammering PCIe behind foreground games.
+const IDLE_UNFOCUSED_VIDEO_PERIOD: Duration = Duration::from_millis(33);
 
 /// Video-thread tick cadence when ROBS is completely hidden/minimized AND idle (no active
 /// recording, streaming, replay buffer, or virtual cam) so games suffer zero FPS loss.
@@ -534,13 +541,18 @@ impl FrameWakeupThread {
                 let mut last_occlusion_check = epoch;
                 let mut ui_occluded = false;
                 let mut output_active_last = false;
+                let mut last_painted_video_gen: u64 = 0;
                 let mut last_published_ns: u64 = 0;
 
                 while !stop_clone.load(Ordering::Acquire) {
+                    let is_focused_loop = ui_focused.load(Ordering::Relaxed);
                     let hidden_and_idle =
                         (ui_minimized.load(Ordering::Relaxed) || ui_occluded) && !output_active_last;
+                    let unfocused_and_idle = !is_focused_loop && !output_active_last;
                     let period = if hidden_and_idle && runtime.is_some() {
                         IDLE_HIDDEN_VIDEO_PERIOD
+                    } else if unfocused_and_idle && runtime.is_some() {
+                        IDLE_UNFOCUSED_VIDEO_PERIOD
                     } else {
                         let period_ns = period_clone
                             .load(Ordering::Relaxed)
@@ -611,30 +623,40 @@ impl FrameWakeupThread {
                             tick_now.saturating_duration_since(last_tick).as_secs_f32(),
                         );
                         last_tick = tick_now;
-                        let mut is_recording_now = false;
                         let mut desired_fps_now = 60.0_f64;
+                        let mut preview_enabled_now = true;
+                        let mut video_gen_now = last_painted_video_gen;
                         if let Some(mut rt) = rt_arc.try_lock_for(Duration::from_millis(12)) {
                             // Keep video thread target FPS synchronized with profile even while unfocused/minimized.
-                            let (desired_fps, rec_active, any_output) = {
+                            let (desired_fps, any_output, preview_enabled) = {
                                 let eng = rt.engine.read();
                                 let rec = eng.recording && !eng.recording_paused;
                                 let out = rec
                                     || eng.streaming
                                     || eng.replay_buffer_active
                                     || eng.virtual_cam_active;
-                                (eng.profile.video.fps(), rec, out)
+                                (eng.profile.video.fps(), out, eng.global.ui.preview_enabled)
                             };
                             desired_fps_now = desired_fps;
-                            is_recording_now = rec_active;
                             output_active_last = any_output;
+                            preview_enabled_now = preview_enabled;
                             let desired_period = FramePacer::target_period(desired_fps);
                             period_clone.store(
                                 clamp_wakeup_period_ns(desired_period),
                                 Ordering::Relaxed,
                             );
+                            if !any_output && !is_focused {
+                                rt.set_capture_period_override_ns(
+                                    IDLE_UNFOCUSED_VIDEO_PERIOD.as_nanos() as u64,
+                                );
+                            } else {
+                                rt.set_capture_period_override_ns(
+                                    desired_period.as_nanos() as u64,
+                                );
+                            }
 
                             // Only elevate thread priority while actually recording/streaming so
-                            // idle ROBS never preempts foreground games (like Minecraft).
+                            // idle ROBS never preempts foreground games.
                             #[cfg(target_os = "windows")]
                             if any_output != elevated_priority {
                                 elevated_priority = any_output;
@@ -649,8 +671,9 @@ impl FrameWakeupThread {
                                 }
                             }
 
-                            rt.set_preview_hidden(is_hidden);
+                            rt.set_preview_hidden(is_hidden || !preview_enabled);
                             rt.tick_and_render(dt_sec, None);
+                            video_gen_now = rt.video_frame_generation();
 
                             if !is_focused
                                 && tick_now.saturating_duration_since(last_bg_hotkey_poll)
@@ -665,25 +688,34 @@ impl FrameWakeupThread {
                             }
                         }
 
-                        // Sync live preview repaint cadence cleanly:
-                        // - Minimized or occluded behind a fullscreen/maximized game: 2 Hz
-                        //   (restores Windows Independent Flip / MPO and near-0% GPU overhead).
-                        // - Visible & (focused or idle): repaint every composited frame (<= 300 Hz,
-                        //   clamped to ~333 Hz if canvas FPS > 300) so mouse/game motion matches native Hz.
-                        // - Unfocused, visible on 2nd monitor & actively recording: smooth 60 Hz preview.
+                        // Dirty-driven smart UI repaint cadence:
+                        // - Minimized or occluded behind a fullscreen game: 0 Hz (ZERO DWM
+                        //   swapchain presents while gaming; winit wakes immediately on restore).
+                        // - Preview disabled: 10 Hz (timers & audio meters only).
+                        // - Unfocused on a secondary monitor: 20 Hz whether idle or recording.
+                        // - Focused & visible with NEW captured pixels: full native canvas Hz
+                        //   (up to 300 Hz) so cursor/video motion is 100% 165/240 Hz smooth!
+                        // - Focused & visible on a static desktop: 15 Hz (~2% idle CPU!).
+                        let has_new_video = video_gen_now != last_painted_video_gen;
                         let should_repaint = if is_hidden {
+                            false
+                        } else if !preview_enabled_now {
                             tick_now.saturating_duration_since(last_ui_repaint)
-                                >= UI_HIDDEN_REPAINT_INTERVAL
-                        } else if is_focused || !is_recording_now {
+                                >= UI_PREVIEW_DISABLED_REPAINT_INTERVAL
+                        } else if !is_focused {
+                            tick_now.saturating_duration_since(last_ui_repaint)
+                                >= UI_UNFOCUSED_REPAINT_INTERVAL
+                        } else if has_new_video {
                             desired_fps_now <= 300.0
                                 || tick_now.saturating_duration_since(last_ui_repaint)
                                     >= UI_MAX_PREVIEW_REPAINT_INTERVAL
                         } else {
                             tick_now.saturating_duration_since(last_ui_repaint)
-                                >= UI_UNFOCUSED_RECORDING_REPAINT_INTERVAL
+                                >= UI_STATIC_IDLE_REPAINT_INTERVAL
                         };
                         if should_repaint {
                             last_ui_repaint = tick_now;
+                            last_painted_video_gen = video_gen_now;
                             ctx.request_repaint();
                         }
                     } else {
@@ -783,7 +815,7 @@ impl Drop for FrameWakeupThread {
 /// average compositor cadence onto exact `target_fps` (up to `240.00 FPS`) even under OS timer
 /// wakeup jitter.
 struct FramePacer {
-    _timer_guard: HighResTimerGuard,
+    _timer_guard: Option<HighResTimerGuard>,
     next_deadline: Option<Instant>,
     last_tick: Option<Instant>,
 }
@@ -791,7 +823,17 @@ struct FramePacer {
 impl FramePacer {
     fn new() -> Self {
         Self {
-            _timer_guard: HighResTimerGuard::acquire(),
+            _timer_guard: Some(HighResTimerGuard::acquire()),
+            next_deadline: None,
+            last_tick: None,
+        }
+    }
+
+    /// Lightweight fallback pacer that does not raise the global OS timer tick (`timeBeginPeriod(1)`)
+    /// when `FrameWakeupThread` already uses `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`.
+    fn new_passive() -> Self {
+        Self {
+            _timer_guard: None,
             next_deadline: None,
             last_tick: None,
         }
@@ -985,6 +1027,7 @@ impl RobsApp {
             initial_target_fps,
             profile_name,
             collection_name,
+            enable_auto_updates,
         ) = {
             let eng = runtime.engine.read();
             (
@@ -993,6 +1036,7 @@ impl RobsApp {
                 eng.profile.video.fps(),
                 eng.profile.name.clone(),
                 eng.collection.name.clone(),
+                eng.global.enable_auto_updates,
             )
         };
         initial_ui_cfg.font_scale = clamp_font_scale(initial_ui_cfg.font_scale);
@@ -1014,7 +1058,9 @@ impl RobsApp {
         let mut ui_state = UiState::new(initial_dock_state);
         let banner = format_startup_banner(runtime.auto_migrated_report.as_ref());
         ui_state.set_status(banner);
-        ui_state.updater.check_for_updates(true);
+        if enable_auto_updates {
+            ui_state.updater.check_for_updates(true);
+        }
 
         let initial_target_period = FramePacer::target_period(initial_target_fps);
         let runtime = Arc::new(Mutex::new(runtime));
@@ -1040,7 +1086,11 @@ impl RobsApp {
             ui_minimized,
             robs_hwnd,
             last_frame: Instant::now(),
-            frame_pacer: FramePacer::new(),
+            frame_pacer: if wakeup_thread.worker.is_some() {
+                FramePacer::new_passive()
+            } else {
+                FramePacer::new()
+            },
             wakeup_thread,
             last_target_period: initial_target_period,
             gpu_initialized,

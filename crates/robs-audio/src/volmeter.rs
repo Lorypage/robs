@@ -237,18 +237,17 @@ impl Volmeter {
             let plane = &frame.planes[ch];
             let samples = &plane[..plane.len().min(frame.frames)];
 
-            let raw_peak = match self.peak_type {
+            let (raw_peak, rms) = match self.peak_type {
                 PeakMeterType::SamplePeak => {
-                    let peak = compute_sample_peak(samples);
+                    let (peak, rms) = compute_sample_peak_and_rms(samples);
                     update_prev_samples(&mut self.channels[ch].prev_samples, samples);
-                    peak
+                    (peak, rms)
                 }
                 PeakMeterType::TruePeak => {
-                    compute_true_peak(&mut self.channels[ch].prev_samples, samples)
+                    let peak = compute_true_peak(&mut self.channels[ch].prev_samples, samples);
+                    (peak, compute_rms(samples))
                 }
             };
-
-            let rms = compute_rms(samples);
 
             let state = &mut self.channels[ch];
             state.current_magnitude_db = mul_to_db(rms * post_gain);
@@ -314,15 +313,24 @@ fn sanitize_sample(sample: f32) -> f32 {
     }
 }
 
-fn compute_sample_peak(samples: &[f32]) -> f32 {
-    let mut peak = 0.0_f32;
-    for &sample in samples {
-        let v = sanitize_sample(sample).abs();
-        if v > peak {
-            peak = v;
-        }
+/// Fused single-pass sample-peak + RMS computation (halves memory reads per audio packet).
+fn compute_sample_peak_and_rms(samples: &[f32]) -> (f32, f32) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
     }
-    peak
+    let mut peak = 0.0_f32;
+    let mut sum_sq = 0.0_f64;
+    for &sample in samples {
+        let s = sanitize_sample(sample);
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        let sf = f64::from(s);
+        sum_sq += sf * sf;
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+    (peak, rms)
 }
 
 fn compute_true_peak(prev_samples: &mut [f32; 4], samples: &[f32]) -> f32 {

@@ -19,7 +19,8 @@ use robs_audio::filters::{
     ThreeBandEqFilter, UpwardCompressorConfig, UpwardCompressorFilter,
 };
 use robs_audio::{
-    AUDIO_FRAME_SIZE, AudioFilter, AudioFrame, AudioMixer, SourceMixerConfig, VolmeterSnapshot,
+    AUDIO_FRAME_SIZE, AudioFilter, AudioFrame, AudioMixer, MixedAudioTick, SourceMixerConfig,
+    VolmeterSnapshot,
 };
 use robs_capture::{
     AudioCaptureConfig, AudioCaptureSession, AudioCaptureTarget, CameraCaptureConfig,
@@ -49,7 +50,7 @@ use robs_websocket::{
     McpRuntimeCommand, McpServerConfig, McpServerHandle, WebSocketServerHandle, WsServerConfig,
     start_mcp_server, start_server,
 };
-use sysinfo::{ProcessesToUpdate, System, get_current_pid};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
 use tracing::{debug, info, warn};
 
 use crate::state::{AutoSceneSwitcherState, UiState};
@@ -80,11 +81,11 @@ struct CapturedFrameBuffer {
 ///
 /// Newly created workers start **parked** (`active = false`) on a [`Condvar`], consuming
 /// zero CPU and issuing zero OS capture / DWM calls until activated via [`Self::set_active`].
-/// Uses a recycled frame buffer slot and event-driven `FrameArrived` wakeups to sustain
-/// 240+ FPS capture with zero per-frame 8 MB heap allocations and zero CPU BGRA->RGBA swizzle.
+/// Uses a multi-slot recycled frame buffer pool and event-driven `FrameArrived` wakeups to
+/// sustain 240+ FPS capture with zero per-frame 8 MB heap/VM allocations and zero CPU BGRA->RGBA swizzle.
 struct AsyncVideoCapture {
     latest_frame: Arc<Mutex<Option<CapturedFrameBuffer>>>,
-    recycle_buf: Arc<Mutex<Option<Vec<u8>>>>,
+    recycle_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     active: Arc<(Mutex<bool>, Condvar)>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -95,12 +96,12 @@ impl AsyncVideoCapture {
     /// `target_period_ns` so capture never wastes 300 Hz GPU/PCIe bandwidth on a 60/165 FPS canvas.
     fn new(mut session: Box<dyn VideoCaptureSession>, target_period_ns: Arc<AtomicU64>) -> Self {
         let latest_frame = Arc::new(Mutex::new(None));
-        let recycle_buf = Arc::new(Mutex::new(None));
+        let recycle_pool: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::with_capacity(4)));
         let active = Arc::new((Mutex::new(false), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
         let latest_clone = Arc::clone(&latest_frame);
-        let recycle_clone = Arc::clone(&recycle_buf);
+        let recycle_clone = Arc::clone(&recycle_pool);
         let active_clone = Arc::clone(&active);
         let period_clone = target_period_ns;
         let stop_clone = Arc::clone(&stop);
@@ -109,6 +110,7 @@ impl AsyncVideoCapture {
             .name("robs-capture-worker".to_owned())
             .spawn(move || {
                 let mut last_grab = Instant::now() - Duration::from_secs(1);
+                let mut reuse_buf: Vec<u8> = Vec::new();
 
                 while !stop_clone.load(Ordering::SeqCst) {
                     {
@@ -121,24 +123,32 @@ impl AsyncVideoCapture {
                         break;
                     }
 
-                    // Pace captures to the user's configured canvas FPS (with 15% headroom) so a
-                    // 300+ FPS game on a 60/165/240 FPS profile never wastes GPU/PCIe copies.
+                    // Only apply inter-frame pacing sleep when throttled (e.g. 30/60 FPS target
+                    // on a 240 Hz display); at high FPS (>= 120 Hz, period <= ~8.3 ms), let
+                    // DXGI VSync / WGC FrameArrived drive exact hardware cadence without OS sleep jitter.
                     let period_ns = period_clone.load(Ordering::Relaxed).clamp(2_000_000, 250_000_000);
-                    let min_gap = Duration::from_nanos((period_ns * 85) / 100);
-                    let elapsed = last_grab.elapsed();
-                    if elapsed < min_gap {
-                        let rem = (min_gap - elapsed).min(Duration::from_millis(8));
-                        if rem >= Duration::from_millis(1) {
-                            thread::sleep(rem);
-                            if stop_clone.load(Ordering::SeqCst) {
-                                break;
+                    if period_ns >= 10_000_000 {
+                        let min_gap = Duration::from_nanos((period_ns * 85) / 100);
+                        let elapsed = last_grab.elapsed();
+                        if elapsed < min_gap {
+                            let rem = (min_gap - elapsed).min(Duration::from_millis(8));
+                            if rem >= Duration::from_millis(2) {
+                                thread::sleep(rem);
+                                if stop_clone.load(Ordering::SeqCst) {
+                                    break;
+                                }
                             }
                         }
                     }
 
+                    if reuse_buf.capacity() == 0 {
+                        if let Some(buf) = recycle_clone.lock().pop() {
+                            reuse_buf = buf;
+                        }
+                    }
+
                     let mut got_frame = false;
-                    let reuse = recycle_clone.lock().take().unwrap_or_default();
-                    match session.try_next_frame_with_buf(reuse) {
+                    match session.try_next_frame_with_buf(&mut reuse_buf) {
                         Ok(Some(captured)) if captured.width > 0 && captured.height > 0 => {
                             last_grab = Instant::now();
                             let (width, height) = (captured.width, captured.height);
@@ -164,9 +174,9 @@ impl AsyncVideoCapture {
                                 // Recycle any overwritten unconsumed frame buffer immediately so
                                 // we never hit `VirtualAlloc`/`VirtualFree` under 240+ FPS load.
                                 if let Some(old) = prev {
-                                    let mut rb = recycle_clone.lock();
-                                    if rb.is_none() {
-                                        *rb = Some(old.data);
+                                    let mut pool = recycle_clone.lock();
+                                    if pool.len() < 4 {
+                                        pool.push(old.data);
                                     }
                                 }
                             }
@@ -192,7 +202,7 @@ impl AsyncVideoCapture {
 
         Self {
             latest_frame,
-            recycle_buf,
+            recycle_pool,
             active,
             stop,
             worker,
@@ -218,9 +228,9 @@ impl AsyncVideoCapture {
 
     /// Returns a consumed frame's pixel buffer back to the capture worker for zero-alloc reuse.
     fn recycle_buffer(&self, buf: Vec<u8>) {
-        if let Some(mut slot) = self.recycle_buf.try_lock() {
-            if slot.is_none() {
-                *slot = Some(buf);
+        if let Some(mut pool) = self.recycle_pool.try_lock() {
+            if pool.len() < 4 {
+                pool.push(buf);
             }
         }
     }
@@ -425,11 +435,16 @@ pub struct StudioRuntime {
     capture_backend: Box<dyn CaptureBackend>,
     capture_target_period_ns: Arc<AtomicU64>,
     preview_hidden: bool,
+    video_frame_gen: u64,
+    last_compositor_render: Instant,
     video_captures: HashMap<SourceId, AsyncVideoCapture>,
     video_capture_gen: HashMap<SourceId, u64>,
     video_capture_attempted: HashSet<SourceId>,
     audio_captures: HashMap<SourceId, Box<dyn AudioCaptureSession>>,
     source_showing: HashMap<SourceId, bool>,
+    mixed_audio_scratch: Option<MixedAudioTick>,
+    capture_chunks_scratch: Vec<CapturedAudioChunk>,
+    dim_updates_scratch: Vec<(SourceId, u32, u32)>,
     recording_session: Option<RecordingSession>,
     mf_recorder: Option<MfMp4Recorder>,
     mf_output_path: Option<PathBuf>,
@@ -558,11 +573,16 @@ impl StudioRuntime {
             capture_backend: default_platform_backend(),
             capture_target_period_ns: Arc::new(AtomicU64::new(16_666_667)),
             preview_hidden: false,
+            video_frame_gen: 0,
+            last_compositor_render: Instant::now() - Duration::from_secs(1),
             video_captures: HashMap::new(),
             video_capture_gen: HashMap::new(),
             video_capture_attempted: HashSet::new(),
             audio_captures: HashMap::new(),
             source_showing: HashMap::new(),
+            mixed_audio_scratch: None,
+            capture_chunks_scratch: Vec::with_capacity(8),
+            dim_updates_scratch: Vec::with_capacity(8),
             recording_session: None,
             mf_recorder: None,
             mf_output_path: None,
@@ -674,6 +694,21 @@ impl StudioRuntime {
         self.preview_hidden = hidden;
     }
 
+    /// Monotonic counter incremented whenever a video capture/source uploads a new frame
+    /// or an active scene transition advances, allowing the UI thread to repaint at full
+    /// 144/165/240/300 Hz when pixels change while idling cleanly on static screens.
+    #[must_use]
+    pub fn video_frame_generation(&self) -> u64 {
+        self.video_frame_gen
+    }
+
+    /// Overrides the background capture worker pacing period (in nanoseconds) when throttling
+    /// idle unfocused preview behind fullscreen games.
+    pub fn set_capture_period_override_ns(&self, period_ns: u64) {
+        self.capture_target_period_ns
+            .store(period_ns.clamp(2_000_000, 250_000_000), Ordering::Relaxed);
+    }
+
     /// Advances all sources, capture sessions, transitions, GPU compositing, audio mixing,
     /// recording/replay encoding, and telemetry metrics for one frame of length `dt_sec`.
     pub fn tick_and_render(
@@ -704,6 +739,12 @@ impl StudioRuntime {
             active_audio_sources,
             any_output_active,
             profile_frame_interval_ns,
+            has_active_transition,
+            recording_active,
+            recording_paused,
+            streaming_active,
+            replay_active,
+            canvas_fps,
         ) = {
             let eng = self.engine.read();
             let any_out = (eng.recording && !eng.recording_paused)
@@ -715,11 +756,19 @@ impl StudioRuntime {
                 collect_active_audio_sources(&eng),
                 any_out,
                 eng.profile.video.frame_interval_ns(),
+                eng.active_transition.is_some(),
+                eng.recording,
+                eng.recording_paused,
+                eng.streaming,
+                eng.replay_buffer_active,
+                eng.profile.video.fps(),
             )
         };
         let capture_needed = any_output_active || !self.preview_hidden;
-        self.capture_target_period_ns
-            .store(profile_frame_interval_ns.max(2_000_000), Ordering::Relaxed);
+        if any_output_active {
+            self.capture_target_period_ns
+                .store(profile_frame_interval_ns.max(2_000_000), Ordering::Relaxed);
+        }
 
         // 2. Sync showing lifecycle and tick built-in SourceRuntimes: always notify
         //    `set_showing` on visibility transitions, always tick & drain audio sources
@@ -728,7 +777,8 @@ impl StudioRuntime {
         self.source_showing
             .retain(|id, _| self.source_runtimes.contains_key(id));
 
-        let mut dim_updates: Vec<(SourceId, u32, u32)> = Vec::new();
+        self.dim_updates_scratch.clear();
+        let mut any_video_updated = false;
         for (&id, runtime) in &mut self.source_runtimes {
             let is_active_video = active_video_sources.contains(&id);
             let has_audio = runtime.caps().contains(SourceCaps::AUDIO);
@@ -747,7 +797,12 @@ impl StudioRuntime {
             if is_active_video {
                 if let Some(frame) = runtime.video_frame() {
                     if frame.is_valid() {
-                        dim_updates.push((id, frame.width, frame.height));
+                        self.dim_updates_scratch.push((id, frame.width, frame.height));
+                        let prev_gen = self.video_capture_gen.get(&id).copied().unwrap_or(0);
+                        if prev_gen != frame.generation {
+                            self.video_capture_gen.insert(id, frame.generation);
+                            any_video_updated = true;
+                        }
                         if let Some(compositor) = &mut self.compositor {
                             if let Err(err) = compositor.upload_source_rgba(
                                 id,
@@ -774,7 +829,7 @@ impl StudioRuntime {
                             layout: pkt.layout,
                             timestamp_ns: pkt.timestamp_ns,
                         };
-                        self.audio_mixer.push_source_audio(id, &audio_frame);
+                        self.audio_mixer.push_source_audio_owned(id, audio_frame);
                     }
                 }
             }
@@ -782,7 +837,7 @@ impl StudioRuntime {
 
         // 3. Lazy-open display/window/game/camera capture sessions for newly active scenes, gate
         //    worker threads so inactive scenes stay parked at 0% CPU / zero OS calls,
-        //    and drain the latest captured RGBA frames for active video sources.
+        //    and drain the latest captured RGBA/BGRA frames for active video sources.
         self.video_capture_attempted
             .retain(|id| active_video_sources.contains(id));
 
@@ -818,7 +873,8 @@ impl StudioRuntime {
                 continue;
             }
             if let Some(frame) = capture.try_take_frame() {
-                dim_updates.push((id, frame.width, frame.height));
+                any_video_updated = true;
+                self.dim_updates_scratch.push((id, frame.width, frame.height));
                 let gen_slot = self.video_capture_gen.entry(id).or_insert(0);
                 *gen_slot = gen_slot.wrapping_add(1).max(1);
                 if let Some(compositor) = &mut self.compositor {
@@ -844,19 +900,22 @@ impl StudioRuntime {
             }
         }
 
+        if any_video_updated || has_active_transition {
+            self.video_frame_gen = self.video_frame_gen.wrapping_add(1);
+        }
+
         // 4. Poll active audio capture sessions, draining every queue so stale audio never
         //    accumulates while inactive, and push captured chunks into AudioMixer ONLY for
         //    currently active audio sources (global channels + visible Program/Transition items).
-        let mut capture_chunks: Vec<CapturedAudioChunk> = Vec::new();
         for (&id, session) in &mut self.audio_captures {
             let is_active_audio = active_audio_sources.contains(&id);
-            capture_chunks.clear();
-            if session.drain_chunks(&mut capture_chunks).is_ok() {
+            self.capture_chunks_scratch.clear();
+            if session.drain_chunks(&mut self.capture_chunks_scratch).is_ok() {
                 if !is_active_audio {
-                    capture_chunks.clear();
+                    self.capture_chunks_scratch.clear();
                     continue;
                 }
-                for chunk in capture_chunks.drain(..) {
+                for chunk in self.capture_chunks_scratch.drain(..) {
                     if chunk.frames > 0 && !chunk.planes.is_empty() {
                         let audio_frame = AudioFrame {
                             planes: chunk.planes,
@@ -865,16 +924,19 @@ impl StudioRuntime {
                             layout: chunk.layout,
                             timestamp_ns: chunk.timestamp_ns,
                         };
-                        self.audio_mixer.push_source_audio(id, &audio_frame);
+                        self.audio_mixer.push_source_audio_owned(id, audio_frame);
                     }
                 }
             }
         }
 
-        // 5. Sync source dimensions and advance active scene transitions inside StudioEngine.
-        let (recording_active, recording_paused, streaming_active, replay_active, target_interval_ns) = {
+        // 5. Sync source dimensions and advance active scene transitions inside StudioEngine
+        //    (skip the exclusive write lock completely on steady-state frames with no changes!).
+        let target_interval_ns = profile_frame_interval_ns;
+        let needs_dim_or_tr_write = has_active_transition || !self.dim_updates_scratch.is_empty();
+        if needs_dim_or_tr_write {
             let mut eng = self.engine.write();
-            for (id, w, h) in dim_updates {
+            for &(id, w, h) in &self.dim_updates_scratch {
                 if let Some(rec) = eng.get_source_mut(id) {
                     if rec.width != w || rec.height != h {
                         rec.width = w;
@@ -882,38 +944,75 @@ impl StudioRuntime {
                     }
                 }
             }
-            eng.tick_transition(dt);
-            (
-                eng.recording,
-                eng.recording_paused,
-                eng.streaming,
-                eng.replay_buffer_active,
-                eng.profile.video.frame_interval_ns(),
-            )
-        };
+            if has_active_transition {
+                eng.tick_transition(dt);
+            }
+        }
 
-        // 6. Render GPU compositor frame (skip entirely when minimized/occluded & idle so
-        //    foreground games like Minecraft suffer 0% GPU/CPU overhead).
+        // 6. Render GPU compositor frame (using single-submit compositing + compute NV12 readback
+        //    during active hardware recording, and throttling static-desktop idle redraws to 15 Hz
+        //    so GPU usage drops to ~0% when nothing is moving on screen).
         let needs_output_pipeline =
             (recording_active && !recording_paused) || streaming_active || replay_active;
+        let mf_recording_live = recording_active && !recording_paused && self.mf_recorder.is_some();
+
+        let mut completed_nv12: Option<Vec<(u32, u32, Vec<u8>)>> = None;
         if capture_needed {
-            if let Some(compositor) = &mut self.compositor {
-                let eng = self.engine.read();
-                if let Err(err) =
-                    compositor.render_frame(&eng, self.elapsed_sec, needs_output_pipeline)
-                {
-                    warn!(error = %err, "GPU compositor render_frame failed");
+            let should_render_gpu = needs_output_pipeline
+                || any_video_updated
+                || has_active_transition
+                || self.last_compositor_render.elapsed() >= Duration::from_millis(66);
+            if should_render_gpu {
+                self.last_compositor_render = Instant::now();
+                if mf_recording_live {
+                    let rec_fps = f64::from(self.mf_video_fps.max(1));
+                    let enqueue_now = if (canvas_fps - rec_fps).abs() <= 1.0 {
+                        true
+                    } else {
+                        let mf_period = 1.0 / rec_fps;
+                        self.mf_video_accum_sec += f64::from(dt);
+                        if self.mf_video_accum_sec >= mf_period * 0.92 {
+                            self.mf_video_accum_sec =
+                                (self.mf_video_accum_sec - mf_period).max(0.0).min(mf_period);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if let (Some(compositor), Some(mf)) = (&mut self.compositor, &self.mf_recorder)
+                    {
+                        mf.drain_recycled_buffers(&mut self.mf_nv12_pool);
+                        let eng = self.engine.read();
+                        match compositor.render_frame_and_poll_nv12_with_pool(
+                            &eng,
+                            self.elapsed_sec,
+                            needs_output_pipeline,
+                            enqueue_now,
+                            &mut self.mf_nv12_pool,
+                        ) {
+                            Ok(frames) => completed_nv12 = Some(frames),
+                            Err(err) => {
+                                warn!(error = %err, "GPU compositor single-submit NV12 failed");
+                            }
+                        }
+                    }
+                } else if let Some(compositor) = &mut self.compositor {
+                    let eng = self.engine.read();
+                    if let Err(err) =
+                        compositor.render_frame(&eng, self.elapsed_sec, needs_output_pipeline)
+                    {
+                        warn!(error = %err, "GPU compositor render_frame failed");
+                    }
                 }
             }
         }
 
-        // 7. Advance AudioMixer in 1024-sample quanta and encode audio when outputs are active.
+        // 7. Advance AudioMixer in 1024-sample quanta with zero per-quantum heap allocations.
         let sample_rate = self.audio_mixer.info().sample_rate.max(1);
         let quantum_sec = AUDIO_FRAME_SIZE as f64 / f64::from(sample_rate);
         self.audio_tick_accum_sec += f64::from(dt);
 
         let need_encoded_packets = (recording_active && !recording_paused) || replay_active;
-        let mf_recording_live = recording_active && !recording_paused && self.mf_recorder.is_some();
         if need_encoded_packets && (self.recording_session.is_some() || replay_active) {
             self.ensure_encoders();
         }
@@ -922,7 +1021,13 @@ impl StudioRuntime {
         while self.audio_tick_accum_sec >= quantum_sec && quanta_ran < MAX_AUDIO_QUANTA_PER_FRAME {
             self.audio_tick_accum_sec -= quantum_sec;
             quanta_ran += 1;
-            let mixed = self.audio_mixer.mix_tick();
+            let mixed = match self.mixed_audio_scratch.take() {
+                Some(mut buf) => {
+                    self.audio_mixer.mix_tick_into(&mut buf);
+                    buf
+                }
+                None => self.audio_mixer.mix_tick(),
+            };
 
             if mf_recording_live {
                 if let Some(mf) = &self.mf_recorder {
@@ -956,43 +1061,19 @@ impl StudioRuntime {
                     }
                 }
             }
+            self.mixed_audio_scratch = Some(mixed);
         }
         if quanta_ran == 0 {
             self.audio_mixer.tick_idle_meters(dt);
         }
 
-        // 8. Encode video frame for active hardware MF recorder, Hybrid MP4 recorder, and/or replay buffer.
+        // 8. Dispatch completed GPU NV12 frames to the active hardware MF recorder with exact CFR pacing.
         if mf_recording_live {
-            let canvas_fps = self.engine.read().profile.video.fps();
-            let rec_fps = f64::from(self.mf_video_fps.max(1));
-            // When the recorder FPS matches the compositor's target FPS (the 99% case),
-            // enqueue every single compositor tick directly instead of double-quantizing `dt`
-            // through a second accumulator (which otherwise drops ~12% of frames on sub-ms jitter).
-            let enqueue_now = if (canvas_fps - rec_fps).abs() <= 1.0 {
-                true
-            } else {
-                let mf_period = 1.0 / rec_fps;
-                self.mf_video_accum_sec += f64::from(dt);
-                if self.mf_video_accum_sec >= mf_period * 0.92 {
-                    self.mf_video_accum_sec = (self.mf_video_accum_sec - mf_period).max(0.0).min(mf_period);
-                    true
-                } else {
-                    false
-                }
-            };
-            if let (Some(compositor), Some(mf)) = (&mut self.compositor, &self.mf_recorder) {
-                mf.drain_recycled_buffers(&mut self.mf_nv12_pool);
-                let completed =
-                    compositor.poll_async_output_nv12_with_pool(enqueue_now, &mut self.mf_nv12_pool);
+            if let (Some(completed), Some(mf)) = (completed_nv12, &self.mf_recorder) {
                 let fps = i128::from(self.mf_video_fps.max(1));
                 let elapsed_hns = (self.recording_timer.elapsed().as_nanos() / 100) as i128;
                 let wall_slot = ((elapsed_hns * fps) / 10_000_000).max(0) as u64;
 
-                // OBS-style exact Constant Frame Rate (CFR) pacing:
-                // Every video packet gets contiguous monotonic timestamps (`slot = 0, 1, 2, ...`)
-                // with exact rational duration `ts(slot + 1) - ts(slot)` (zero VFR holes or 25ms
-                // jumps). Allow 2 frames of natural async GPU readback pipeline slack; only if a
-                // real tick was missed do we emit CFR catch-up duplicates using recycled buffers.
                 const PIPELINE_SLACK: u64 = 2;
                 let count = completed.len() as u64;
                 let catchup_needed = if count > 0 {
@@ -1008,13 +1089,16 @@ impl StudioRuntime {
                 let total_completed = completed.len();
                 for (idx, (w, h, nv12)) in completed.into_iter().enumerate() {
                     let is_last = idx + 1 == total_completed;
-                    // Emit any needed CFR catch-up duplicates right before the latest frame so
-                    // A/V stays locked and every single MP4 packet has exact `1 / fps` spacing.
                     if is_last && catchup_needed > 0 {
                         for _ in 0..catchup_needed {
                             let mut dup = self.mf_nv12_pool.pop().unwrap_or_default();
-                            dup.resize(nv12.len(), 0);
-                            dup.copy_from_slice(&nv12);
+                            if dup.len() == nv12.len() {
+                                dup.copy_from_slice(&nv12);
+                            } else {
+                                dup.clear();
+                                dup.reserve(nv12.len());
+                                dup.extend_from_slice(&nv12);
+                            }
                             let slot = self.mf_video_frame_idx;
                             self.mf_video_frame_idx = slot.saturating_add(1);
                             let ts_hns = (i128::from(slot) * 10_000_000 / fps) as i64;
@@ -1797,11 +1881,12 @@ impl StudioRuntime {
         fs::create_dir_all(&out_dir)
             .map_err(|e| format!("Failed to create recording directory {}: {e}", out_dir.display()))?;
 
-        let (ext, flavor) = match format_str.to_ascii_lowercase().as_str() {
-            "mov" | "hybrid_mov" => ("mov", Some(Mp4Flavor::HybridMov)),
-            "fragmented_mp4" | "fmp4" => ("mp4", Some(Mp4Flavor::FragmentedMp4)),
-            "flv" => ("flv", None),
-            _ => ("mp4", Some(Mp4Flavor::HybridMp4)),
+        let (ext, flavor, fragmented_container) = match format_str.to_ascii_lowercase().as_str() {
+            "mov" | "hybrid_mov" => ("mov", Some(Mp4Flavor::HybridMov), false),
+            "fragmented_mov" | "fmov" => ("mov", Some(Mp4Flavor::HybridMov), true),
+            "fragmented_mp4" | "fmp4" => ("mp4", Some(Mp4Flavor::FragmentedMp4), true),
+            "flv" => ("flv", None, false),
+            _ => ("mp4", Some(Mp4Flavor::HybridMp4), false),
         };
 
         let stem = if filename_pattern.trim().is_empty() {
@@ -1812,12 +1897,13 @@ impl StudioRuntime {
         let out_path = unique_output_path(&out_dir, &stem, ext);
 
         // On Windows desktop sessions with a live GPU compositor, prefer hardware-accelerated
-        // Windows Media Foundation H.264 (NVENC/QSV/AMF) + AAC MP4 recording so output files
-        // are 100% real playable MP4s encoded on a non-blocking background thread.
+        // Windows Media Foundation H.264/HEVC (NVENC/QSV/AMF) + AAC recording for both MP4 and
+        // MOV containers (Hybrid MP4, Fragmented MP4, Hybrid MOV, Fragmented MOV) so output files
+        // are 100% real playable hardware-encoded recordings on a non-blocking background thread.
         let use_mf = cfg!(target_os = "windows")
             && self.compositor.is_some()
             && flavor.is_some()
-            && ext == "mp4";
+            && matches!(ext, "mp4" | "mov");
 
         let mut started_mf = false;
         if use_mf {
@@ -1885,6 +1971,7 @@ impl StudioRuntime {
                 quality_vs_speed,
                 low_latency,
                 keyint_sec: rec_keyint_sec,
+                fragmented: fragmented_container,
                 audio_sample_rate: sample_rate,
                 audio_channels: channels.max(1),
                 audio_bitrate_bps: audio_bitrate_kbps.saturating_mul(1000),
@@ -2617,22 +2704,38 @@ impl StudioRuntime {
     ///
     /// Returns an error string if directory creation or atomic writes fail.
     pub fn save_all(&self) -> Result<(), String> {
-        let eng = self.engine.read();
+        // Snapshot configs under a brief read lock and release the lock BEFORE running
+        // blocking `sync_all()` (`FlushFileBuffers`) disk flushes so UI/video threads never stall.
+        let (global_snap, profile_snap, collection_snap) = {
+            let eng = self.engine.read();
+            (
+                eng.global.clone(),
+                eng.profile.clone(),
+                eng.collection.clone(),
+            )
+        };
+
         fs::create_dir_all(&self.config_dir)
             .map_err(|e| format!("Failed to create config dir: {e}"))?;
 
         let global_path = self.config_dir.join("global.toml");
-        save_toml_atomic(&global_path, &eng.global)
+        save_toml_atomic(&global_path, &global_snap)
             .map_err(|e| format!("Failed to save global.toml: {e}"))?;
 
-        let profile_file = format!("{}.toml", sanitize_filename(&eng.profile.name));
+        let profile_file = format!("{}.toml", sanitize_filename(&profile_snap.name));
         let profile_path = self.config_dir.join("profiles").join(profile_file);
-        eng.save_profile(&profile_path)
+        if let Some(parent) = profile_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        save_toml_atomic(&profile_path, &profile_snap)
             .map_err(|e| format!("Failed to save profile: {e}"))?;
 
-        let scene_file = format!("{}.json", sanitize_filename(&eng.collection.name));
+        let scene_file = format!("{}.json", sanitize_filename(&collection_snap.name));
         let scene_path = self.config_dir.join("scenes").join(scene_file);
-        eng.save_collection(&scene_path)
+        if let Some(parent) = scene_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        robs_core::save_json_atomic(&scene_path, &collection_snap)
             .map_err(|e| format!("Failed to save scene collection: {e}"))?;
 
         Ok(())
@@ -5192,13 +5295,18 @@ fn active_foreground_window_title() -> Option<String> {
     }
 }
 
-/// Refreshes process CPU usage (%) and resident memory usage (MiB) via `sysinfo`.
+/// Refreshes process CPU usage (%) and resident memory usage (MiB) via `sysinfo` using
+/// minimal `ProcessRefreshKind` (CPU + memory only; skips global core counters, exe/env/disk I/O).
 fn poll_system_metrics(sys: &mut System) -> (f32, f64) {
-    sys.refresh_cpu_usage();
-    let cpu_count = sys.cpus().len().max(1) as f32;
+    let cpu_count = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get) as f32;
 
     if let Ok(pid) = get_current_pid() {
-        sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+        );
         if let Some(proc_info) = sys.process(pid) {
             let proc_cpu = (proc_info.cpu_usage() / cpu_count).clamp(0.0, 100.0);
             let mem_mb = proc_info.memory() as f64 / (1024.0 * 1024.0);

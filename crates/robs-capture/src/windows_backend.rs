@@ -103,8 +103,9 @@ use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+    CreateEventW, GetCurrentThread, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent, SetThreadPriority,
+    THREAD_PRIORITY_HIGHEST, WaitForSingleObject,
 };
 use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -504,6 +505,9 @@ fn bgra_pitched_to_opaque_rgba8(
 /// texture into `dst` (reusing its existing allocation to avoid per-frame `VirtualAlloc`
 /// overhead at 240+ FPS, and avoiding CPU BGRA->RGBA channel swizzling because `wgpu`
 /// samples `Bgra8UnormSrgb` natively on the GPU).
+///
+/// Avoids zero-filling `dst` before overwriting by reserving capacity and using
+/// `extend_from_slice` when `dst.len() != total_bytes`.
 fn copy_pitched_bgra_into(
     src: &[u8],
     width: u32,
@@ -519,25 +523,42 @@ fn copy_pitched_bgra_into(
         return false;
     }
     let total_bytes = row_bytes.saturating_mul(h);
-    dst.resize(total_bytes, 0);
 
     if row_pitch == row_bytes {
         if src.len() < total_bytes {
             dst.clear();
             return false;
         }
-        dst.copy_from_slice(&src[..total_bytes]);
+        if dst.len() == total_bytes {
+            dst.copy_from_slice(&src[..total_bytes]);
+        } else {
+            dst.clear();
+            dst.reserve(total_bytes);
+            dst.extend_from_slice(&src[..total_bytes]);
+        }
         return true;
     }
 
-    for y in 0..h {
-        let src_start = y.saturating_mul(row_pitch);
-        let Some(src_row) = src.get(src_start..src_start + row_bytes) else {
-            dst.clear();
-            return false;
-        };
-        let dst_start = y * row_bytes;
-        dst[dst_start..dst_start + row_bytes].copy_from_slice(src_row);
+    let required_src = (h - 1).saturating_mul(row_pitch).saturating_add(row_bytes);
+    if src.len() < required_src {
+        dst.clear();
+        return false;
+    }
+
+    if dst.len() == total_bytes {
+        for y in 0..h {
+            let src_start = y * row_pitch;
+            let dst_start = y * row_bytes;
+            dst[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&src[src_start..src_start + row_bytes]);
+        }
+    } else {
+        dst.clear();
+        dst.reserve(total_bytes);
+        for y in 0..h {
+            let src_start = y * row_pitch;
+            dst.extend_from_slice(&src[src_start..src_start + row_bytes]);
+        }
     }
     true
 }
@@ -1124,17 +1145,39 @@ fn is_any_fullscreen_target(target_id: &str) -> bool {
 }
 
 /// Returns `true` if `class_name` belongs to the Windows desktop shell rather than a real
-/// fullscreen application or game window.
+/// fullscreen application or game window (zero heap allocations).
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_excluded_fullscreen_class(class_name: &str) -> bool {
-    matches!(
-        class_name.to_ascii_lowercase().as_str(),
-        "progman"
-            | "workerw"
-            | "shell_traywnd"
-            | "shell_secondarytraywnd"
-            | "dv2controlhost"
-            | "multitaskingviewframe"
-    )
+    const EXCLUDED: &[&str] = &[
+        "progman",
+        "workerw",
+        "shell_traywnd",
+        "shell_secondarytraywnd",
+        "dv2controlhost",
+        "multitaskingviewframe",
+    ];
+    EXCLUDED
+        .iter()
+        .any(|pat| class_name.eq_ignore_ascii_case(pat))
+}
+
+/// Zero-allocation UTF-16 case-insensitive match against excluded Windows shell class names.
+fn is_excluded_fullscreen_class_utf16(units: &[u16]) -> bool {
+    const EXCLUDED: &[&[u8]] = &[
+        b"progman",
+        b"workerw",
+        b"shell_traywnd",
+        b"shell_secondarytraywnd",
+        b"dv2controlhost",
+        b"multitaskingviewframe",
+    ];
+    EXCLUDED.iter().any(|pat| {
+        units.len() == pat.len()
+            && units
+                .iter()
+                .zip(pat.iter())
+                .all(|(&u, &b)| u <= 0x7F && (u as u8).to_ascii_lowercase() == b)
+    })
 }
 
 /// Returns `true` if the window rectangle `(win_left..win_right, win_top..win_bottom)` covers
@@ -1192,9 +1235,8 @@ fn is_window_fullscreen_candidate(hwnd: HWND) -> bool {
     // SAFETY: `class_buf` is a valid mutable UTF-16 slice.
     let class_len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
     if class_len > 0 {
-        let class_name =
-            String::from_utf16_lossy(&class_buf[..(class_len as usize).min(class_buf.len())]);
-        if is_excluded_fullscreen_class(&class_name) {
+        let slice = &class_buf[..(class_len as usize).min(class_buf.len())];
+        if is_excluded_fullscreen_class_utf16(slice) {
             return false;
         }
     }
@@ -1737,20 +1779,24 @@ impl CursorBlitter {
 
 /// Outcome of a single [`DxgiOutputDuplicator::try_grab_subrect_bgra`] poll.
 enum DxgiGrabResult {
-    /// A fresh desktop frame was acquired and copied into `BGRA8`.
-    Frame(u32, u32, Vec<u8>),
-    /// Only the hardware mouse pointer moved (returns caller's recycled buffer intact).
-    MouseOnly(Vec<u8>),
-    /// No new flip arrived within `timeout_ms` (returns caller's recycled buffer intact).
-    NoChange(Vec<u8>),
+    /// A fresh desktop frame was acquired and copied into caller's `reuse` buffer as `BGRA8`.
+    Frame(u32, u32),
+    /// Only the hardware mouse pointer moved (caller's `reuse` buffer was untouched).
+    MouseOnly,
+    /// No new flip arrived within `timeout_ms` (caller's `reuse` buffer was untouched).
+    NoChange,
 }
+
+/// Number of pipelined D3D11 staging textures in DXGI/WGC readback rings (`3` eliminates
+/// synchronous `Map` stalls even when a foreground 3D game queues 2 frames ahead).
+const STAGING_RING_SLOTS: usize = 3;
 
 /// Hardware DXGI Desktop Duplication session bound directly to the GPU adapter owning
 /// a specific physical monitor (`HMONITOR`).
 ///
 /// Captures display and foreground fullscreen/borderless game flips at the monitor's full
 /// native refresh rate (e.g. 240/300 Hz) with zero DWM 60 Hz WGC throttling. Uses
-/// double-buffered pipelined D3D11 staging textures and releases `IDXGIOutputDuplication`
+/// triple-buffered pipelined D3D11 staging textures and releases `IDXGIOutputDuplication`
 /// immediately after `CopyResource`/`CopySubresourceRegion` + `Flush()` so GPU readback never
 /// stalls the 3D game queue or drops intermediate flips.
 struct DxgiOutputDuplicator {
@@ -1759,10 +1805,10 @@ struct DxgiOutputDuplicator {
     d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
     dupl: IDXGIOutputDuplication,
-    staging_tex: [Option<ID3D11Texture2D>; 2],
+    staging_tex: [Option<ID3D11Texture2D>; STAGING_RING_SLOTS],
     staging_size: (u32, u32),
     write_slot: usize,
-    prev_slot_valid: bool,
+    filled_slots: usize,
     lost: bool,
 }
 
@@ -1859,10 +1905,10 @@ impl DxgiOutputDuplicator {
                     d3d_device,
                     d3d_context,
                     dupl,
-                    staging_tex: [None, None],
+                    staging_tex: [None, None, None],
                     staging_size: (0, 0),
                     write_slot: 0,
-                    prev_slot_valid: false,
+                    filled_slots: 0,
                     lost: false,
                 });
             }
@@ -1881,8 +1927,8 @@ impl DxgiOutputDuplicator {
         slot: usize,
         width: u32,
         height: u32,
-        mut reuse: Vec<u8>,
-    ) -> Option<(u32, u32, Vec<u8>)> {
+        reuse: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
         let staging_tex = self.staging_tex[slot].as_ref()?;
         let staging_res: ID3D11Resource = staging_tex.cast().ok()?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -1912,28 +1958,28 @@ impl DxgiOutputDuplicator {
         // `_unmap_guard` is alive.
         let src_bytes = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), slice_len) };
 
-        if !copy_pitched_bgra_into(src_bytes, width, height, row_pitch, &mut reuse) {
+        if !copy_pitched_bgra_into(src_bytes, width, height, row_pitch, reuse) {
             return None;
         }
 
-        Some((width, height, reuse))
+        Some((width, height))
     }
 
     /// Re-reads the most recently staged clean desktop frame (zero GPU copy) so Display Capture
     /// can smoothly re-composite a moved mouse cursor on a static desktop.
-    fn try_reread_last_bgra(&mut self, reuse: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
-        if !self.prev_slot_valid || self.staging_size.0 == 0 || self.staging_size.1 == 0 {
+    fn try_reread_last_bgra(&mut self, reuse: &mut Vec<u8>) -> Option<(u32, u32)> {
+        if self.filled_slots == 0 || self.staging_size.0 == 0 || self.staging_size.1 == 0 {
             return None;
         }
-        let last_written = self.write_slot ^ 1;
+        let last_written = (self.write_slot + STAGING_RING_SLOTS - 1) % STAGING_RING_SLOTS;
         let (w, h) = self.staging_size;
         self.map_staging_slot(last_written, w, h, reuse)
     }
 
     /// Acquires the next presented desktop frame (blocking up to `timeout_ms` in the kernel for
-    /// an exact VSync/flip wakeup), queues a GPU DMA copy into the active ping-pong staging slot,
-    /// releases DXGI immediately, flushes the D3D11 context, and reads back the already-completed
-    /// previous staging slot with zero GPU pipeline stall.
+    /// an exact VSync/flip wakeup), queues a GPU DMA copy into the active triple-buffered staging
+    /// slot, releases DXGI immediately, flushes the D3D11 context, and reads back the oldest
+    /// already-completed staging slot with zero GPU pipeline stall.
     fn try_grab_subrect_bgra(
         &mut self,
         crop_x: u32,
@@ -1941,7 +1987,7 @@ impl DxgiOutputDuplicator {
         width: u32,
         height: u32,
         timeout_ms: u32,
-        reuse: Vec<u8>,
+        reuse: &mut Vec<u8>,
     ) -> DxgiGrabResult {
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_res: Option<IDXGIResource> = None;
@@ -1955,7 +2001,7 @@ impl DxgiOutputDuplicator {
             if err.code() != DXGI_ERROR_WAIT_TIMEOUT {
                 self.lost = true;
             }
-            return DxgiGrabResult::NoChange(reuse);
+            return DxgiGrabResult::NoChange;
         }
 
         let (final_w, final_h, read_slot) = {
@@ -1964,17 +2010,17 @@ impl DxgiOutputDuplicator {
             // Cursor-only / metadata-only ticks where no desktop pixels changed.
             if frame_info.LastPresentTime == 0 {
                 return if frame_info.LastMouseUpdateTime != 0 {
-                    DxgiGrabResult::MouseOnly(reuse)
+                    DxgiGrabResult::MouseOnly
                 } else {
-                    DxgiGrabResult::NoChange(reuse)
+                    DxgiGrabResult::NoChange
                 };
             }
 
             let Some(desktop_res) = desktop_res else {
-                return DxgiGrabResult::NoChange(reuse);
+                return DxgiGrabResult::NoChange;
             };
             let Ok(src_tex) = desktop_res.cast::<ID3D11Texture2D>() else {
-                return DxgiGrabResult::NoChange(reuse);
+                return DxgiGrabResult::NoChange;
             };
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: `src_desc` is valid stack storage.
@@ -1986,16 +2032,15 @@ impl DxgiOutputDuplicator {
                 || crop_x >= src_desc.Width
                 || crop_y >= src_desc.Height
             {
-                return DxgiGrabResult::NoChange(reuse);
+                return DxgiGrabResult::NoChange;
             }
             let final_w = width.min(src_desc.Width - crop_x);
             let final_h = height.min(src_desc.Height - crop_y);
             if final_w == 0 || final_h == 0 {
-                return DxgiGrabResult::NoChange(reuse);
+                return DxgiGrabResult::NoChange;
             }
 
-            if self.staging_tex[0].is_none()
-                || self.staging_tex[1].is_none()
+            if self.staging_tex.iter().any(Option::is_none)
                 || self.staging_size != (final_w, final_h)
             {
                 let staging_desc = D3D11_TEXTURE2D_DESC {
@@ -2022,24 +2067,24 @@ impl DxgiOutputDuplicator {
                     .is_err()
                     {
                         self.lost = true;
-                        return DxgiGrabResult::NoChange(reuse);
+                        return DxgiGrabResult::NoChange;
                     }
                     *slot = new_staging;
                 }
                 self.staging_size = (final_w, final_h);
                 self.write_slot = 0;
-                self.prev_slot_valid = false;
+                self.filled_slots = 0;
             }
 
             let cur_write = self.write_slot;
             let Some(staging_tex) = self.staging_tex[cur_write].as_ref() else {
-                return DxgiGrabResult::NoChange(reuse);
+                return DxgiGrabResult::NoChange;
             };
             let Ok(staging_res) = staging_tex.cast::<ID3D11Resource>() else {
-                return DxgiGrabResult::NoChange(reuse);
+                return DxgiGrabResult::NoChange;
             };
             let Ok(src_res) = src_tex.cast::<ID3D11Resource>() else {
-                return DxgiGrabResult::NoChange(reuse);
+                return DxgiGrabResult::NoChange;
             };
 
             if crop_x == 0
@@ -2079,19 +2124,21 @@ impl DxgiOutputDuplicator {
                 self.d3d_context.Flush();
             }
 
-            let read_slot = if self.prev_slot_valid {
-                cur_write ^ 1
+            self.filled_slots = (self.filled_slots + 1).min(STAGING_RING_SLOTS);
+            let read_slot = if self.filled_slots >= STAGING_RING_SLOTS {
+                (cur_write + 1) % STAGING_RING_SLOTS
+            } else if self.filled_slots >= 2 {
+                (cur_write + STAGING_RING_SLOTS - 1) % STAGING_RING_SLOTS
             } else {
                 cur_write
             };
-            self.prev_slot_valid = true;
-            self.write_slot = cur_write ^ 1;
+            self.write_slot = (cur_write + 1) % STAGING_RING_SLOTS;
             (final_w, final_h, read_slot)
         };
 
         match self.map_staging_slot(read_slot, final_w, final_h, reuse) {
-            Some((fw, fh, data)) => DxgiGrabResult::Frame(fw, fh, data),
-            None => DxgiGrabResult::NoChange(Vec::new()),
+            Some((fw, fh)) => DxgiGrabResult::Frame(fw, fh),
+            None => DxgiGrabResult::NoChange,
         }
     }
 }
@@ -2188,15 +2235,20 @@ impl VideoCaptureSession for WinGdiDisplaySession {
     }
 
     fn try_next_frame(&mut self) -> CaptureResult<Option<CapturedVideoFrame>> {
-        self.try_next_frame_with_buf(Vec::new())
+        let mut buf = std::mem::take(&mut self.spare_buf);
+        let res = self.try_next_frame_with_buf(&mut buf);
+        if buf.capacity() > self.spare_buf.capacity() {
+            self.spare_buf = buf;
+        }
+        res
     }
 
     fn try_next_frame_with_buf(
         &mut self,
-        mut reuse: Vec<u8>,
+        reuse: &mut Vec<u8>,
     ) -> CaptureResult<Option<CapturedVideoFrame>> {
         if reuse.capacity() < self.spare_buf.capacity() {
-            reuse = std::mem::take(&mut self.spare_buf);
+            std::mem::swap(reuse, &mut self.spare_buf);
         }
         let (width, height) = self.surface.dimensions();
 
@@ -2213,7 +2265,8 @@ impl VideoCaptureSession for WinGdiDisplaySession {
         if let Some(dxgi) = self.dxgi.as_mut() {
             let timeout_ms = if self.emitted_first_frame { 4 } else { 12 };
             match dxgi.try_grab_subrect_bgra(0, 0, width, height, timeout_ms, reuse) {
-                DxgiGrabResult::Frame(fw, fh, mut data) => {
+                DxgiGrabResult::Frame(fw, fh) => {
+                    let mut data = std::mem::take(reuse);
                     let cursor = if self.capture_cursor {
                         self.cursor_blitter.composite_into_bgra(
                             &mut data,
@@ -2240,18 +2293,16 @@ impl VideoCaptureSession for WinGdiDisplaySession {
                         cursor,
                     }));
                 }
-                DxgiGrabResult::MouseOnly(reuse_back) => {
+                DxgiGrabResult::MouseOnly => {
                     if self.capture_cursor {
                         if self.last_mouse_only_emit.elapsed() < MOUSE_ONLY_MIN_INTERVAL
                             && self.emitted_first_frame
                             && !dxgi.is_lost()
                         {
-                            if reuse_back.capacity() > self.spare_buf.capacity() {
-                                self.spare_buf = reuse_back;
-                            }
                             return Ok(None);
                         }
-                        if let Some((fw, fh, mut data)) = dxgi.try_reread_last_bgra(reuse_back) {
+                        if let Some((fw, fh)) = dxgi.try_reread_last_bgra(reuse) {
+                            let mut data = std::mem::take(reuse);
                             let cursor = self.cursor_blitter.composite_into_bgra(
                                 &mut data,
                                 self.monitor_x,
@@ -2276,17 +2327,11 @@ impl VideoCaptureSession for WinGdiDisplaySession {
                         }
                         // Desktop has been static since open (no DXGI staging frame yet); fall
                         // through to GDI BitBlt once so cursor movement is visible immediately.
-                        reuse = std::mem::take(&mut self.spare_buf);
                     } else if self.emitted_first_frame && !dxgi.is_lost() {
-                        if reuse_back.capacity() > self.spare_buf.capacity() {
-                            self.spare_buf = reuse_back;
-                        }
                         return Ok(None);
-                    } else {
-                        reuse = reuse_back;
                     }
                 }
-                DxgiGrabResult::NoChange(reuse_back) => {
+                DxgiGrabResult::NoChange => {
                     if self.emitted_first_frame && !dxgi.is_lost() {
                         // Even when desktop pixels are static and DXGI timed out, re-blit cursor
                         // if the user moved the pointer so Display Capture cursor motion is always live.
@@ -2294,7 +2339,8 @@ impl VideoCaptureSession for WinGdiDisplaySession {
                             && self.cursor_blitter.cursor_changed()
                             && self.last_mouse_only_emit.elapsed() >= MOUSE_ONLY_MIN_INTERVAL
                         {
-                            if let Some((fw, fh, mut data)) = dxgi.try_reread_last_bgra(reuse_back) {
+                            if let Some((fw, fh)) = dxgi.try_reread_last_bgra(reuse) {
+                                let mut data = std::mem::take(reuse);
                                 let cursor = self.cursor_blitter.composite_into_bgra(
                                     &mut data,
                                     self.monitor_x,
@@ -2316,15 +2362,9 @@ impl VideoCaptureSession for WinGdiDisplaySession {
                                 }));
                             }
                             // Static desktop with no DXGI staging frame yet: fall through to BitBlt.
-                            reuse = std::mem::take(&mut self.spare_buf);
                         } else {
-                            if reuse_back.capacity() > self.spare_buf.capacity() {
-                                self.spare_buf = reuse_back;
-                            }
                             return Ok(None);
                         }
-                    } else {
-                        reuse = reuse_back;
                     }
                 }
             }
@@ -2371,6 +2411,7 @@ impl VideoCaptureSession for WinGdiDisplaySession {
         let bgra_slice = self.surface.as_bgra_slice();
         reuse.clear();
         reuse.extend_from_slice(bgra_slice);
+        let data = std::mem::take(reuse);
         let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
         self.emitted_first_frame = true;
         self.status = CaptureStatus::Active;
@@ -2382,7 +2423,7 @@ impl VideoCaptureSession for WinGdiDisplaySession {
             format: CapturePixelFormat::Bgra8,
             color_space: ColorSpace::Srgb,
             color_range: ColorRange::Full,
-            data: reuse,
+            data,
             cursor,
         }))
     }
@@ -2427,10 +2468,10 @@ struct WgcWindowCapture {
     frame_signal: Arc<(Mutex<bool>, Condvar)>,
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
-    staging_tex: [Option<ID3D11Texture2D>; 2],
+    staging_tex: [Option<ID3D11Texture2D>; STAGING_RING_SLOTS],
     staging_size: (u32, u32),
     write_slot: usize,
-    prev_slot_valid: bool,
+    filled_slots: usize,
     device_lost: bool,
 }
 
@@ -2529,10 +2570,10 @@ impl WgcWindowCapture {
             frame_signal,
             session,
             pool_size,
-            staging_tex: [None, None],
+            staging_tex: [None, None, None],
             staging_size: (0, 0),
             write_slot: 0,
-            prev_slot_valid: false,
+            filled_slots: 0,
             device_lost: false,
         })
     }
@@ -2570,8 +2611,8 @@ impl WgcWindowCapture {
     fn try_grab_bgra(
         &mut self,
         crop_client_area: bool,
-        reuse: Vec<u8>,
-    ) -> Option<(u32, u32, Vec<u8>)> {
+        reuse: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
         ensure_thread_com_mta();
 
         let mut latest_frame = self.frame_pool.TryGetNextFrame().ok()?;
@@ -2587,19 +2628,18 @@ impl WgcWindowCapture {
             }
         }
 
-        let result = self.readback_frame(latest_frame, crop_client_area, reuse);
-        result
+        self.readback_frame(latest_frame, crop_client_area, reuse)
     }
 
-    /// Reads back `frame` through double-buffered client-area-sized CPU-readable D3D11 staging
+    /// Reads back `frame` through triple-buffered client-area-sized CPU-readable D3D11 staging
     /// textures directly into tightly packed `BGRA8` inside `reuse`, closing `frame` and flushing
-    /// the GPU copy BEFORE mapping the previously completed slot to eliminate synchronous GPU stalls.
+    /// the GPU copy BEFORE mapping the oldest completed slot to eliminate synchronous GPU stalls.
     fn readback_frame(
         &mut self,
         frame: windows::Graphics::Capture::Direct3D11CaptureFrame,
         crop_client_area: bool,
-        mut reuse: Vec<u8>,
-    ) -> Option<(u32, u32, Vec<u8>)> {
+        reuse: &mut Vec<u8>,
+    ) -> Option<(u32, u32)> {
         let (final_w, final_h, read_slot) = {
             let content_size = match frame.ContentSize() {
                 Ok(sz) if sz.Width > 0 && sz.Height > 0 => sz,
@@ -2668,9 +2708,8 @@ impl WgcWindowCapture {
                 return None;
             }
 
-            // Reallocate double-buffered staging textures only when final cropped dimensions change.
-            if self.staging_tex[0].is_none()
-                || self.staging_tex[1].is_none()
+            // Reallocate triple-buffered staging textures only when final cropped dimensions change.
+            if self.staging_tex.iter().any(Option::is_none)
                 || self.staging_size != (final_w, final_h)
             {
                 let staging_desc = D3D11_TEXTURE2D_DESC {
@@ -2706,7 +2745,7 @@ impl WgcWindowCapture {
                 }
                 self.staging_size = (final_w, final_h);
                 self.write_slot = 0;
-                self.prev_slot_valid = false;
+                self.filled_slots = 0;
             }
 
             let cur_write = self.write_slot;
@@ -2760,13 +2799,15 @@ impl WgcWindowCapture {
             }
             let _ = frame.Close();
 
-            let read_slot = if self.prev_slot_valid {
-                cur_write ^ 1
+            self.filled_slots = (self.filled_slots + 1).min(STAGING_RING_SLOTS);
+            let read_slot = if self.filled_slots >= STAGING_RING_SLOTS {
+                (cur_write + 1) % STAGING_RING_SLOTS
+            } else if self.filled_slots >= 2 {
+                (cur_write + STAGING_RING_SLOTS - 1) % STAGING_RING_SLOTS
             } else {
                 cur_write
             };
-            self.prev_slot_valid = true;
-            self.write_slot = cur_write ^ 1;
+            self.write_slot = (cur_write + 1) % STAGING_RING_SLOTS;
             (final_w, final_h, read_slot)
         };
 
@@ -2803,11 +2844,11 @@ impl WgcWindowCapture {
         // `_unmap_guard` is alive.
         let src_bytes = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), slice_len) };
 
-        if !copy_pitched_bgra_into(src_bytes, final_w, final_h, row_pitch, &mut reuse) {
+        if !copy_pitched_bgra_into(src_bytes, final_w, final_h, row_pitch, reuse) {
             return None;
         }
 
-        Some((final_w, final_h, reuse))
+        Some((final_w, final_h))
     }
 }
 
@@ -2900,6 +2941,8 @@ pub struct WinWindowSession {
     capture_cursor: bool,
     client_area: bool,
     hwnd: Option<HWND>,
+    last_fg_hwnd: Option<HWND>,
+    last_fg_check: Instant,
     dxgi: Option<DxgiOutputDuplicator>,
     dxgi_failed_monitor: Option<HMONITOR>,
     using_dxgi_now: bool,
@@ -2940,6 +2983,8 @@ impl WinWindowSession {
                 capture_cursor: cfg.capture_cursor,
                 client_area: cfg.client_area,
                 hwnd,
+                last_fg_hwnd: hwnd,
+                last_fg_check: Instant::now(),
                 dxgi: None,
                 dxgi_failed_monitor: None,
                 using_dxgi_now: false,
@@ -2985,6 +3030,8 @@ impl WinWindowSession {
             capture_cursor: cfg.capture_cursor,
             client_area: cfg.client_area,
             hwnd,
+            last_fg_hwnd: None,
+            last_fg_check: Instant::now() - Duration::from_secs(1),
             dxgi: None,
             dxgi_failed_monitor: None,
             using_dxgi_now: false,
@@ -3001,7 +3048,17 @@ impl WinWindowSession {
     /// Ensures `self.hwnd` points to a valid visible window, re-hooking if necessary.
     fn ensure_target_hwnd(&mut self) -> Option<HWND> {
         if self.any_fullscreen {
-            if let Some(fg) = resolve_foreground_fullscreen_hwnd() {
+            // Fast path: only re-run fullscreen candidate Win32 queries when the foreground
+            // HWND changes or every 150 ms so 240 Hz capture avoids ~14 Win32 syscalls/frame.
+            let fg = unsafe { GetForegroundWindow() };
+            if self.last_fg_hwnd == Some(fg)
+                && self.last_fg_check.elapsed() < Duration::from_millis(150)
+            {
+                return self.hwnd;
+            }
+            self.last_fg_hwnd = Some(fg);
+            self.last_fg_check = Instant::now();
+            if is_window_fullscreen_candidate(fg) {
                 self.hwnd = Some(fg);
                 return Some(fg);
             }
@@ -3079,7 +3136,8 @@ impl VideoCaptureSession for WinWindowSession {
     }
 
     fn try_next_frame(&mut self) -> CaptureResult<Option<CapturedVideoFrame>> {
-        self.try_next_frame_with_buf(Vec::new())
+        let mut buf = Vec::new();
+        self.try_next_frame_with_buf(&mut buf)
     }
 
     fn wait_for_frame(&self, timeout: Duration) -> bool {
@@ -3097,7 +3155,7 @@ impl VideoCaptureSession for WinWindowSession {
 
     fn try_next_frame_with_buf(
         &mut self,
-        mut reuse: Vec<u8>,
+        reuse: &mut Vec<u8>,
     ) -> CaptureResult<Option<CapturedVideoFrame>> {
         let Some(hwnd) = self.ensure_target_hwnd() else {
             self.dxgi = None;
@@ -3161,11 +3219,17 @@ impl VideoCaptureSession for WinWindowSession {
                         let ch = win_h.min(avail_h);
                         if cw > 0 && ch > 0 {
                             self.using_dxgi_now = true;
+                            // Release any idle WGC session immediately so DWM stops duplicating
+                            // 3 full-res VRAM surfaces and firing FrameArrived callbacks behind DXGI.
+                            if self.wgc.is_some() {
+                                self.wgc = None;
+                            }
                             self.status = CaptureStatus::Active;
                             let frame_origin_x = mon.left + crop_x as i32;
                             let frame_origin_y = mon.top + crop_y as i32;
                             match dxgi.try_grab_subrect_bgra(crop_x, crop_y, cw, ch, 4, reuse) {
-                                DxgiGrabResult::Frame(fw, fh, mut data) => {
+                                DxgiGrabResult::Frame(fw, fh) => {
+                                    let mut data = std::mem::take(reuse);
                                     let cursor = if self.capture_cursor {
                                         self.cursor_blitter.composite_into_bgra(
                                             &mut data,
@@ -3189,12 +3253,12 @@ impl VideoCaptureSession for WinWindowSession {
                                         cursor,
                                     }));
                                 }
-                                DxgiGrabResult::MouseOnly(reuse_back) => {
+                                DxgiGrabResult::MouseOnly => {
                                     if self.capture_cursor
                                         && self.last_mouse_only_emit.elapsed() >= MOUSE_ONLY_MIN_INTERVAL
-                                        && let Some((fw, fh, mut data)) =
-                                            dxgi.try_reread_last_bgra(reuse_back)
+                                        && let Some((fw, fh)) = dxgi.try_reread_last_bgra(reuse)
                                     {
+                                        let mut data = std::mem::take(reuse);
                                         let cursor = self.cursor_blitter.composite_into_bgra(
                                             &mut data,
                                             frame_origin_x,
@@ -3221,15 +3285,13 @@ impl VideoCaptureSession for WinWindowSession {
                                     }
                                     self.dxgi = None;
                                     self.using_dxgi_now = false;
-                                    reuse = Vec::new();
                                 }
-                                DxgiGrabResult::NoChange(reuse_back) => {
+                                DxgiGrabResult::NoChange => {
                                     if !dxgi.is_lost() {
                                         return Ok(None);
                                     }
                                     self.dxgi = None;
                                     self.using_dxgi_now = false;
-                                    reuse = reuse_back;
                                 }
                             }
                         }
@@ -3276,7 +3338,8 @@ impl VideoCaptureSession for WinWindowSession {
 
         if let Some(wgc) = self.wgc.as_mut() {
             self.status = CaptureStatus::Active;
-            if let Some((width, height, data)) = wgc.try_grab_bgra(self.client_area, reuse) {
+            if let Some((width, height)) = wgc.try_grab_bgra(self.client_area, reuse) {
+                let data = std::mem::take(reuse);
                 let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
                 return Ok(Some(CapturedVideoFrame {
                     timestamp_ns,
@@ -3390,6 +3453,7 @@ impl VideoCaptureSession for WinWindowSession {
         let bgra_slice = surface.as_bgra_slice();
         reuse.clear();
         reuse.extend_from_slice(bgra_slice);
+        let data = std::mem::take(reuse);
         let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
         self.status = CaptureStatus::Active;
 
@@ -3400,7 +3464,7 @@ impl VideoCaptureSession for WinWindowSession {
             format: CapturePixelFormat::Bgra8,
             color_space: ColorSpace::Srgb,
             color_range: ColorRange::Full,
-            data: reuse,
+            data,
             cursor,
         }))
     }
@@ -4005,6 +4069,12 @@ fn run_process_loopback_loop(
     shared: Arc<SharedAudioQueue>,
     stop_rx: mpsc::Receiver<()>,
 ) {
+    // Elevate real-time WASAPI loopback thread priority so heavy 3D game CPU load never
+    // starves the 20 ms capture buffer and causes audible dropouts.
+    // SAFETY: `GetCurrentThread` + `SetThreadPriority` is safe on the current worker thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     let start_instant = Instant::now();
     let mut total_frames: u64 = 0;
 
@@ -4111,7 +4181,6 @@ fn build_cpal_capture_stream(
 ) -> CaptureResult<Stream> {
     let input_channels = stream_config.channels as usize;
     let start_instant = Instant::now();
-    let total_frames = Arc::new(Mutex::new(0u64));
 
     let err_shared = Arc::clone(&shared);
     let err_fn = move |err: cpal::StreamError| {
@@ -4122,7 +4191,7 @@ fn build_cpal_capture_stream(
     macro_rules! build_for_format {
         ($ty:ty, $conv:expr) => {{
             let q = Arc::clone(&shared);
-            let frame_counter = Arc::clone(&total_frames);
+            let mut emitted_frames: u64 = 0;
             device
                 .build_input_stream(
                     stream_config,
@@ -4133,11 +4202,10 @@ fn build_cpal_capture_stream(
                             return;
                         }
                         let timestamp_ns = if use_device_timing {
-                            let mut emitted = frame_counter.lock();
-                            let ts = ((u128::from(*emitted) * 1_000_000_000u128)
+                            let ts = ((u128::from(emitted_frames) * 1_000_000_000u128)
                                 / u128::from(sample_rate.max(1)))
                                 as u64;
-                            *emitted = emitted.saturating_add(frames as u64);
+                            emitted_frames = emitted_frames.saturating_add(frames as u64);
                             ts
                         } else {
                             start_instant.elapsed().as_nanos() as u64
@@ -4395,8 +4463,9 @@ mod tests {
         wgc.set_cursor_visible(true);
 
         // Poll a few times without blocking; if a frame arrives validate BGRA8 invariants.
+        let mut bgra = Vec::new();
         for _ in 0..5 {
-            if let Some((w, h, bgra)) = wgc.try_grab_bgra(true, Vec::new()) {
+            if let Some((w, h)) = wgc.try_grab_bgra(true, &mut bgra) {
                 assert!(w > 0 && h > 0);
                 assert_eq!(bgra.len(), (w as usize) * (h as usize) * 4);
                 break;

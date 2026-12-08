@@ -2454,17 +2454,17 @@ fn context_bar_button(
 #[derive(Clone)]
 struct CachedTargetList {
     refreshed_at: Instant,
-    targets: Vec<CaptureTarget>,
+    targets: std::sync::Arc<Vec<CaptureTarget>>,
 }
 
 /// Returns a cached list of [`CaptureTarget`]s for `kind`, refreshing from `runtime` when empty
-/// or older than [`TARGET_CACHE_TTL`].
+/// or older than [`TARGET_CACHE_TTL`] with O(1) `Arc` sharing on cache hits.
 fn cached_capture_targets(
     ctx: &egui::Context,
     runtime: &StudioRuntime,
     kind: CaptureKind,
     force_refresh_if_stale: bool,
-) -> Vec<CaptureTarget> {
+) -> std::sync::Arc<Vec<CaptureTarget>> {
     let key = egui::Id::unique(("robs_context_bar_targets_cache", kind));
     let existing = ctx.data(|d| d.get_temp::<CachedTargetList>(key));
     let should_refresh = match &existing {
@@ -2472,19 +2472,21 @@ fn cached_capture_targets(
         Some(entry) => force_refresh_if_stale && entry.refreshed_at.elapsed() >= TARGET_CACHE_TTL,
     };
     if should_refresh {
-        let targets = runtime.list_capture_targets(kind);
+        let targets = std::sync::Arc::new(runtime.list_capture_targets(kind));
         ctx.data_mut(|d| {
             d.insert_temp(
                 key,
                 CachedTargetList {
                     refreshed_at: Instant::now(),
-                    targets: targets.clone(),
+                    targets: std::sync::Arc::clone(&targets),
                 },
             );
         });
         targets
     } else {
-        existing.map(|e| e.targets).unwrap_or_default()
+        existing
+            .map(|e| e.targets)
+            .unwrap_or_else(|| std::sync::Arc::new(Vec::new()))
     }
 }
 
@@ -2569,7 +2571,7 @@ fn render_context_target_combo(
                 let _ = ui.selectable_label(true, format!("[Saved] {current_val}"));
             }
 
-            for target in &live_targets {
+            for target in live_targets.iter() {
                 let is_sel = target.id.as_str() == current_val;
                 if ui
                     .selectable_label(is_sel, &target.display_name)

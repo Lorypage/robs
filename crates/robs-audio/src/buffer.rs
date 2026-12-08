@@ -149,8 +149,35 @@ impl AudioFrame {
             let dst = &mut self.planes[ch];
             let src = &other.planes[ch];
             let count = dst.len().min(src.len()).min(max_frames);
-            for i in 0..count {
-                dst[i] += src[i] * gain;
+            for (d, &s) in dst[..count].iter_mut().zip(&src[..count]) {
+                *d += s * gain;
+            }
+        }
+    }
+
+    /// Resets `self` in place to silence with `frames` samples per channel and `timestamp_ns`,
+    /// reusing all existing channel `Vec` allocations when layout and frame count match.
+    pub fn reset_to_silence(
+        &mut self,
+        sample_rate: u32,
+        layout: SpeakerLayout,
+        frames: usize,
+        timestamp_ns: u64,
+    ) {
+        self.sample_rate = sample_rate;
+        self.layout = layout;
+        self.frames = frames;
+        self.timestamp_ns = timestamp_ns;
+        let channels = layout.channels();
+        if self.planes.len() != channels {
+            self.planes.resize_with(channels, || vec![0.0_f32; frames]);
+        }
+        for plane in &mut self.planes {
+            if plane.len() == frames {
+                plane.fill(0.0);
+            } else {
+                plane.clear();
+                plane.resize(frames, 0.0);
             }
         }
     }

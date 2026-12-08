@@ -281,30 +281,36 @@ impl CompressorFilter {
         }
     }
 
-    fn apply_compression(&self, frame: &mut AudioFrame) {
+    fn apply_compression(&mut self, frame: &mut AudioFrame) {
         let num_samples = frame.frames;
         let slope = self.slope;
         let threshold_db = self.config.threshold_db;
+        let threshold_lin = db_to_mul(threshold_db);
         let output_gain = self.output_gain;
 
-        for i in 0..num_samples {
-            let env = self.envelope_buf[i];
-            let gain_db = if env <= 0.0 || slope == 0.0 {
-                0.0
+        // Convert envelope -> linear gain in place, skipping `log10`/`powf` completely for every
+        // sample at or below threshold (the common case during speech/gameplay).
+        for env_slot in &mut self.envelope_buf[..num_samples] {
+            let env = *env_slot;
+            *env_slot = if env <= threshold_lin || slope == 0.0 {
+                output_gain
             } else {
                 let env_db = mul_to_db(env);
                 if env_db.is_finite() {
-                    (slope * (threshold_db - env_db)).min(0.0)
+                    let gain_db = (slope * (threshold_db - env_db)).min(0.0);
+                    db_to_mul(gain_db) * output_gain
                 } else {
-                    0.0
+                    output_gain
                 }
             };
-            let total_gain = db_to_mul(gain_db) * output_gain;
+        }
 
-            for plane in &mut frame.planes {
-                if let Some(sample) = plane.get_mut(i) {
-                    *sample *= total_gain;
-                }
+        // Channel-outer contiguous slice loop enables LLVM SIMD auto-vectorization.
+        let gains = &self.envelope_buf[..num_samples];
+        for plane in &mut frame.planes {
+            let count = plane.len().min(num_samples);
+            for (sample, &g) in plane[..count].iter_mut().zip(&gains[..count]) {
+                *sample *= g;
             }
         }
     }
@@ -500,22 +506,25 @@ impl AudioFilter for LimiterFilter {
         }
         self.envelope = self.envelope_buf[num_samples - 1];
 
-        let threshold_db = self.config.threshold_db;
-        for i in 0..num_samples {
-            let env = self.envelope_buf[i];
-            let gain = if env <= 0.0 {
-                1.0
+        // Exact algebraic identity: `10^((threshold_db - 20*log10(env))/20) == ceiling_lin / env`.
+        // Eliminates 100% of per-sample `log10` and `powf` calls!
+        let ceiling_lin = db_to_mul(self.config.threshold_db);
+        let mut any_attenuated = false;
+        for env_slot in &mut self.envelope_buf[..num_samples] {
+            let env = *env_slot;
+            if env > ceiling_lin && env.is_finite() {
+                *env_slot = ceiling_lin / env;
+                any_attenuated = true;
             } else {
-                let env_db = mul_to_db(env);
-                if env_db.is_finite() {
-                    db_to_mul((threshold_db - env_db).min(0.0))
-                } else {
-                    1.0
-                }
-            };
+                *env_slot = 1.0;
+            }
+        }
+        if any_attenuated {
+            let gains = &self.envelope_buf[..num_samples];
             for plane in &mut frame.planes {
-                if let Some(sample) = plane.get_mut(i) {
-                    *sample *= gain;
+                let count = plane.len().min(num_samples);
+                for (sample, &g) in plane[..count].iter_mut().zip(&gains[..count]) {
+                    *sample *= g;
                 }
             }
         }
