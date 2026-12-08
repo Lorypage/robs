@@ -1513,20 +1513,256 @@ impl Drop for DuplFrameGuard<'_> {
     }
 }
 
+/// One non-transparent pixel inside a cached hardware cursor glyph.
+#[derive(Clone, Copy, Debug)]
+struct CachedCursorPixel {
+    x: u16,
+    y: u16,
+    /// Premultiplied BGRA color channels (for normal alpha pixels).
+    b: u8,
+    g: u8,
+    r: u8,
+    a: u8,
+    /// `true` for XOR/inverted cursor pixels (such as the Windows text I-beam cursor).
+    invert: bool,
+}
+
+/// Fast cached cursor compositor for DXGI Desktop Duplication frames.
+///
+/// DXGI Desktop Duplication captures the desktop framebuffer without the hardware mouse pointer.
+/// This blitter queries `GetCursorInfo` (~2 µs), caches the recovered alpha/XOR pixel list keyed
+/// by `HCURSOR` handle (re-rendering via `DrawIconEx` only when the cursor shape changes), and
+/// alpha-blends only the ~250 non-transparent cursor pixels directly onto the `BGRA8` frame.
+struct CursorBlitter {
+    cached_hcursor: isize,
+    hotspot_x: i32,
+    hotspot_y: i32,
+    pixels: Vec<CachedCursorPixel>,
+    last_pos: Option<(i32, i32, isize, bool)>,
+}
+
+impl CursorBlitter {
+    const CANVAS_DIM: u32 = 64;
+
+    fn new() -> Self {
+        Self {
+            cached_hcursor: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            pixels: Vec::new(),
+            last_pos: None,
+        }
+    }
+
+    /// Queries the live OS cursor state without drawing, returning `true` if cursor position,
+    /// shape, or visibility changed since the previous call.
+    fn cursor_changed(&self) -> bool {
+        let mut ci = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+            return false;
+        }
+        let showing = (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
+        let cur = (ci.ptScreenPos.x, ci.ptScreenPos.y, ci.hCursor.0 as isize, showing);
+        self.last_pos != Some(cur)
+    }
+
+    /// Composites the live system cursor onto a tightly packed `BGRA8` frame covering
+    /// `(origin_x, origin_y, width, height)` in virtual screen coordinates.
+    fn composite_into_bgra(
+        &mut self,
+        bgra: &mut [u8],
+        origin_x: i32,
+        origin_y: i32,
+        width: u32,
+        height: u32,
+    ) -> Option<CursorOverlay> {
+        let mut ci = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `ci.cbSize` is initialized to `size_of::<CURSORINFO>()`.
+        if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+            return None;
+        }
+
+        let showing = (ci.flags.0 & CURSOR_SHOWING.0) != 0 && !ci.hCursor.is_invalid();
+        let hcursor_raw = ci.hCursor.0 as isize;
+        self.last_pos = Some((ci.ptScreenPos.x, ci.ptScreenPos.y, hcursor_raw, showing));
+
+        let rel_x = ci.ptScreenPos.x - origin_x;
+        let rel_y = ci.ptScreenPos.y - origin_y;
+        if !showing {
+            return Some(CursorOverlay {
+                visible: false,
+                x: rel_x,
+                y: rel_y,
+                hotspot_x: 0,
+                hotspot_y: 0,
+            });
+        }
+
+        if self.cached_hcursor != hcursor_raw {
+            self.rebuild_cache(HICON(ci.hCursor.0), hcursor_raw);
+        }
+
+        let draw_x = rel_x - self.hotspot_x;
+        let draw_y = rel_y - self.hotspot_y;
+        let fw = width as i32;
+        let fh = height as i32;
+        let stride = (width as usize).saturating_mul(4);
+        let expected_len = stride.saturating_mul(height as usize);
+        if bgra.len() < expected_len {
+            return None;
+        }
+
+        let mut drew_any = false;
+        for px in &self.pixels {
+            let x = draw_x + px.x as i32;
+            let y = draw_y + px.y as i32;
+            if x < 0 || y < 0 || x >= fw || y >= fh {
+                continue;
+            }
+            drew_any = true;
+            let off = (y as usize) * stride + (x as usize) * 4;
+            if px.invert {
+                bgra[off] = 255 - bgra[off];
+                bgra[off + 1] = 255 - bgra[off + 1];
+                bgra[off + 2] = 255 - bgra[off + 2];
+                bgra[off + 3] = 255;
+            } else if px.a == 255 {
+                bgra[off] = px.b;
+                bgra[off + 1] = px.g;
+                bgra[off + 2] = px.r;
+                bgra[off + 3] = 255;
+            } else {
+                let inv_a = 255u32 - u32::from(px.a);
+                bgra[off] = (u32::from(px.b) + (u32::from(bgra[off]) * inv_a + 127) / 255).min(255) as u8;
+                bgra[off + 1] =
+                    (u32::from(px.g) + (u32::from(bgra[off + 1]) * inv_a + 127) / 255).min(255) as u8;
+                bgra[off + 2] =
+                    (u32::from(px.r) + (u32::from(bgra[off + 2]) * inv_a + 127) / 255).min(255) as u8;
+                bgra[off + 3] = 255;
+            }
+        }
+
+        let inside = drew_any
+            || (rel_x >= 0 && rel_y >= 0 && rel_x < fw && rel_y < fh);
+        Some(CursorOverlay {
+            visible: inside,
+            x: rel_x,
+            y: rel_y,
+            hotspot_x: self.hotspot_x,
+            hotspot_y: self.hotspot_y,
+        })
+    }
+
+    fn rebuild_cache(&mut self, hicon: HICON, hcursor_raw: isize) {
+        self.cached_hcursor = hcursor_raw;
+        self.pixels.clear();
+
+        let mut icon_info = ICONINFO::default();
+        if unsafe { GetIconInfo(hicon, &mut icon_info) }.is_ok() {
+            let guard = OwnedIconBitmaps(icon_info);
+            self.hotspot_x = guard.0.xHotspot as i32;
+            self.hotspot_y = guard.0.yHotspot as i32;
+        } else {
+            self.hotspot_x = 0;
+            self.hotspot_y = 0;
+        }
+
+        let Ok(screen_dc) = OwnedScreenDc::desktop() else {
+            return;
+        };
+        let dim = Self::CANVAS_DIM;
+        let (Ok(black_dib), Ok(white_dib)) = (
+            OwnedDibSurface::new(screen_dc.hdc, dim, dim),
+            OwnedDibSurface::new(screen_dc.hdc, dim, dim),
+        ) else {
+            return;
+        };
+
+        let byte_len = (dim as usize) * (dim as usize) * 4;
+        // SAFETY: Both DIB surfaces own contiguous writable buffers of `byte_len` bytes.
+        unsafe {
+            std::ptr::write_bytes(black_dib.bits, 0x00, byte_len);
+            std::ptr::write_bytes(white_dib.bits, 0xFF, byte_len);
+            let _ = DrawIconEx(black_dib.mem_dc(), 0, 0, hicon, 0, 0, 0, None, DI_NORMAL);
+            let _ = DrawIconEx(white_dib.mem_dc(), 0, 0, hicon, 0, 0, 0, None, DI_NORMAL);
+        }
+
+        let black = black_dib.as_bgra_slice();
+        let white = white_dib.as_bgra_slice();
+        for y in 0..dim {
+            for x in 0..dim {
+                let off = ((y * dim + x) * 4) as usize;
+                let (b0, g0, r0) = (black[off], black[off + 1], black[off + 2]);
+                let (b1, g1, r1) = (white[off], white[off + 1], white[off + 2]);
+                if b0 == 0 && g0 == 0 && r0 == 0 && b1 == 255 && g1 == 255 && r1 == 255 {
+                    continue;
+                }
+                // XOR / inverted cursor pixel (e.g. text I-beam): black became bright, white became dark.
+                if b0 > b1 || g0 > g1 || r0 > r1 {
+                    self.pixels.push(CachedCursorPixel {
+                        x: x as u16,
+                        y: y as u16,
+                        b: 0,
+                        g: 0,
+                        r: 0,
+                        a: 255,
+                        invert: true,
+                    });
+                    continue;
+                }
+                let diff = (b1 - b0).max(g1 - g0).max(r1 - r0);
+                let a = 255u8.saturating_sub(diff);
+                if a == 0 {
+                    continue;
+                }
+                self.pixels.push(CachedCursorPixel {
+                    x: x as u16,
+                    y: y as u16,
+                    b: b0,
+                    g: g0,
+                    r: r0,
+                    a,
+                    invert: false,
+                });
+            }
+        }
+    }
+}
+
+/// Outcome of a single [`DxgiOutputDuplicator::try_grab_subrect_bgra`] poll.
+enum DxgiGrabResult {
+    /// A fresh desktop frame was acquired and copied into `BGRA8`.
+    Frame(u32, u32, Vec<u8>),
+    /// Only the hardware mouse pointer moved (no desktop pixel regions changed).
+    MouseOnly,
+    /// No new flip arrived within `timeout_ms` (or duplication was lost).
+    NoChange,
+}
+
 /// Hardware DXGI Desktop Duplication session bound directly to the GPU adapter owning
 /// a specific physical monitor (`HMONITOR`).
 ///
 /// Captures display and foreground fullscreen/borderless game flips at the monitor's full
-/// native refresh rate (e.g. 240/300 Hz) with zero DWM 60 Hz WGC throttling, copying only
-/// the target sub-rectangle via `CopySubresourceRegion` into a recycled `BGRA8` buffer.
+/// native refresh rate (e.g. 240/300 Hz) with zero DWM 60 Hz WGC throttling. Uses
+/// double-buffered pipelined D3D11 staging textures and releases `IDXGIOutputDuplication`
+/// immediately after `CopyResource`/`CopySubresourceRegion` + `Flush()` so GPU readback never
+/// stalls the 3D game queue or drops intermediate flips.
 struct DxgiOutputDuplicator {
     hmonitor: HMONITOR,
     monitor_rect: RECT,
     d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
     dupl: IDXGIOutputDuplication,
-    staging_tex: Option<ID3D11Texture2D>,
+    staging_tex: [Option<ID3D11Texture2D>; 2],
     staging_size: (u32, u32),
+    write_slot: usize,
+    prev_slot_valid: bool,
     lost: bool,
 }
 
@@ -1623,8 +1859,10 @@ impl DxgiOutputDuplicator {
                     d3d_device,
                     d3d_context,
                     dupl,
-                    staging_tex: None,
+                    staging_tex: [None, None],
                     staging_size: (0, 0),
+                    write_slot: 0,
+                    prev_slot_valid: false,
                     lost: false,
                 });
             }
@@ -1637,120 +1875,16 @@ impl DxgiOutputDuplicator {
         self.lost
     }
 
-    /// Acquires the next presented desktop frame (blocking up to `timeout_ms` in the kernel for
-    /// an exact VSync/flip wakeup) and copies the sub-rectangle `(crop_x, crop_y, width, height)`
-    /// into `reuse` as tightly packed `BGRA8`.
-    fn try_grab_subrect_bgra(
+    /// Reads the already-staged clean desktop frame from `slot` into `reuse` without issuing a GPU copy.
+    fn map_staging_slot(
         &mut self,
-        crop_x: u32,
-        crop_y: u32,
+        slot: usize,
         width: u32,
         height: u32,
-        timeout_ms: u32,
         mut reuse: Vec<u8>,
     ) -> Option<(u32, u32, Vec<u8>)> {
-        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut desktop_res: Option<IDXGIResource> = None;
-
-        // SAFETY: Valid output pointers for `AcquireNextFrame`.
-        let res = unsafe {
-            self.dupl
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res)
-        };
-        if let Err(err) = res {
-            if err.code() != DXGI_ERROR_WAIT_TIMEOUT {
-                self.lost = true;
-            }
-            return None;
-        }
-        let _frame_guard = DuplFrameGuard { dupl: &self.dupl };
-
-        // Skip cursor-only / metadata-only ticks where no desktop pixels were updated.
-        if frame_info.LastPresentTime == 0 {
-            return None;
-        }
-
-        let desktop_res = desktop_res?;
-        let src_tex: ID3D11Texture2D = desktop_res.cast().ok()?;
-        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `src_desc` is valid stack storage.
-        unsafe {
-            src_tex.GetDesc(&mut src_desc);
-        }
-        if src_desc.Width == 0 || src_desc.Height == 0 || crop_x >= src_desc.Width || crop_y >= src_desc.Height {
-            return None;
-        }
-        let final_w = width.min(src_desc.Width - crop_x);
-        let final_h = height.min(src_desc.Height - crop_y);
-        if final_w == 0 || final_h == 0 {
-            return None;
-        }
-
-        if self.staging_tex.is_none() || self.staging_size != (final_w, final_h) {
-            let staging_desc = D3D11_TEXTURE2D_DESC {
-                Width: final_w,
-                Height: final_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: src_desc.Format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut new_staging: Option<ID3D11Texture2D> = None;
-            if unsafe {
-                self.d3d_device
-                    .CreateTexture2D(&staging_desc, None, Some(&mut new_staging))
-            }
-            .is_err()
-            {
-                self.lost = true;
-                return None;
-            }
-            self.staging_tex = new_staging;
-            self.staging_size = (final_w, final_h);
-        }
-
-        let staging_tex = self.staging_tex.as_ref()?;
+        let staging_tex = self.staging_tex[slot].as_ref()?;
         let staging_res: ID3D11Resource = staging_tex.cast().ok()?;
-        let src_res: ID3D11Resource = src_tex.cast().ok()?;
-
-        if crop_x == 0
-            && crop_y == 0
-            && final_w == src_desc.Width
-            && final_h == src_desc.Height
-        {
-            unsafe {
-                self.d3d_context.CopyResource(&staging_res, &src_res);
-            }
-        } else {
-            let src_box = D3D11_BOX {
-                left: crop_x,
-                top: crop_y,
-                front: 0,
-                right: crop_x + final_w,
-                bottom: crop_y + final_h,
-                back: 1,
-            };
-            unsafe {
-                self.d3d_context.CopySubresourceRegion(
-                    &staging_res,
-                    0,
-                    0,
-                    0,
-                    0,
-                    &src_res,
-                    0,
-                    Some(&src_box),
-                );
-            }
-        }
-
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         if unsafe {
             self.d3d_context
@@ -1767,22 +1901,198 @@ impl DxgiOutputDuplicator {
         };
 
         let row_pitch = mapped.RowPitch as usize;
-        let row_bytes = (final_w as usize).saturating_mul(4);
+        let row_bytes = (width as usize).saturating_mul(4);
         if mapped.pData.is_null() || row_pitch < row_bytes {
             return None;
         }
-        let slice_len = (final_h as usize - 1)
+        let slice_len = (height as usize - 1)
             .saturating_mul(row_pitch)
             .saturating_add(row_bytes);
         // SAFETY: `mapped.pData` remains mapped and readable for `slice_len` bytes while
         // `_unmap_guard` is alive.
         let src_bytes = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), slice_len) };
 
-        if !copy_pitched_bgra_into(src_bytes, final_w, final_h, row_pitch, &mut reuse) {
+        if !copy_pitched_bgra_into(src_bytes, width, height, row_pitch, &mut reuse) {
             return None;
         }
 
-        Some((final_w, final_h, reuse))
+        Some((width, height, reuse))
+    }
+
+    /// Re-reads the most recently staged clean desktop frame (zero GPU copy) so Display Capture
+    /// can smoothly re-composite a moved mouse cursor on a static desktop.
+    fn try_reread_last_bgra(&mut self, reuse: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
+        if !self.prev_slot_valid || self.staging_size.0 == 0 || self.staging_size.1 == 0 {
+            return None;
+        }
+        let last_written = self.write_slot ^ 1;
+        let (w, h) = self.staging_size;
+        self.map_staging_slot(last_written, w, h, reuse)
+    }
+
+    /// Acquires the next presented desktop frame (blocking up to `timeout_ms` in the kernel for
+    /// an exact VSync/flip wakeup), queues a GPU DMA copy into the active ping-pong staging slot,
+    /// releases DXGI immediately, flushes the D3D11 context, and reads back the already-completed
+    /// previous staging slot with zero GPU pipeline stall.
+    fn try_grab_subrect_bgra(
+        &mut self,
+        crop_x: u32,
+        crop_y: u32,
+        width: u32,
+        height: u32,
+        timeout_ms: u32,
+        reuse: Vec<u8>,
+    ) -> DxgiGrabResult {
+        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut desktop_res: Option<IDXGIResource> = None;
+
+        // SAFETY: Valid output pointers for `AcquireNextFrame`.
+        let res = unsafe {
+            self.dupl
+                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res)
+        };
+        if let Err(err) = res {
+            if err.code() != DXGI_ERROR_WAIT_TIMEOUT {
+                self.lost = true;
+            }
+            return DxgiGrabResult::NoChange;
+        }
+
+        let (final_w, final_h, read_slot) = {
+            let _frame_guard = DuplFrameGuard { dupl: &self.dupl };
+
+            // Cursor-only / metadata-only ticks where no desktop pixels changed.
+            if frame_info.LastPresentTime == 0 {
+                return if frame_info.LastMouseUpdateTime != 0 {
+                    DxgiGrabResult::MouseOnly
+                } else {
+                    DxgiGrabResult::NoChange
+                };
+            }
+
+            let Some(desktop_res) = desktop_res else {
+                return DxgiGrabResult::NoChange;
+            };
+            let Ok(src_tex) = desktop_res.cast::<ID3D11Texture2D>() else {
+                return DxgiGrabResult::NoChange;
+            };
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: `src_desc` is valid stack storage.
+            unsafe {
+                src_tex.GetDesc(&mut src_desc);
+            }
+            if src_desc.Width == 0
+                || src_desc.Height == 0
+                || crop_x >= src_desc.Width
+                || crop_y >= src_desc.Height
+            {
+                return DxgiGrabResult::NoChange;
+            }
+            let final_w = width.min(src_desc.Width - crop_x);
+            let final_h = height.min(src_desc.Height - crop_y);
+            if final_w == 0 || final_h == 0 {
+                return DxgiGrabResult::NoChange;
+            }
+
+            if self.staging_tex[0].is_none()
+                || self.staging_tex[1].is_none()
+                || self.staging_size != (final_w, final_h)
+            {
+                let staging_desc = D3D11_TEXTURE2D_DESC {
+                    Width: final_w,
+                    Height: final_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: src_desc.Format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                for slot in &mut self.staging_tex {
+                    let mut new_staging: Option<ID3D11Texture2D> = None;
+                    if unsafe {
+                        self.d3d_device
+                            .CreateTexture2D(&staging_desc, None, Some(&mut new_staging))
+                    }
+                    .is_err()
+                    {
+                        self.lost = true;
+                        return DxgiGrabResult::NoChange;
+                    }
+                    *slot = new_staging;
+                }
+                self.staging_size = (final_w, final_h);
+                self.write_slot = 0;
+                self.prev_slot_valid = false;
+            }
+
+            let cur_write = self.write_slot;
+            let Some(staging_tex) = self.staging_tex[cur_write].as_ref() else {
+                return DxgiGrabResult::NoChange;
+            };
+            let Ok(staging_res) = staging_tex.cast::<ID3D11Resource>() else {
+                return DxgiGrabResult::NoChange;
+            };
+            let Ok(src_res) = src_tex.cast::<ID3D11Resource>() else {
+                return DxgiGrabResult::NoChange;
+            };
+
+            if crop_x == 0
+                && crop_y == 0
+                && final_w == src_desc.Width
+                && final_h == src_desc.Height
+            {
+                unsafe {
+                    self.d3d_context.CopyResource(&staging_res, &src_res);
+                }
+            } else {
+                let src_box = D3D11_BOX {
+                    left: crop_x,
+                    top: crop_y,
+                    front: 0,
+                    right: crop_x + final_w,
+                    bottom: crop_y + final_h,
+                    back: 1,
+                };
+                unsafe {
+                    self.d3d_context.CopySubresourceRegion(
+                        &staging_res,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &src_res,
+                        0,
+                        Some(&src_box),
+                    );
+                }
+            }
+
+            // Kick off the DMA transfer immediately and release DXGI BEFORE CPU readback so
+            // DWM/DXGI can queue the next 300 Hz flip in parallel with zero stall.
+            unsafe {
+                self.d3d_context.Flush();
+            }
+
+            let read_slot = if self.prev_slot_valid {
+                cur_write ^ 1
+            } else {
+                cur_write
+            };
+            self.prev_slot_valid = true;
+            self.write_slot = cur_write ^ 1;
+            (final_w, final_h, read_slot)
+        };
+
+        match self.map_staging_slot(read_slot, final_w, final_h, reuse) {
+            Some((fw, fh, data)) => DxgiGrabResult::Frame(fw, fh, data),
+            None => DxgiGrabResult::NoChange,
+        }
     }
 }
 
@@ -1792,12 +2102,13 @@ impl DxgiOutputDuplicator {
 
 /// Live Windows monitor capture session backed by hardware DXGI Desktop Duplication
 /// (`IDXGIOutputDuplication` at full monitor refresh rate up to 240/300+ Hz) with automatic
-/// Win32 GDI `BitBlt` fallback.
+/// Win32 GDI `BitBlt` fallback and cached hardware cursor compositing.
 pub struct WinGdiDisplaySession {
     hmonitor: HMONITOR,
     dxgi: Option<DxgiOutputDuplicator>,
     dxgi_failed: bool,
     emitted_first_frame: bool,
+    cursor_blitter: CursorBlitter,
     screen_dc: OwnedScreenDc,
     surface: OwnedDibSurface,
     monitor_x: i32,
@@ -1837,6 +2148,7 @@ impl WinGdiDisplaySession {
             dxgi,
             dxgi_failed,
             emitted_first_frame: false,
+            cursor_blitter: CursorBlitter::new(),
             screen_dc,
             surface,
             monitor_x: mon.x,
@@ -1889,27 +2201,101 @@ impl VideoCaptureSession for WinGdiDisplaySession {
 
         if let Some(dxgi) = self.dxgi.as_mut() {
             let timeout_ms = if self.emitted_first_frame { 4 } else { 12 };
-            if let Some((fw, fh, data)) =
-                dxgi.try_grab_subrect_bgra(0, 0, width, height, timeout_ms, reuse)
-            {
-                self.emitted_first_frame = true;
-                self.status = CaptureStatus::Active;
-                let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
-                return Ok(Some(CapturedVideoFrame {
-                    timestamp_ns,
-                    width: fw,
-                    height: fh,
-                    format: CapturePixelFormat::Bgra8,
-                    color_space: ColorSpace::Srgb,
-                    color_range: ColorRange::Full,
-                    data,
-                    cursor: None,
-                }));
+            match dxgi.try_grab_subrect_bgra(0, 0, width, height, timeout_ms, reuse) {
+                DxgiGrabResult::Frame(fw, fh, mut data) => {
+                    let cursor = if self.capture_cursor {
+                        self.cursor_blitter.composite_into_bgra(
+                            &mut data,
+                            self.monitor_x,
+                            self.monitor_y,
+                            fw,
+                            fh,
+                        )
+                    } else {
+                        None
+                    };
+                    self.emitted_first_frame = true;
+                    self.status = CaptureStatus::Active;
+                    let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
+                    return Ok(Some(CapturedVideoFrame {
+                        timestamp_ns,
+                        width: fw,
+                        height: fh,
+                        format: CapturePixelFormat::Bgra8,
+                        color_space: ColorSpace::Srgb,
+                        color_range: ColorRange::Full,
+                        data,
+                        cursor,
+                    }));
+                }
+                DxgiGrabResult::MouseOnly => {
+                    if self.capture_cursor {
+                        if let Some((fw, fh, mut data)) = dxgi.try_reread_last_bgra(Vec::new()) {
+                            let cursor = self.cursor_blitter.composite_into_bgra(
+                                &mut data,
+                                self.monitor_x,
+                                self.monitor_y,
+                                fw,
+                                fh,
+                            );
+                            self.emitted_first_frame = true;
+                            self.status = CaptureStatus::Active;
+                            let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
+                            return Ok(Some(CapturedVideoFrame {
+                                timestamp_ns,
+                                width: fw,
+                                height: fh,
+                                format: CapturePixelFormat::Bgra8,
+                                color_space: ColorSpace::Srgb,
+                                color_range: ColorRange::Full,
+                                data,
+                                cursor,
+                            }));
+                        }
+                        // Desktop has been static since open (no DXGI staging frame yet); fall
+                        // through to GDI BitBlt once so cursor movement is visible immediately.
+                        reuse = Vec::new();
+                    } else if self.emitted_first_frame && !dxgi.is_lost() {
+                        return Ok(None);
+                    } else {
+                        reuse = Vec::new();
+                    }
+                }
+                DxgiGrabResult::NoChange => {
+                    if self.emitted_first_frame && !dxgi.is_lost() {
+                        // Even when desktop pixels are static and DXGI timed out, re-blit cursor
+                        // if the user moved the pointer so Display Capture cursor motion is always live.
+                        if self.capture_cursor && self.cursor_blitter.cursor_changed() {
+                            if let Some((fw, fh, mut data)) = dxgi.try_reread_last_bgra(Vec::new()) {
+                                let cursor = self.cursor_blitter.composite_into_bgra(
+                                    &mut data,
+                                    self.monitor_x,
+                                    self.monitor_y,
+                                    fw,
+                                    fh,
+                                );
+                                let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
+                                return Ok(Some(CapturedVideoFrame {
+                                    timestamp_ns,
+                                    width: fw,
+                                    height: fh,
+                                    format: CapturePixelFormat::Bgra8,
+                                    color_space: ColorSpace::Srgb,
+                                    color_range: ColorRange::Full,
+                                    data,
+                                    cursor,
+                                }));
+                            }
+                            // Static desktop with no DXGI staging frame yet: fall through to BitBlt.
+                            reuse = Vec::new();
+                        } else {
+                            return Ok(None);
+                        }
+                    } else {
+                        reuse = Vec::new();
+                    }
+                }
             }
-            if self.emitted_first_frame && !dxgi.is_lost() {
-                return Ok(None);
-            }
-            reuse = Vec::new();
         }
 
         // SAFETY: `surface.mem_dc()` and `screen_dc.hdc` are valid, exclusively owned DCs.
@@ -2009,8 +2395,10 @@ struct WgcWindowCapture {
     frame_signal: Arc<(Mutex<bool>, Condvar)>,
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
-    staging_tex: Option<ID3D11Texture2D>,
+    staging_tex: [Option<ID3D11Texture2D>; 2],
     staging_size: (u32, u32),
+    write_slot: usize,
+    prev_slot_valid: bool,
     device_lost: bool,
 }
 
@@ -2109,8 +2497,10 @@ impl WgcWindowCapture {
             frame_signal,
             session,
             pool_size,
-            staging_tex: None,
+            staging_tex: [None, None],
             staging_size: (0, 0),
+            write_slot: 0,
+            prev_slot_valid: false,
             device_lost: false,
         })
     }
@@ -2165,144 +2555,191 @@ impl WgcWindowCapture {
             }
         }
 
-        let result = self.readback_frame(&latest_frame, crop_client_area, reuse);
-        let _ = latest_frame.Close();
+        let result = self.readback_frame(latest_frame, crop_client_area, reuse);
         result
     }
 
-    /// Reads back `frame` through a cached client-area-sized CPU-readable D3D11 staging
-    /// texture directly into tightly packed `BGRA8` inside `reuse` (zero CPU channel swap).
+    /// Reads back `frame` through double-buffered client-area-sized CPU-readable D3D11 staging
+    /// textures directly into tightly packed `BGRA8` inside `reuse`, closing `frame` and flushing
+    /// the GPU copy BEFORE mapping the previously completed slot to eliminate synchronous GPU stalls.
     fn readback_frame(
         &mut self,
-        frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
+        frame: windows::Graphics::Capture::Direct3D11CaptureFrame,
         crop_client_area: bool,
         mut reuse: Vec<u8>,
     ) -> Option<(u32, u32, Vec<u8>)> {
-        let content_size = frame.ContentSize().ok()?;
-        if content_size.Width <= 0 || content_size.Height <= 0 {
-            return None;
-        }
-
-        let needs_recreate = content_size.Width != self.pool_size.Width
-            || content_size.Height != self.pool_size.Height;
-
-        let surface = frame.Surface().ok()?;
-        let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
-        // SAFETY: WGC frame surfaces are backed by `ID3D11Texture2D`.
-        let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }.ok()?;
-
-        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `src_desc` is valid stack storage.
-        unsafe {
-            src_tex.GetDesc(&mut src_desc);
-        }
-
-        if needs_recreate {
-            if self
-                .frame_pool
-                .Recreate(
-                    &self.winrt_device,
-                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    WGC_FRAME_POOL_BUFFERS,
-                    content_size,
-                )
-                .is_ok()
-            {
-                self.pool_size = content_size;
-            } else if unsafe { self.d3d_device.GetDeviceRemovedReason() }.is_err() {
-                self.device_lost = true;
-                return None;
-            }
-        }
-
-        let out_w = (content_size.Width as u32).min(src_desc.Width);
-        let out_h = (content_size.Height as u32).min(src_desc.Height);
-        if out_w == 0 || out_h == 0 || src_desc.Width == 0 || src_desc.Height == 0 {
-            return None;
-        }
-
-        let (crop_x, crop_y, final_w, final_h) = if crop_client_area {
-            wgc_client_area_subrect(self.hwnd, out_w, out_h).unwrap_or((0, 0, out_w, out_h))
-        } else {
-            (0, 0, out_w, out_h)
-        };
-        if final_w == 0 || final_h == 0 {
-            return None;
-        }
-
-        // Reallocate staging texture only when final cropped dimensions change.
-        if self.staging_tex.is_none() || self.staging_size != (final_w, final_h) {
-            let staging_desc = D3D11_TEXTURE2D_DESC {
-                Width: final_w,
-                Height: final_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: src_desc.Format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut new_staging: Option<ID3D11Texture2D> = None;
-            // SAFETY: `staging_desc` describes a valid single-mip staging texture matching `src_tex` format.
-            if unsafe {
-                self.d3d_device
-                    .CreateTexture2D(&staging_desc, None, Some(&mut new_staging))
-            }
-            .is_err()
-            {
-                if unsafe { self.d3d_device.GetDeviceRemovedReason() }.is_err() {
-                    self.device_lost = true;
+        let (final_w, final_h, read_slot) = {
+            let content_size = match frame.ContentSize() {
+                Ok(sz) if sz.Width > 0 && sz.Height > 0 => sz,
+                _ => {
+                    let _ = frame.Close();
+                    return None;
                 }
+            };
+
+            let needs_recreate = content_size.Width != self.pool_size.Width
+                || content_size.Height != self.pool_size.Height;
+
+            let Ok(surface) = frame.Surface() else {
+                let _ = frame.Close();
+                return None;
+            };
+            let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else {
+                let _ = frame.Close();
+                return None;
+            };
+            // SAFETY: WGC frame surfaces are backed by `ID3D11Texture2D`.
+            let Ok(src_tex) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
+                let _ = frame.Close();
+                return None;
+            };
+
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: `src_desc` is valid stack storage.
+            unsafe {
+                src_tex.GetDesc(&mut src_desc);
+            }
+
+            if needs_recreate {
+                if self
+                    .frame_pool
+                    .Recreate(
+                        &self.winrt_device,
+                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                        WGC_FRAME_POOL_BUFFERS,
+                        content_size,
+                    )
+                    .is_ok()
+                {
+                    self.pool_size = content_size;
+                } else if unsafe { self.d3d_device.GetDeviceRemovedReason() }.is_err() {
+                    self.device_lost = true;
+                    let _ = frame.Close();
+                    return None;
+                }
+            }
+
+            let out_w = (content_size.Width as u32).min(src_desc.Width);
+            let out_h = (content_size.Height as u32).min(src_desc.Height);
+            if out_w == 0 || out_h == 0 || src_desc.Width == 0 || src_desc.Height == 0 {
+                let _ = frame.Close();
                 return None;
             }
-            self.staging_tex = new_staging;
-            self.staging_size = (final_w, final_h);
-        }
 
-        let staging_tex = self.staging_tex.as_ref()?;
-        let staging_res: ID3D11Resource = staging_tex.cast().ok()?;
-        let src_res: ID3D11Resource = src_tex.cast().ok()?;
-
-        // Copy only the target client-area sub-rectangle (or full texture when 1:1).
-        if crop_x == 0
-            && crop_y == 0
-            && final_w == src_desc.Width
-            && final_h == src_desc.Height
-        {
-            // SAFETY: Both textures are valid and have identical dimensions, format, and sample count.
-            unsafe {
-                self.d3d_context.CopyResource(&staging_res, &src_res);
-            }
-        } else {
-            let src_box = D3D11_BOX {
-                left: crop_x,
-                top: crop_y,
-                front: 0,
-                right: crop_x + final_w,
-                bottom: crop_y + final_h,
-                back: 1,
+            let (crop_x, crop_y, final_w, final_h) = if crop_client_area {
+                wgc_client_area_subrect(self.hwnd, out_w, out_h).unwrap_or((0, 0, out_w, out_h))
+            } else {
+                (0, 0, out_w, out_h)
             };
-            // SAFETY: `src_box` lies strictly within `src_desc.Width x src_desc.Height` and
-            // matches `staging_tex`'s `final_w x final_h` dimensions.
-            unsafe {
-                self.d3d_context.CopySubresourceRegion(
-                    &staging_res,
-                    0,
-                    0,
-                    0,
-                    0,
-                    &src_res,
-                    0,
-                    Some(&src_box),
-                );
+            if final_w == 0 || final_h == 0 {
+                let _ = frame.Close();
+                return None;
             }
-        }
 
+            // Reallocate double-buffered staging textures only when final cropped dimensions change.
+            if self.staging_tex[0].is_none()
+                || self.staging_tex[1].is_none()
+                || self.staging_size != (final_w, final_h)
+            {
+                let staging_desc = D3D11_TEXTURE2D_DESC {
+                    Width: final_w,
+                    Height: final_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: src_desc.Format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                for slot in &mut self.staging_tex {
+                    let mut new_staging: Option<ID3D11Texture2D> = None;
+                    if unsafe {
+                        self.d3d_device
+                            .CreateTexture2D(&staging_desc, None, Some(&mut new_staging))
+                    }
+                    .is_err()
+                    {
+                        if unsafe { self.d3d_device.GetDeviceRemovedReason() }.is_err() {
+                            self.device_lost = true;
+                        }
+                        let _ = frame.Close();
+                        return None;
+                    }
+                    *slot = new_staging;
+                }
+                self.staging_size = (final_w, final_h);
+                self.write_slot = 0;
+                self.prev_slot_valid = false;
+            }
+
+            let cur_write = self.write_slot;
+            let Some(staging_tex) = self.staging_tex[cur_write].as_ref() else {
+                let _ = frame.Close();
+                return None;
+            };
+            let Ok(staging_res) = staging_tex.cast::<ID3D11Resource>() else {
+                let _ = frame.Close();
+                return None;
+            };
+            let Ok(src_res) = src_tex.cast::<ID3D11Resource>() else {
+                let _ = frame.Close();
+                return None;
+            };
+
+            if crop_x == 0
+                && crop_y == 0
+                && final_w == src_desc.Width
+                && final_h == src_desc.Height
+            {
+                unsafe {
+                    self.d3d_context.CopyResource(&staging_res, &src_res);
+                }
+            } else {
+                let src_box = D3D11_BOX {
+                    left: crop_x,
+                    top: crop_y,
+                    front: 0,
+                    right: crop_x + final_w,
+                    bottom: crop_y + final_h,
+                    back: 1,
+                };
+                unsafe {
+                    self.d3d_context.CopySubresourceRegion(
+                        &staging_res,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &src_res,
+                        0,
+                        Some(&src_box),
+                    );
+                }
+            }
+
+            // Flush DMA copy and immediately return the WGC pool surface to DWM before mapping.
+            unsafe {
+                self.d3d_context.Flush();
+            }
+            let _ = frame.Close();
+
+            let read_slot = if self.prev_slot_valid {
+                cur_write ^ 1
+            } else {
+                cur_write
+            };
+            self.prev_slot_valid = true;
+            self.write_slot = cur_write ^ 1;
+            (final_w, final_h, read_slot)
+        };
+
+        let staging_tex = self.staging_tex[read_slot].as_ref()?;
+        let staging_res: ID3D11Resource = staging_tex.cast().ok()?;
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: `staging_res` was created with `D3D11_USAGE_STAGING | D3D11_CPU_ACCESS_READ`.
         if unsafe {
@@ -2434,6 +2871,7 @@ pub struct WinWindowSession {
     dxgi: Option<DxgiOutputDuplicator>,
     dxgi_failed_monitor: Option<HMONITOR>,
     using_dxgi_now: bool,
+    cursor_blitter: CursorBlitter,
     wgc: Option<WgcWindowCapture>,
     wgc_failed_hwnd: Option<HWND>,
     surface: Option<OwnedDibSurface>,
@@ -2472,6 +2910,7 @@ impl WinWindowSession {
                 dxgi: None,
                 dxgi_failed_monitor: None,
                 using_dxgi_now: false,
+                cursor_blitter: CursorBlitter::new(),
                 wgc: None,
                 wgc_failed_hwnd: None,
                 surface: None,
@@ -2515,6 +2954,7 @@ impl WinWindowSession {
             dxgi: None,
             dxgi_failed_monitor: None,
             using_dxgi_now: false,
+            cursor_blitter: CursorBlitter::new(),
             wgc: None,
             wgc_failed_hwnd: None,
             surface: None,
@@ -2687,27 +3127,74 @@ impl VideoCaptureSession for WinWindowSession {
                         if cw > 0 && ch > 0 {
                             self.using_dxgi_now = true;
                             self.status = CaptureStatus::Active;
-                            if let Some((fw, fh, data)) =
-                                dxgi.try_grab_subrect_bgra(crop_x, crop_y, cw, ch, 4, reuse)
-                            {
-                                let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
-                                return Ok(Some(CapturedVideoFrame {
-                                    timestamp_ns,
-                                    width: fw,
-                                    height: fh,
-                                    format: CapturePixelFormat::Bgra8,
-                                    color_space: ColorSpace::Srgb,
-                                    color_range: ColorRange::Full,
-                                    data,
-                                    cursor: None,
-                                }));
+                            let frame_origin_x = mon.left + crop_x as i32;
+                            let frame_origin_y = mon.top + crop_y as i32;
+                            match dxgi.try_grab_subrect_bgra(crop_x, crop_y, cw, ch, 4, reuse) {
+                                DxgiGrabResult::Frame(fw, fh, mut data) => {
+                                    let cursor = if self.capture_cursor {
+                                        self.cursor_blitter.composite_into_bgra(
+                                            &mut data,
+                                            frame_origin_x,
+                                            frame_origin_y,
+                                            fw,
+                                            fh,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
+                                    return Ok(Some(CapturedVideoFrame {
+                                        timestamp_ns,
+                                        width: fw,
+                                        height: fh,
+                                        format: CapturePixelFormat::Bgra8,
+                                        color_space: ColorSpace::Srgb,
+                                        color_range: ColorRange::Full,
+                                        data,
+                                        cursor,
+                                    }));
+                                }
+                                DxgiGrabResult::MouseOnly => {
+                                    if self.capture_cursor
+                                        && let Some((fw, fh, mut data)) =
+                                            dxgi.try_reread_last_bgra(Vec::new())
+                                    {
+                                        let cursor = self.cursor_blitter.composite_into_bgra(
+                                            &mut data,
+                                            frame_origin_x,
+                                            frame_origin_y,
+                                            fw,
+                                            fh,
+                                        );
+                                        let timestamp_ns =
+                                            self.start_instant.elapsed().as_nanos() as u64;
+                                        return Ok(Some(CapturedVideoFrame {
+                                            timestamp_ns,
+                                            width: fw,
+                                            height: fh,
+                                            format: CapturePixelFormat::Bgra8,
+                                            color_space: ColorSpace::Srgb,
+                                            color_range: ColorRange::Full,
+                                            data,
+                                            cursor,
+                                        }));
+                                    }
+                                    if !dxgi.is_lost() {
+                                        return Ok(None);
+                                    }
+                                    self.dxgi = None;
+                                    self.using_dxgi_now = false;
+                                    reuse = Vec::new();
+                                }
+                                DxgiGrabResult::NoChange => {
+                                    if !dxgi.is_lost() {
+                                        return Ok(None);
+                                    }
+                                    self.dxgi = None;
+                                    self.using_dxgi_now = false;
+                                    reuse = Vec::new();
+                                }
                             }
-                            if !dxgi.is_lost() {
-                                return Ok(None);
-                            }
-                            self.dxgi = None;
-                            self.using_dxgi_now = false;
-                            reuse = Vec::new();
                         }
                     }
                 }
@@ -4289,6 +4776,39 @@ mod tests {
         assert!(
             !matches!(guid_audio, Err(CaptureError::Unsupported(_))),
             "MMDevice GUID resolution must not return Unsupported"
+        );
+    }
+
+    #[test]
+    fn cursor_blitter_composites_live_cursor_onto_bgra_frame() {
+        let mut ci = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCursorInfo(&mut ci) }.is_err()
+            || (ci.flags.0 & CURSOR_SHOWING.0) == 0
+            || ci.hCursor.is_invalid()
+        {
+            // Headless CI session without a visible pointer: nothing to assert.
+            return;
+        }
+
+        let width = 128u32;
+        let height = 128u32;
+        let origin_x = ci.ptScreenPos.x - 64;
+        let origin_y = ci.ptScreenPos.y - 64;
+        // Mid-gray opaque BGRA canvas so both white/black and XOR cursors alter pixels visibly.
+        let mut frame = vec![0x80u8; (width * height * 4) as usize];
+        let mut blitter = CursorBlitter::new();
+        let overlay = blitter.composite_into_bgra(&mut frame, origin_x, origin_y, width, height);
+        assert!(overlay.is_some_and(|o| o.visible), "cursor should be visible inside frame");
+        let modified_pixels = frame
+            .chunks_exact(4)
+            .filter(|px| px[0] != 0x80 || px[1] != 0x80 || px[2] != 0x80)
+            .count();
+        assert!(
+            modified_pixels > 0,
+            "CursorBlitter must composite visible cursor pixels onto DXGI BGRA frame"
         );
     }
 }

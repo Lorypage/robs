@@ -431,6 +431,7 @@ pub struct StudioRuntime {
     mf_video_frame_idx: u64,
     mf_video_accum_sec: f64,
     mf_audio_sample_idx: u64,
+    mf_nv12_pool: Vec<Vec<u8>>,
     video_encoder: Option<ActiveVideoEncoder>,
     audio_encoder: Option<PcmS16AudioEncoder>,
     encode_rgba_scratch: Vec<u8>,
@@ -561,6 +562,7 @@ impl StudioRuntime {
             mf_video_frame_idx: 0,
             mf_video_accum_sec: 0.0,
             mf_audio_sample_idx: 0,
+            mf_nv12_pool: Vec::with_capacity(24),
             video_encoder: None,
             audio_encoder: None,
             encode_rgba_scratch: Vec::new(),
@@ -946,24 +948,54 @@ impl StudioRuntime {
                 }
             };
             if let (Some(compositor), Some(mf)) = (&mut self.compositor, &self.mf_recorder) {
-                let completed = compositor.poll_async_output_nv12(enqueue_now);
+                mf.drain_recycled_buffers(&mut self.mf_nv12_pool);
+                let completed =
+                    compositor.poll_async_output_nv12_with_pool(enqueue_now, &mut self.mf_nv12_pool);
                 let fps = i128::from(self.mf_video_fps.max(1));
-                let dur_hns = (10_000_000 / fps).max(1) as i64;
-                let now_slot = ((self.recording_timer.elapsed().as_nanos() / 100) as i64) / dur_hns;
-                let count = completed.len();
+                let elapsed_hns = (self.recording_timer.elapsed().as_nanos() / 100) as i128;
+                let wall_slot = ((elapsed_hns * fps) / 10_000_000).max(0) as u64;
+
+                // OBS-style exact Constant Frame Rate (CFR) pacing:
+                // Every video packet gets contiguous monotonic timestamps (`slot = 0, 1, 2, ...`)
+                // with exact rational duration `ts(slot + 1) - ts(slot)` (zero VFR holes or 25ms
+                // jumps). Allow 2 frames of natural async GPU readback pipeline slack; only if a
+                // real tick was missed do we emit CFR catch-up duplicates using recycled buffers.
+                const PIPELINE_SLACK: u64 = 2;
+                let count = completed.len() as u64;
+                let catchup_needed = if count > 0 {
+                    let after_completed = self.mf_video_frame_idx.saturating_add(count);
+                    wall_slot
+                        .saturating_sub(PIPELINE_SLACK)
+                        .saturating_sub(after_completed)
+                        .min(4)
+                } else {
+                    0
+                };
+
+                let total_completed = completed.len();
                 for (idx, (w, h, nv12)) in completed.into_iter().enumerate() {
-                    let back_steps = (count - 1 - idx) as i64;
-                    let wall_slot = now_slot.saturating_sub(back_steps).max(0) as u64;
-                    // Keep constant-frame-rate monotonic progression (`mf_video_frame_idx`)
-                    // during normal sub-frame jitter, and only catch up to wall clock if
-                    // genuine frame lag exceeds 4 frame intervals (prevents VFR stutter).
-                    let next_slot = if wall_slot > self.mf_video_frame_idx.saturating_add(4) {
-                        wall_slot
-                    } else {
-                        self.mf_video_frame_idx
-                    };
-                    self.mf_video_frame_idx = next_slot.saturating_add(1);
-                    let ts_hns = (i128::from(next_slot) * 10_000_000 / fps) as i64;
+                    let is_last = idx + 1 == total_completed;
+                    // Emit any needed CFR catch-up duplicates right before the latest frame so
+                    // A/V stays locked and every single MP4 packet has exact `1 / fps` spacing.
+                    if is_last && catchup_needed > 0 {
+                        for _ in 0..catchup_needed {
+                            let mut dup = self.mf_nv12_pool.pop().unwrap_or_default();
+                            dup.resize(nv12.len(), 0);
+                            dup.copy_from_slice(&nv12);
+                            let slot = self.mf_video_frame_idx;
+                            self.mf_video_frame_idx = slot.saturating_add(1);
+                            let ts_hns = (i128::from(slot) * 10_000_000 / fps) as i64;
+                            let next_ts_hns = (i128::from(slot + 1) * 10_000_000 / fps) as i64;
+                            let dur_hns = (next_ts_hns - ts_hns).max(1);
+                            mf.try_push_video_nv12(dup, w, h, ts_hns, dur_hns);
+                        }
+                    }
+
+                    let slot = self.mf_video_frame_idx;
+                    self.mf_video_frame_idx = slot.saturating_add(1);
+                    let ts_hns = (i128::from(slot) * 10_000_000 / fps) as i64;
+                    let next_ts_hns = (i128::from(slot + 1) * 10_000_000 / fps) as i64;
+                    let dur_hns = (next_ts_hns - ts_hns).max(1);
                     mf.try_push_video_nv12(nv12, w, h, ts_hns, dur_hns);
                 }
             }
@@ -1984,6 +2016,7 @@ impl StudioRuntime {
             if let Some(compositor) = &mut self.compositor {
                 compositor.reset_async_readback();
             }
+            self.mf_nv12_pool.clear();
             let stats_before = mf.stats();
             let out_path = self
                 .mf_output_path
@@ -4763,9 +4796,14 @@ fn resolve_setting_str<'a>(settings: &'a Settings, primary: &str, fallback: &str
     }
 }
 
-/// Resolves cursor-capture visibility checking OBS native `"cursor"` first, then `"capture_cursor"`.
+/// Resolves cursor-capture visibility, prioritizing explicit user-edited values on `"cursor"`
+/// or `"capture_cursor"` before falling back to schema defaults.
 fn resolve_cursor_bool(settings: &Settings, default_val: bool) -> bool {
-    if settings.contains_key("cursor") {
+    if settings.has_user_value("cursor") {
+        settings.get_bool("cursor")
+    } else if settings.has_user_value("capture_cursor") {
+        settings.get_bool("capture_cursor")
+    } else if settings.contains_key("cursor") {
         settings.get_bool("cursor")
     } else if settings.contains_key("capture_cursor") {
         settings.get_bool("capture_cursor")

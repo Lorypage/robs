@@ -32,6 +32,31 @@ pub const fn align_bytes_per_row(unpadded_bytes_per_row: u32) -> Option<u32> {
     }
 }
 
+/// Strips 256-byte row alignment padding from a mapped staging buffer into `dst`,
+/// reusing its existing heap capacity to avoid per-frame `VirtualAlloc`/`VirtualFree`
+/// page faults and TLB shootdowns during 240/360 FPS recording.
+fn strip_row_padding_into(
+    padded: &[u8],
+    unpadded_bytes_per_row: usize,
+    padded_bytes_per_row: usize,
+    height: usize,
+    dst: &mut Vec<u8>,
+) {
+    let total_unpadded = unpadded_bytes_per_row * height;
+    dst.resize(total_unpadded, 0);
+    if unpadded_bytes_per_row == padded_bytes_per_row {
+        dst.copy_from_slice(&padded[..total_unpadded]);
+        return;
+    }
+
+    for row in 0..height {
+        let src_start = row * padded_bytes_per_row;
+        let dst_start = row * unpadded_bytes_per_row;
+        dst[dst_start..dst_start + unpadded_bytes_per_row]
+            .copy_from_slice(&padded[src_start..src_start + unpadded_bytes_per_row]);
+    }
+}
+
 /// Strips 256-byte row alignment padding from a mapped staging buffer into a
 /// tightly packed byte vector.
 fn strip_row_padding(
@@ -40,17 +65,14 @@ fn strip_row_padding(
     padded_bytes_per_row: usize,
     height: usize,
 ) -> Vec<u8> {
-    let total_unpadded = unpadded_bytes_per_row * height;
-    if unpadded_bytes_per_row == padded_bytes_per_row {
-        return padded[..total_unpadded].to_vec();
-    }
-
-    let mut out = Vec::with_capacity(total_unpadded);
-    for row in 0..height {
-        let start = row * padded_bytes_per_row;
-        let end = start + unpadded_bytes_per_row;
-        out.extend_from_slice(&padded[start..end]);
-    }
+    let mut out = Vec::new();
+    strip_row_padding_into(
+        padded,
+        unpadded_bytes_per_row,
+        padded_bytes_per_row,
+        height,
+        &mut out,
+    );
     out
 }
 
@@ -487,7 +509,10 @@ pub struct AsyncReadbackRing {
 }
 
 /// Number of persistent staging slots maintained inside [`AsyncReadbackRing`].
-const ASYNC_READBACK_SLOTS: usize = 6;
+///
+/// Eight slots provide ~33 ms of GPU-to-CPU pipeline headroom at 240 FPS so heavy 3D
+/// games never cause staging-ring drops during brief GPU bursts.
+const ASYNC_READBACK_SLOTS: usize = 8;
 
 struct AsyncReadbackSlot {
     buffer: wgpu::Buffer,
@@ -601,6 +626,18 @@ impl AsyncReadbackRing {
 
     /// Drains all completed frames in FIFO submission order without blocking the GPU.
     pub fn try_drain_ready(&mut self, device: &wgpu::Device) -> Vec<Vec<u8>> {
+        let mut empty_pool = Vec::new();
+        self.try_drain_ready_with_pool(device, &mut empty_pool)
+    }
+
+    /// Drains all completed frames in FIFO submission order without blocking the GPU,
+    /// popping pre-allocated destination buffers from `pool` when available so high-FPS
+    /// recording sustains zero per-frame OS heap allocations.
+    pub fn try_drain_ready_with_pool(
+        &mut self,
+        device: &wgpu::Device,
+        pool: &mut Vec<Vec<u8>>,
+    ) -> Vec<Vec<u8>> {
         let _ = device.poll(wgpu::PollType::Poll);
         let mut out = Vec::new();
 
@@ -611,11 +648,13 @@ impl AsyncReadbackRing {
                     self.in_flight.pop_front();
                     let slot = &self.slots[slot_idx];
                     if let Ok(mapped) = slot.buffer.slice(..).get_mapped_range() {
-                        let packed = strip_row_padding(
+                        let mut packed = pool.pop().unwrap_or_default();
+                        strip_row_padding_into(
                             &mapped,
                             self.unpadded_bytes_per_row as usize,
                             self.padded_bytes_per_row as usize,
                             self.height as usize,
+                            &mut packed,
                         );
                         out.push(packed);
                     }

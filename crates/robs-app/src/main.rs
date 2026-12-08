@@ -8,6 +8,19 @@
 
 use tracing_subscriber::EnvFilter;
 
+/// Instructs NVIDIA Optimus laptops to bind `robs.exe` to the discrete high-performance GPU
+/// (matching OBS Studio) so 240/360 FPS GPU compositing and NV12 packing never run on the iGPU.
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static NvOptimusEnablement: u32 = 1;
+
+/// Instructs AMD Switchable Graphics laptops to bind `robs.exe` to the discrete GPU.
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
+
 /// Default initial window width in logical pixels.
 const DEFAULT_WINDOW_WIDTH: f32 = 1360.0;
 

@@ -796,6 +796,14 @@ fn normalize_legacy_capture_settings(type_id: &str, settings: &mut Settings) {
 /// update immediately alongside OBS-native persistence.
 fn sync_compat_capture_settings(type_id: &str, settings: &mut Settings) {
     match type_id {
+        "game_capture" => {
+            if let Some(win) = non_empty_setting(settings, "window") {
+                settings.set_str("target_id", win);
+            }
+            if settings.has_user_value("capture_cursor") {
+                settings.set_bool("cursor", settings.get_bool("capture_cursor"));
+            }
+        }
         "window_capture" | "xcomposite_input" => {
             if let Some(win) = non_empty_setting(settings, "window") {
                 settings.set_str("target_id", win);

@@ -597,8 +597,11 @@ mod imp {
     use windows::Win32::System::Variant::VARIANT;
     use windows::core::{GUID, HSTRING, Interface, PCWSTR};
 
-    /// Bounded video queue capacity (24 × 3.1 MB NV12 ≈ 75 MB max, absorbing jitter at 240 FPS).
-    const VIDEO_QUEUE_CAPACITY: usize = 24;
+    /// Bounded video queue capacity (32 × 3.1 MB NV12 recycled buffers ≈ 100 MB max, absorbing
+    /// heavy 3D game GPU bursts at 240/360 FPS with zero per-frame OS heap allocations).
+    const VIDEO_QUEUE_CAPACITY: usize = 32;
+    /// Bounded pool of recycled NV12 buffers returned from the encoder thread to the compositor.
+    const NV12_RECYCLE_CAPACITY: usize = 24;
     /// Bounded audio queue capacity.
     const AUDIO_QUEUE_CAPACITY: usize = 64;
     /// Startup handshake timeout for the background MF thread (generous to handle laptop
@@ -692,6 +695,8 @@ mod imp {
         actual_fps: u32,
         video_tx: Option<Sender<VideoFrameMsg>>,
         audio_tx: Option<Sender<AudioChunkMsg>>,
+        recycle_rx: Receiver<Vec<u8>>,
+        recycle_tx: Sender<Vec<u8>>,
         worker: Option<JoinHandle<Result<(), String>>>,
         shared: Arc<SharedState>,
     }
@@ -721,15 +726,24 @@ mod imp {
 
             let (video_tx, video_rx) = bounded::<VideoFrameMsg>(VIDEO_QUEUE_CAPACITY);
             let (audio_tx, audio_rx) = bounded::<AudioChunkMsg>(AUDIO_QUEUE_CAPACITY);
+            let (recycle_tx, recycle_rx) = bounded::<Vec<u8>>(NV12_RECYCLE_CAPACITY);
             let (init_tx, init_rx) = bounded::<Result<u32, String>>(1);
 
             let shared = Arc::new(SharedState::new());
             let worker_shared = Arc::clone(&shared);
+            let worker_recycle_tx = recycle_tx.clone();
 
             let worker = std::thread::Builder::new()
                 .name("robs-mf-recorder".to_string())
                 .spawn(move || {
-                    run_encoder_thread(cfg, video_rx, audio_rx, init_tx, worker_shared)
+                    run_encoder_thread(
+                        cfg,
+                        video_rx,
+                        audio_rx,
+                        worker_recycle_tx,
+                        init_tx,
+                        worker_shared,
+                    )
                 })
                 .map_err(|e| format!("failed to spawn Media Foundation recorder thread: {e}"))?;
 
@@ -741,6 +755,8 @@ mod imp {
                     actual_fps,
                     video_tx: Some(video_tx),
                     audio_tx: Some(audio_tx),
+                    recycle_rx,
+                    recycle_tx,
                     worker: Some(worker),
                     shared,
                 }),
@@ -838,11 +854,27 @@ mod imp {
             };
             match tx.try_send(msg) {
                 Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
+                Err(TrySendError::Full(dropped)) => {
+                    if let VideoFramePayload::Nv12(buf) = dropped.payload {
+                        let _ = self.recycle_tx.try_send(buf);
+                    }
                     self.shared.frames_dropped.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(TrySendError::Disconnected(_)) => {
+                Err(TrySendError::Disconnected(dropped)) => {
+                    if let VideoFramePayload::Nv12(buf) = dropped.payload {
+                        let _ = self.recycle_tx.try_send(buf);
+                    }
                     self.shared.active.store(false, Ordering::Release);
+                }
+            }
+        }
+
+        /// Drains completed NV12 frame buffers returned by the encoder thread into `out`
+        /// so the GPU readback ring can reuse them with zero per-frame OS heap allocations.
+        pub fn drain_recycled_buffers(&self, out: &mut Vec<Vec<u8>>) {
+            while let Ok(buf) = self.recycle_rx.try_recv() {
+                if out.len() < NV12_RECYCLE_CAPACITY {
+                    out.push(buf);
                 }
             }
         }
@@ -1659,9 +1691,22 @@ mod imp {
         cfg: MfRecorderConfig,
         video_rx: Receiver<VideoFrameMsg>,
         audio_rx: Receiver<AudioChunkMsg>,
+        recycle_tx: Sender<Vec<u8>>,
         init_tx: Sender<Result<u32, String>>,
         shared: Arc<SharedState>,
     ) -> Result<(), String> {
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentThread() -> *mut std::ffi::c_void;
+                fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+            }
+            // Elevate encoder thread (`THREAD_PRIORITY_ABOVE_NORMAL = 1`) so heavy CPU/GPU
+            // games cannot starve NVENC sample submission at 240/360 FPS.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), 1);
+            }
+        }
         let _com = match ComGuard::init() {
             Ok(g) => g,
             Err(e) => {
@@ -1812,13 +1857,19 @@ mod imp {
                     if write_err.is_none() {
                         *write_err = Some(err);
                     }
+                    if let VideoFramePayload::Nv12(buf) = frame.payload {
+                        let _ = recycle_tx.try_send(buf);
+                    }
                     return;
+                }
+                if let VideoFramePayload::Nv12(buf) = frame.payload {
+                    let _ = recycle_tx.try_send(buf);
                 }
 
                 let count = shared.frames_encoded.fetch_add(1, Ordering::Relaxed) + 1;
-                // Keep Media Foundation's internal MFT queue bounded (<= 16 frames) without
-                // coarse OS throttling so RAM never grows and `Finalize()` stays fast.
-                if count % 4 == 0 {
+                // Keep Media Foundation's internal MFT queue bounded (<= 32 frames, ~133 ms at
+                // 240 FPS) without coarse OS throttling so RAM never grows and `Finalize()` stays fast.
+                if count % 8 == 0 {
                     let mut mf_stats = MF_SINK_WRITER_STATISTICS {
                         cb: std::mem::size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
                         ..Default::default()
@@ -1834,13 +1885,13 @@ mod imp {
                         let pending = mf_stats
                             .qwNumSamplesReceived
                             .saturating_sub(mf_stats.qwNumSamplesProcessed);
-                        if pending <= 24 {
+                        if pending <= 32 {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(1));
                     }
                 }
-                if count % 15 == 0
+                if count % 120 == 0
                     && let Ok(meta) = std::fs::metadata(&cfg.output_path)
                 {
                     shared.bytes_written.store(meta.len(), Ordering::Relaxed);
@@ -1983,6 +2034,9 @@ mod stub {
             _timestamp_hns: i64,
         ) {
         }
+
+        /// Drains recycled NV12 buffers (no-op on non-Windows).
+        pub fn drain_recycled_buffers(&self, _out: &mut Vec<Vec<u8>>) {}
 
         /// Returns the active encoded video frame rate.
         #[must_use]

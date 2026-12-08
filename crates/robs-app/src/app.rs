@@ -58,8 +58,12 @@ const MAX_WAKEUP_PERIOD_NS: u64 = 1_000_000_000;
 /// UI repaint cadence when ROBS Studio has focus (up to 240+ Hz, paced cleanly by swapchain VSync).
 const UI_FOCUSED_REPAINT_INTERVAL: Duration = Duration::from_millis(4);
 
-/// UI repaint cadence when ROBS is unfocused but visible (e.g. second monitor — smooth 60 FPS preview!).
+/// UI repaint cadence when ROBS is unfocused but visible and idle (smooth 60 FPS preview).
 const UI_UNFOCUSED_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
+
+/// UI repaint cadence when ROBS is unfocused AND actively recording (30 FPS preview on 2nd
+/// monitor halves UI/runtime mutex contention so 240/360 FPS recording never drops a tick).
+const UI_UNFOCUSED_RECORDING_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
 
 /// UI repaint cadence when ROBS is minimized to taskbar/tray (near-0% GPU/CPU overhead).
 const UI_MINIMIZED_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
@@ -460,8 +464,9 @@ impl FrameWakeupThread {
                         }
                     }
 
-                    // Resync cleanly after sleep/hibernate/long stalls without burst-spamming.
-                    if now > next_wake + period.saturating_mul(2) {
+                    // Resync cleanly after sleep/hibernate/long stalls without discarding brief jitter.
+                    let max_drift = period.saturating_mul(4).max(Duration::from_millis(20));
+                    if now > next_wake + max_drift {
                         next_wake = now + period;
                     }
 
@@ -491,9 +496,14 @@ impl FrameWakeupThread {
                             tick_now.saturating_duration_since(last_tick).as_secs_f32(),
                         );
                         last_tick = tick_now;
+                        let mut is_recording_now = false;
                         if let Some(mut rt) = rt_arc.try_lock_for(Duration::from_millis(12)) {
                             // Keep video thread target FPS synchronized with profile even while unfocused/minimized.
-                            let desired_fps = rt.engine.read().profile.video.fps();
+                            let (desired_fps, rec_active) = {
+                                let eng = rt.engine.read();
+                                (eng.profile.video.fps(), eng.recording && !eng.recording_paused)
+                            };
+                            is_recording_now = rec_active;
                             let desired_period = FramePacer::target_period(desired_fps);
                             period_clone.store(
                                 clamp_wakeup_period_ns(desired_period),
@@ -516,12 +526,15 @@ impl FrameWakeupThread {
                         }
 
                         // Decouple egui UI repaint cadence from video/recording FPS:
-                        // full monitor VSync when focused, smooth 60 Hz when unfocused on a
-                        // second monitor, and lean 4 Hz when minimized so games keep max headroom.
+                        // full monitor VSync when focused, 60 Hz when unfocused & idle,
+                        // 30 Hz when unfocused & actively recording (halves mutex contention),
+                        // and lean 4 Hz when minimized so games keep max headroom.
                         let ui_interval = if ui_minimized.load(Ordering::Relaxed) {
                             UI_MINIMIZED_REPAINT_INTERVAL
                         } else if ui_focused.load(Ordering::Relaxed) {
                             UI_FOCUSED_REPAINT_INTERVAL
+                        } else if is_recording_now {
+                            UI_UNFOCUSED_RECORDING_REPAINT_INTERVAL
                         } else {
                             UI_UNFOCUSED_REPAINT_INTERVAL
                         };

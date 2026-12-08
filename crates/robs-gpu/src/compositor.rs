@@ -1635,6 +1635,17 @@ impl SceneCompositor {
     /// Returns completed tightly packed NV12 frames as `(nv12_w, nv12_h, nv12_bytes)` where
     /// `nv12_bytes.len() == (nv12_w * nv12_h * 3 / 2) as usize`.
     pub fn poll_async_output_nv12(&mut self, enqueue_current: bool) -> Vec<(u32, u32, Vec<u8>)> {
+        let mut empty_pool = Vec::new();
+        self.poll_async_output_nv12_with_pool(enqueue_current, &mut empty_pool)
+    }
+
+    /// Variant of [`Self::poll_async_output_nv12`] that pops pre-allocated destination `Vec<u8>`
+    /// buffers from `pool` to avoid per-frame 3.1 MB OS heap allocations at 240/360 FPS.
+    pub fn poll_async_output_nv12_with_pool(
+        &mut self,
+        enqueue_current: bool,
+        pool: &mut Vec<Vec<u8>>,
+    ) -> Vec<(u32, u32, Vec<u8>)> {
         let (out_w, out_h) = self.output_target.size();
         let nv12_w = (out_w & !1).max(2);
         let nv12_h = (out_h & !1).max(2);
@@ -1701,7 +1712,7 @@ impl SceneCompositor {
         let queue = self.ctx.queue();
         let pipeline = &self.nv12_pack.pipeline;
 
-        let ready = state.ring.try_drain_ready(device);
+        let ready = state.ring.try_drain_ready_with_pool(device, pool);
         if enqueue_current {
             let target_view = state.target.view();
             let bind_group = &state.bind_group;
