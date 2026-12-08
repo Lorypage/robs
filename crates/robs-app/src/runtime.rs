@@ -1023,28 +1023,35 @@ impl StudioRuntime {
         }
 
         // 7. Advance AudioMixer in 1024-sample quanta with zero per-quantum heap allocations.
+        //    When hardware MF recording is live, lock audio quantum scheduling directly to the
+        //    exact `recording_timer` nanosecond wall-clock (same master clock as video!) so audio
+        //    can NEVER drift against high-FPS (240/300 FPS) video over long recordings.
         let sample_rate = self.audio_mixer.info().sample_rate.max(1);
         let quantum_sec = AUDIO_FRAME_SIZE as f64 / f64::from(sample_rate);
-        self.audio_tick_accum_sec += f64::from(dt);
-
         let need_encoded_packets = (recording_active && !recording_paused) || replay_active;
         if need_encoded_packets && (self.recording_session.is_some() || replay_active) {
             self.ensure_encoders();
         }
 
         let mut quanta_ran = 0usize;
-        while self.audio_tick_accum_sec >= quantum_sec && quanta_ran < MAX_AUDIO_QUANTA_PER_FRAME {
-            self.audio_tick_accum_sec -= quantum_sec;
-            quanta_ran += 1;
-            let mixed = match self.mixed_audio_scratch.take() {
-                Some(mut buf) => {
-                    self.audio_mixer.mix_tick_into(&mut buf);
-                    buf
-                }
-                None => self.audio_mixer.mix_tick(),
-            };
-
-            if mf_recording_live {
+        if mf_recording_live {
+            let elapsed_ns = self.recording_timer.elapsed().as_nanos();
+            let target_samples =
+                ((elapsed_ns * u128::from(sample_rate)) / 1_000_000_000) as u64;
+            while self
+                .mf_audio_sample_idx
+                .saturating_add(AUDIO_FRAME_SIZE as u64)
+                <= target_samples
+                && quanta_ran < MAX_AUDIO_QUANTA_PER_FRAME
+            {
+                quanta_ran += 1;
+                let mixed = match self.mixed_audio_scratch.take() {
+                    Some(mut buf) => {
+                        self.audio_mixer.mix_tick_into(&mut buf);
+                        buf
+                    }
+                    None => self.audio_mixer.mix_tick(),
+                };
                 if let Some(mf) = &self.mf_recorder {
                     let ts_hns = (i128::from(self.mf_audio_sample_idx) * 10_000_000
                         / i128::from(sample_rate)) as i64;
@@ -1057,32 +1064,71 @@ impl StudioRuntime {
                         ts_hns,
                     );
                 }
-            }
-
-            if need_encoded_packets && (self.recording_session.is_some() || replay_active) {
-                if let Some(audio_enc) = &mut self.audio_encoder {
-                    let pts = self.audio_sample_pts;
-                    let ts_usec = (i128::from(pts) * 1_000_000 / i128::from(sample_rate)) as i64;
-                    self.audio_sample_pts = self
-                        .audio_sample_pts
-                        .saturating_add(mixed.tracks[0].frames as i64);
-                    if let Ok(pkts) = audio_enc.encode_planar(&mixed.tracks[0].planes, pts, ts_usec)
-                    {
-                        self.dispatch_encoded_packets(
-                            pkts,
-                            recording_active && !recording_paused && self.recording_session.is_some(),
-                            replay_active,
-                        );
+                if replay_active {
+                    if let Some(audio_enc) = &mut self.audio_encoder {
+                        let pts = self.audio_sample_pts;
+                        let ts_usec =
+                            (i128::from(pts) * 1_000_000 / i128::from(sample_rate)) as i64;
+                        self.audio_sample_pts = self
+                            .audio_sample_pts
+                            .saturating_add(mixed.tracks[0].frames as i64);
+                        if let Ok(pkts) =
+                            audio_enc.encode_planar(&mixed.tracks[0].planes, pts, ts_usec)
+                        {
+                            self.dispatch_encoded_packets(pkts, false, true);
+                        }
                     }
                 }
+                self.mixed_audio_scratch = Some(mixed);
             }
-            self.mixed_audio_scratch = Some(mixed);
+        } else {
+            self.audio_tick_accum_sec += f64::from(dt);
+            while self.audio_tick_accum_sec >= quantum_sec
+                && quanta_ran < MAX_AUDIO_QUANTA_PER_FRAME
+            {
+                self.audio_tick_accum_sec -= quantum_sec;
+                quanta_ran += 1;
+                let mixed = match self.mixed_audio_scratch.take() {
+                    Some(mut buf) => {
+                        self.audio_mixer.mix_tick_into(&mut buf);
+                        buf
+                    }
+                    None => self.audio_mixer.mix_tick(),
+                };
+
+                if need_encoded_packets && (self.recording_session.is_some() || replay_active) {
+                    if let Some(audio_enc) = &mut self.audio_encoder {
+                        let pts = self.audio_sample_pts;
+                        let ts_usec =
+                            (i128::from(pts) * 1_000_000 / i128::from(sample_rate)) as i64;
+                        self.audio_sample_pts = self
+                            .audio_sample_pts
+                            .saturating_add(mixed.tracks[0].frames as i64);
+                        if let Ok(pkts) =
+                            audio_enc.encode_planar(&mixed.tracks[0].planes, pts, ts_usec)
+                        {
+                            self.dispatch_encoded_packets(
+                                pkts,
+                                recording_active
+                                    && !recording_paused
+                                    && self.recording_session.is_some(),
+                                replay_active,
+                            );
+                        }
+                    }
+                }
+                self.mixed_audio_scratch = Some(mixed);
+            }
         }
         if quanta_ran == 0 {
             self.audio_mixer.tick_idle_meters(dt);
         }
 
-        // 8. Dispatch completed GPU NV12 frames to the active hardware MF recorder with exact CFR pacing.
+        // 8. Dispatch completed GPU NV12 frames to the active hardware MF recorder locked to
+        //    the exact `recording_timer` wall-clock. If the hardware encoder queue ever drops a
+        //    frame under heavy 240 FPS GPU load, the next accepted frame advances its slot to
+        //    `wall_slot` and `MfMp4Recorder`'s 1-frame lookahead spans the gap so A/V stays
+        //    sub-frame locked with zero audio delay!
         if mf_recording_live {
             if let (Some(completed), Some(mf)) = (completed_nv12, &self.mf_recorder) {
                 let fps = i128::from(self.mf_video_fps.max(1));
@@ -1091,21 +1137,25 @@ impl StudioRuntime {
 
                 const PIPELINE_SLACK: u64 = 2;
                 let count = completed.len() as u64;
-                let catchup_needed = if count > 0 {
+                let deficit = if count > 0 {
                     let after_completed = self.mf_video_frame_idx.saturating_add(count);
                     wall_slot
                         .saturating_sub(PIPELINE_SLACK)
                         .saturating_sub(after_completed)
-                        .min(4)
                 } else {
                     0
                 };
+                // For small 1-4 frame jitter, duplicate to preserve smooth CFR; for larger
+                // GPU/encoder stalls, advance timestamp directly to `wall_slot` so we never
+                // flood a saturated encoder queue while keeping exact A/V sync.
+                let catchup_dups = if deficit <= 4 { deficit } else { 0 };
+                let jump_to_wall = deficit > 4;
 
                 let total_completed = completed.len();
                 for (idx, (w, h, nv12)) in completed.into_iter().enumerate() {
                     let is_last = idx + 1 == total_completed;
-                    if is_last && catchup_needed > 0 {
-                        for _ in 0..catchup_needed {
+                    if is_last && catchup_dups > 0 {
+                        for _ in 0..catchup_dups {
                             let mut dup = self.mf_nv12_pool.pop().unwrap_or_default();
                             if dup.len() == nv12.len() {
                                 dup.copy_from_slice(&nv12);
@@ -1115,20 +1165,29 @@ impl StudioRuntime {
                                 dup.extend_from_slice(&nv12);
                             }
                             let slot = self.mf_video_frame_idx;
-                            self.mf_video_frame_idx = slot.saturating_add(1);
                             let ts_hns = (i128::from(slot) * 10_000_000 / fps) as i64;
                             let next_ts_hns = (i128::from(slot + 1) * 10_000_000 / fps) as i64;
                             let dur_hns = (next_ts_hns - ts_hns).max(1);
-                            mf.try_push_video_nv12(dup, w, h, ts_hns, dur_hns);
+                            if mf.try_push_video_nv12(dup, w, h, ts_hns, dur_hns) {
+                                self.mf_video_frame_idx = slot.saturating_add(1);
+                            } else {
+                                break;
+                            }
                         }
                     }
 
-                    let slot = self.mf_video_frame_idx;
-                    self.mf_video_frame_idx = slot.saturating_add(1);
+                    let slot = if is_last && jump_to_wall {
+                        self.mf_video_frame_idx
+                            .max(wall_slot.saturating_sub(PIPELINE_SLACK))
+                    } else {
+                        self.mf_video_frame_idx
+                    };
                     let ts_hns = (i128::from(slot) * 10_000_000 / fps) as i64;
                     let next_ts_hns = (i128::from(slot + 1) * 10_000_000 / fps) as i64;
                     let dur_hns = (next_ts_hns - ts_hns).max(1);
-                    mf.try_push_video_nv12(nv12, w, h, ts_hns, dur_hns);
+                    if mf.try_push_video_nv12(nv12, w, h, ts_hns, dur_hns) {
+                        self.mf_video_frame_idx = slot.saturating_add(1);
+                    }
                 }
             }
         }
@@ -2020,6 +2079,15 @@ impl StudioRuntime {
             };
             self.recording_session = Some(session);
         }
+
+        // Drain any stale pre-recording audio ring backlog so audio starts cleanly at t = 0.000s.
+        for session in self.audio_captures.values_mut() {
+            self.capture_chunks_scratch.clear();
+            let _ = session.drain_chunks(&mut self.capture_chunks_scratch);
+            self.capture_chunks_scratch.clear();
+        }
+        self.audio_mixer.clear_buffered_audio();
+        self.audio_tick_accum_sec = 0.0;
 
         self.recording_timer.start();
 

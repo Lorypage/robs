@@ -119,14 +119,14 @@ pub fn render_obs_import_dialog(
         .default_size(Vec2::new(640.0, 520.0))
         .min_size(Vec2::new(480.0, 380.0))
         .show(ctx, |ui| {
+            let footer_h = crate::dialogs::dialog_footer_height(ui);
             egui::Panel::bottom("robs_obs_import_footer")
-                .exact_size(36.0)
+                .exact_size(footer_h)
                 .resizable(false)
-                .frame(egui::Frame::NONE)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
                 .show(ui, |ui| {
                     ui.separator();
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_centered(|ui| {
                         let can_migrate = !ui_state.obs_import_custom_path.trim().is_empty();
                         let migrate_btn = egui::Button::new(
                             RichText::new("Migrate OBS Settings to ROBS (Non-Destructive)").strong(),

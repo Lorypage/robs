@@ -31,7 +31,7 @@ use crate::runtime::StudioRuntime;
 use crate::state::UiState;
 
 /// Minimum exact height in logical points for pinned modal dialog footer bars.
-pub(crate) const DIALOG_FOOTER_MIN_HEIGHT: f32 = 38.0;
+pub(crate) const DIALOG_FOOTER_MIN_HEIGHT: f32 = 42.0;
 
 /// Maximum per-frame delta clamped when advancing background OBS tools.
 const MAX_TOOL_TICK_DT_SEC: f32 = 0.25;
@@ -45,7 +45,7 @@ const MAX_TOOL_TICK_DT_SEC: f32 = 0.25;
 pub(crate) fn dialog_footer_height(ui: &egui::Ui) -> f32 {
     (ui.text_style_height(&egui::TextStyle::Button)
         + ui.spacing().button_padding.y * 2.0
-        + 16.0)
+        + 18.0)
         .ceil()
         .max(DIALOG_FOOTER_MIN_HEIGHT)
 }

@@ -900,14 +900,14 @@ pub fn render_properties_dialog(
         .min_size(Vec2::new(420.0, 320.0))
         .show(ctx, |ui| {
             // Footer with Restore Defaults and Close.
+            let footer_h = crate::dialogs::dialog_footer_height(ui);
             egui::Panel::bottom(("robs_props_footer", source_id))
-                .exact_size(36.0)
+                .exact_size(footer_h)
                 .resizable(false)
-                .frame(egui::Frame::NONE)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
                 .show(ui, |ui| {
                     ui.separator();
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_centered(|ui| {
                         if ui.button("Restore Defaults").clicked() {
                             restore_defaults = true;
                         }

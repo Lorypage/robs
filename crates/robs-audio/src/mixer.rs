@@ -432,6 +432,15 @@ impl AudioMixer {
         self.channels.remove(&id);
     }
 
+    /// Discards any stale queued samples across all source rings without altering source
+    /// registrations, filter state, or meter ballistics (used when starting a fresh recording
+    /// so audio begins aligned with `t = 0` video instead of playing back stale pre-record backlog).
+    pub fn clear_buffered_audio(&mut self) {
+        for ch in self.channels.values_mut() {
+            ch.output_ring.clear();
+        }
+    }
+
     /// Updates the [`SourceMixerConfig`] for an existing source.
     ///
     /// If monitoring mode changes away from output or monitoring, any stale

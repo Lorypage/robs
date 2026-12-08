@@ -262,17 +262,19 @@ pub fn render_filters_dialog(
         .min_size(Vec2::new(540.0, 360.0))
         .show(ctx, |ui| {
             // Footer
+            let footer_h = crate::dialogs::dialog_footer_height(ui);
             egui::Panel::bottom(("robs_filters_footer", source_id))
-                .exact_size(36.0)
+                .exact_size(footer_h)
                 .resizable(false)
-                .frame(egui::Frame::NONE)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
                 .show(ui, |ui| {
                     ui.separator();
-                    ui.add_space(4.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            close_clicked = true;
-                        }
+                    ui.horizontal_centered(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                close_clicked = true;
+                            }
+                        });
                     });
                 });
 

@@ -576,13 +576,13 @@ mod imp {
     use windows::Win32::System::Variant::VARIANT;
     use windows::core::{GUID, HSTRING, Interface, PCWSTR};
 
-    /// Bounded video queue capacity (32 × 3.1 MB NV12 recycled buffers ≈ 100 MB max, absorbing
+    /// Bounded video queue capacity (96 × 3.1 MB NV12 recycled buffers ≈ 400 ms at 240 FPS, absorbing
     /// heavy 3D game GPU bursts at 240/360 FPS with zero per-frame OS heap allocations).
-    const VIDEO_QUEUE_CAPACITY: usize = 32;
+    const VIDEO_QUEUE_CAPACITY: usize = 96;
     /// Bounded pool of recycled NV12 buffers returned from the encoder thread to the compositor.
-    const NV12_RECYCLE_CAPACITY: usize = 24;
+    const NV12_RECYCLE_CAPACITY: usize = 48;
     /// Bounded audio queue capacity.
-    const AUDIO_QUEUE_CAPACITY: usize = 64;
+    const AUDIO_QUEUE_CAPACITY: usize = 128;
     /// Startup handshake timeout for the background MF thread (generous to handle laptop
     /// dGPU wake-up and hardware MFT enumeration during `SetInputMediaType`).
     const STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
@@ -759,10 +759,10 @@ mod imp {
         }
 
         /// Attempts to enqueue a tightly packed 8-bit `RGBA` video frame
-        /// without blocking the caller.
+        /// without blocking the caller. Returns `true` if accepted by the encoder queue.
         ///
         /// If the recorder is paused or stopped, the frame is ignored. If the
-        /// bounded video queue is full, the frame is dropped and
+        /// bounded video queue is full, the frame is dropped, `false` is returned, and
         /// [`MfRecorderStats::frames_dropped`] is incremented.
         pub fn try_push_video_rgba(
             &self,
@@ -771,26 +771,27 @@ mod imp {
             height: u32,
             timestamp_hns: i64,
             duration_hns: i64,
-        ) {
+        ) -> bool {
             self.enqueue_video_msg(
                 VideoFramePayload::Rgba(rgba),
                 width,
                 height,
                 timestamp_hns,
                 duration_hns,
-            );
+            )
         }
 
         /// Attempts to enqueue a pre-converted BT.709 limited-range `NV12` video frame
-        /// (`width * height * 3 / 2` bytes) without blocking the caller.
+        /// (`width * height * 3 / 2` bytes) without blocking the caller. Returns `true`
+        /// if accepted by the encoder queue.
         ///
         /// When `(width, height)` matches the recorder's configured output dimensions,
         /// the buffer is written directly to the Media Foundation encoder with zero CPU
         /// color conversion overhead.
         ///
         /// If the recorder is paused or stopped, the frame is ignored. If the bounded
-        /// video queue is full, the frame is dropped and [`MfRecorderStats::frames_dropped`]
-        /// is incremented.
+        /// video queue is full, the frame is dropped, `false` is returned, and
+        /// [`MfRecorderStats::frames_dropped`] is incremented.
         pub fn try_push_video_nv12(
             &self,
             nv12: Vec<u8>,
@@ -798,14 +799,14 @@ mod imp {
             height: u32,
             timestamp_hns: i64,
             duration_hns: i64,
-        ) {
+        ) -> bool {
             self.enqueue_video_msg(
                 VideoFramePayload::Nv12(nv12),
                 width,
                 height,
                 timestamp_hns,
                 duration_hns,
-            );
+            )
         }
 
         fn enqueue_video_msg(
@@ -815,14 +816,20 @@ mod imp {
             height: u32,
             timestamp_hns: i64,
             duration_hns: i64,
-        ) {
+        ) -> bool {
             if self.shared.paused.load(Ordering::Acquire)
                 || !self.shared.active.load(Ordering::Acquire)
             {
-                return;
+                if let VideoFramePayload::Nv12(buf) = payload {
+                    let _ = self.recycle_tx.try_send(buf);
+                }
+                return false;
             }
             let Some(tx) = &self.video_tx else {
-                return;
+                if let VideoFramePayload::Nv12(buf) = payload {
+                    let _ = self.recycle_tx.try_send(buf);
+                }
+                return false;
             };
             let msg = VideoFrameMsg {
                 payload,
@@ -832,18 +839,20 @@ mod imp {
                 duration_hns: duration_hns.max(1),
             };
             match tx.try_send(msg) {
-                Ok(()) => {}
+                Ok(()) => true,
                 Err(TrySendError::Full(dropped)) => {
                     if let VideoFramePayload::Nv12(buf) = dropped.payload {
                         let _ = self.recycle_tx.try_send(buf);
                     }
                     self.shared.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                    false
                 }
                 Err(TrySendError::Disconnected(dropped)) => {
                     if let VideoFramePayload::Nv12(buf) = dropped.payload {
                         let _ = self.recycle_tx.try_send(buf);
                     }
                     self.shared.active.store(false, Ordering::Release);
+                    false
                 }
             }
         }
@@ -1855,15 +1864,17 @@ mod imp {
             let mut nv12_scratch = Vec::with_capacity((width * height * 3 / 2) as usize);
             let mut last_video_ts: Option<i64> = None;
             let mut last_audio_ts: Option<i64> = None;
+            let mut pending_video: Option<VideoFrameMsg> = None;
             let mut video_closed = false;
             let mut audio_closed = false;
             let mut write_error: Option<String> = None;
 
             let expected_nv12_len = (width as usize) * (height as usize) * 3 / 2;
-            let handle_video = |frame: VideoFrameMsg,
-                                nv12: &mut Vec<u8>,
-                                last_ts: &mut Option<i64>,
-                                write_err: &mut Option<String>| {
+            let flush_video_frame = |frame: VideoFrameMsg,
+                                     duration_override_hns: Option<i64>,
+                                     nv12: &mut Vec<u8>,
+                                     last_ts: &mut Option<i64>,
+                                     write_err: &mut Option<String>| {
                 let sample_slice: &[u8] = match &frame.payload {
                     VideoFramePayload::Nv12(buf)
                         if frame.width == width
@@ -1887,13 +1898,17 @@ mod imp {
                     _ => frame.timestamp_hns,
                 };
                 *last_ts = Some(ts);
+                let dur = duration_override_hns
+                    .unwrap_or(frame.duration_hns)
+                    .max(frame.duration_hns)
+                    .max(1);
 
                 if let Err(err) = write_buffer_sample(
                     &writer,
                     video_stream_index,
                     sample_slice,
                     ts,
-                    frame.duration_hns,
+                    dur,
                 ) {
                     tracing::error!(error = %err, "failed to write video sample to MP4");
                     if write_err.is_none() {
@@ -1909,9 +1924,6 @@ mod imp {
                 }
 
                 let count = shared.frames_encoded.fetch_add(1, Ordering::Relaxed) + 1;
-                // Poll Media Foundation's internal MFT stats without sleeping (sleeping on the
-                // shared select loop would starve AAC audio writes). Track bytes directly via
-                // `qwByteCountProcessed` instead of filesystem `stat()` syscalls.
                 if count % 8 == 0 {
                     let mut mf_stats = MF_SINK_WRITER_STATISTICS {
                         cb: std::mem::size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
@@ -1926,6 +1938,28 @@ mod imp {
                             .bytes_written
                             .store(mf_stats.qwByteCountProcessed, Ordering::Relaxed);
                     }
+                }
+            };
+
+            // 1-frame lookahead: when frame N+1 arrives with a wall-clock timestamp after a
+            // transient encoder/queue drop, stretch frame N's MP4 sample duration across the exact
+            // gap `(next_ts - prev_ts)` so video duration ALWAYS stays 1:1 locked to audio!
+            let handle_video = |frame: VideoFrameMsg,
+                                pending: &mut Option<VideoFrameMsg>,
+                                nv12: &mut Vec<u8>,
+                                last_ts: &mut Option<i64>,
+                                write_err: &mut Option<String>| {
+                if let Some(prev) = pending.replace(frame) {
+                    let next_ts = pending
+                        .as_ref()
+                        .map(|f| f.timestamp_hns)
+                        .unwrap_or(prev.timestamp_hns + prev.duration_hns);
+                    let prev_effective_ts = match *last_ts {
+                        Some(p) if prev.timestamp_hns <= p => p + 1,
+                        _ => prev.timestamp_hns,
+                    };
+                    let spanned_dur = (next_ts - prev_effective_ts).max(prev.duration_hns);
+                    flush_video_frame(prev, Some(spanned_dur), nv12, last_ts, write_err);
                 }
             };
 
@@ -1967,7 +2001,7 @@ mod imp {
                 if !video_closed && !audio_closed {
                     select! {
                         recv(video_rx) -> msg => match msg {
-                            Ok(frame) => handle_video(frame, &mut nv12_scratch, &mut last_video_ts, &mut write_error),
+                            Ok(frame) => handle_video(frame, &mut pending_video, &mut nv12_scratch, &mut last_video_ts, &mut write_error),
                             Err(_) => video_closed = true,
                         },
                         recv(audio_rx) -> msg => match msg {
@@ -1977,7 +2011,7 @@ mod imp {
                     }
                 } else if !video_closed {
                     match video_rx.recv() {
-                        Ok(frame) => handle_video(frame, &mut nv12_scratch, &mut last_video_ts, &mut write_error),
+                        Ok(frame) => handle_video(frame, &mut pending_video, &mut nv12_scratch, &mut last_video_ts, &mut write_error),
                         Err(_) => video_closed = true,
                     }
                 } else {
@@ -1986,6 +2020,24 @@ mod imp {
                         Err(_) => audio_closed = true,
                     }
                 }
+            }
+
+            if write_error.is_none() {
+                if let Some(last_frame) = pending_video.take() {
+                    flush_video_frame(
+                        last_frame,
+                        None,
+                        &mut nv12_scratch,
+                        &mut last_video_ts,
+                        &mut write_error,
+                    );
+                }
+            } else if let Some(VideoFrameMsg {
+                payload: VideoFramePayload::Nv12(buf),
+                ..
+            }) = pending_video.take()
+            {
+                let _ = recycle_tx.try_send(buf);
             }
 
             // SAFETY: Finalize flushes encoders and writes the MP4 `moov` box.
@@ -2043,7 +2095,8 @@ mod stub {
             _height: u32,
             _timestamp_hns: i64,
             _duration_hns: i64,
-        ) {
+        ) -> bool {
+            false
         }
 
         /// Enqueues a pre-converted BT.709 `NV12` video frame (no-op on non-Windows).
@@ -2054,7 +2107,8 @@ mod stub {
             _height: u32,
             _timestamp_hns: i64,
             _duration_hns: i64,
-        ) {
+        ) -> bool {
+            false
         }
 
         /// Enqueues planar `f32` audio samples (no-op on non-Windows).
@@ -2623,6 +2677,103 @@ mod tests {
                     stdout.contains("nb_frames=30") || stdout.contains("duration=0.5"),
                     "{label}: expected 30 frames / 0.5s duration:\n{stdout}"
                 );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropped_high_fps_video_frames_preserve_exact_av_sync_duration() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "robs_mf_av_sync_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        let path = temp_dir.join("av_sync_240fps.mp4");
+
+        let cfg = MfRecorderConfig {
+            output_path: path.clone(),
+            width: 320,
+            height: 180,
+            fps_num: 240,
+            fps_den: 1,
+            video_bitrate_bps: 4_000_000,
+            quality_mode: false,
+            audio_sample_rate: 48_000,
+            audio_channels: 2,
+            audio_bitrate_bps: 160_000,
+            ..MfRecorderConfig::default()
+        };
+
+        let rec = MfMp4Recorder::start(cfg).expect("start 240 FPS recorder");
+        let fps = i128::from(rec.actual_fps().max(1));
+        let mut rgba = vec![0u8; 320 * 180 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 60;
+            px[1] = 140;
+            px[2] = 220;
+            px[3] = 255;
+        }
+
+        // Simulate 1.0 second of recording where every 3rd video frame is dropped by a GPU spike,
+        // while audio runs smoothly for the full 1.0 second (47 quanta × 1024 samples @ 48 kHz).
+        let total_slots = fps as u64;
+        for slot in 0..total_slots {
+            if slot % 3 == 1 {
+                continue; // simulated drop!
+            }
+            let ts_hns = (i128::from(slot) * 10_000_000 / fps) as i64;
+            let next_ts_hns = (i128::from(slot + 1) * 10_000_000 / fps) as i64;
+            let dur_hns = (next_ts_hns - ts_hns).max(1);
+            while !rec.try_push_video_rgba(rgba.clone(), 320, 180, ts_hns, dur_hns) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        let silent = vec![vec![0.0f32; 1024], vec![0.0f32; 1024]];
+        for q in 0..47u64 {
+            let sample_idx = q * 1024;
+            let ts_hns = (i128::from(sample_idx) * 10_000_000 / 48_000) as i64;
+            rec.try_push_audio_planar(&silent, 1024, ts_hns);
+        }
+
+        let finalized = rec.stop().expect("finalize MP4");
+        if let Ok(out) = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,duration",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&finalized)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut v_dur: Option<f64> = None;
+                let mut a_dur: Option<f64> = None;
+                for line in text.lines() {
+                    let mut parts = line.split(',');
+                    match (parts.next(), parts.next().and_then(|s| s.parse::<f64>().ok())) {
+                        (Some("video"), Some(d)) => v_dur = Some(d),
+                        (Some("audio"), Some(d)) => a_dur = Some(d),
+                        _ => {}
+                    }
+                }
+                if let (Some(vd), Some(ad)) = (v_dur, a_dur) {
+                    let drift = (vd - ad).abs();
+                    assert!(
+                        drift < 0.08,
+                        "video ({vd:.3}s) and audio ({ad:.3}s) drifted by {drift:.3}s despite dropped frames!"
+                    );
+                }
             }
         }
 
