@@ -1411,6 +1411,12 @@ pub struct RobsApp {
     last_collection_name: String,
     /// Most recently sent OS window title to avoid redundant `ViewportCommand::Title` updates.
     last_window_title: String,
+    /// Fingerprint of the most recently observed `(global, profile, collection)` config state.
+    last_config_hash: u64,
+    /// Timestamp of the last periodic config-hash poll (throttled so UI stays zero-overhead).
+    last_config_check: Instant,
+    /// When the config state first diverged from the last saved snapshot (debounced auto-save).
+    config_dirty_since: Option<Instant>,
 }
 
 impl RobsApp {
@@ -1492,6 +1498,12 @@ impl RobsApp {
         }
 
         let initial_target_period = FramePacer::target_period(initial_target_fps);
+        let initial_config_hash = runtime.config_state_hash();
+        // Ensure a fresh config directory has `global.toml`, profile, and scene collection on
+        // disk right away so settings survive even an abrupt first-session reboot.
+        if !runtime.config_dir.join("global.toml").is_file() {
+            runtime.save_all_async();
+        }
         let runtime = Arc::new(Mutex::new(runtime));
         let hotkey_dispatcher = Arc::new(Mutex::new(HotkeyDispatcher::new()));
         let ui_focused = Arc::new(AtomicBool::new(true));
@@ -1535,6 +1547,9 @@ impl RobsApp {
             last_profile_name: profile_name,
             last_collection_name: collection_name,
             last_window_title: initial_title,
+            last_config_hash: initial_config_hash,
+            last_config_check: Instant::now(),
+            config_dirty_since: None,
         }
     }
 
@@ -2086,6 +2101,34 @@ impl eframe::App for RobsApp {
         // 5. Floating Dialogs (Settings, Properties, Filters, Advanced Audio, Transform, Importer, About, Updates).
         render_dialogs(&ctx, &mut runtime, &mut self.ui_state);
         render_updater_dialog(&ctx, &mut self.ui_state);
+
+        // 5b. Debounced background config auto-save so any UI edit (scenes, sources, mixer,
+        // docks, transforms, Studio Mode, hotkeys, profile settings) is safely flushed to disk
+        // within ~2 seconds and survives sudden Windows reboots or crashes.
+        let save_poll_now = Instant::now();
+        let output_busy = {
+            let eng = runtime.engine.read();
+            eng.recording || eng.streaming
+        };
+        let poll_interval = if output_busy {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(750)
+        };
+        if save_poll_now.saturating_duration_since(self.last_config_check) >= poll_interval {
+            self.last_config_check = save_poll_now;
+            let current_hash = runtime.config_state_hash();
+            if current_hash != self.last_config_hash {
+                self.last_config_hash = current_hash;
+                self.config_dirty_since = Some(save_poll_now);
+            }
+        }
+        if let Some(dirty_since) = self.config_dirty_since {
+            if save_poll_now.saturating_duration_since(dirty_since) >= Duration::from_secs(2) {
+                self.config_dirty_since = None;
+                runtime.save_all_async();
+            }
+        }
 
         // 6. Schedule fallback repaint only if the background video thread is unavailable.
         if !self.wakeup_thread.is_running() {

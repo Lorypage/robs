@@ -457,6 +457,7 @@ pub fn render_transform_dialog(
 
     if !open || close_clicked {
         ui_state.show_transform_dialog = false;
+        runtime.save_all_async();
     }
 }
 

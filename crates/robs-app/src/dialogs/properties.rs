@@ -971,6 +971,7 @@ pub fn render_properties_dialog(
             }
         }
         runtime.sync_source_settings(source_id);
+        runtime.save_all_async();
     } else if changed {
         sync_compat_capture_settings(&type_id, &mut settings);
         {
@@ -980,9 +981,11 @@ pub fn render_properties_dialog(
             }
         }
         runtime.sync_source_settings(source_id);
+        runtime.save_all_async();
     }
 
     if !open || close_clicked {
+        runtime.save_all_async();
         ui_state.properties_source = None;
     }
 }

@@ -38,11 +38,11 @@ use robs_gpu::{GpuContext, SceneCompositor};
 use robs_media::{
     AudioCodec, AudioEncoder, AudioEncoderConfig, BYTES_PER_TARGET_MB, ClipCompressionConfig,
     ClipCompressorJob, ClipFpsCap, ClipResolutionCap, EncoderPacket, HybridMp4Config,
-    HybridMp4Muxer, MfMp4Recorder, MfRecorderConfig, MjpegVideoEncoder, MonotonicTimer,
-    Mp4AudioTrackConfig, Mp4Flavor, Mp4VideoTrackConfig, NalPriority, PacketKind,
-    PcmS16AudioEncoder, RecordingSession, ReplayBuffer, ReplayBufferConfig, ServiceRegistry,
-    SyntheticH264Encoder, VideoCodec, VideoEncoder, VideoEncoderConfig,
-    default_compressed_clip_path, format_obs_filename,
+    HybridMp4Muxer, MfMp4Recorder, MfRecorderConfig, MfReplayBuffer, MfReplayConfig,
+    MjpegVideoEncoder, MonotonicTimer, Mp4AudioTrackConfig, Mp4Flavor, Mp4VideoTrackConfig,
+    NalPriority, PacketKind, PcmS16AudioEncoder, RecordingSession, ReplayBuffer,
+    ReplayBufferConfig, ServiceRegistry, SyntheticH264Encoder, VideoCodec, VideoEncoder,
+    VideoEncoderConfig, default_compressed_clip_path, format_obs_filename,
 };
 use robs_migrate::{
     MigrationOptions, MigrationReport, ObsMigrator, default_robs_config_dir,
@@ -460,6 +460,12 @@ pub struct StudioRuntime {
     mf_video_accum_sec: f64,
     mf_audio_sample_idx: u64,
     mf_nv12_pool: Vec<Vec<u8>>,
+    mf_replay: Option<MfReplayBuffer>,
+    mf_replay_timer: MonotonicTimer,
+    mf_replay_video_fps: u32,
+    mf_replay_frame_idx: u64,
+    mf_replay_accum_sec: f64,
+    mf_replay_audio_sample_idx: u64,
     video_encoder: Option<ActiveVideoEncoder>,
     audio_encoder: Option<PcmS16AudioEncoder>,
     encode_rgba_scratch: Vec<u8>,
@@ -608,6 +614,12 @@ impl StudioRuntime {
             mf_video_accum_sec: 0.0,
             mf_audio_sample_idx: 0,
             mf_nv12_pool: Vec::with_capacity(24),
+            mf_replay: None,
+            mf_replay_timer: MonotonicTimer::new(),
+            mf_replay_video_fps: 60,
+            mf_replay_frame_idx: 0,
+            mf_replay_accum_sec: 0.0,
+            mf_replay_audio_sample_idx: 0,
             video_encoder: None,
             audio_encoder: None,
             encode_rgba_scratch: Vec::new(),
@@ -965,11 +977,13 @@ impl StudioRuntime {
         }
 
         // 6. Render GPU compositor frame (using single-submit compositing + compute NV12 readback
-        //    during active hardware recording, and throttling static-desktop idle redraws to 15 Hz
-        //    so GPU usage drops to ~0% when nothing is moving on screen).
+        //    during active hardware recording or hardware replay buffer, and throttling
+        //    static-desktop idle redraws to 15 Hz so GPU usage drops to ~0% when nothing moves).
         let needs_output_pipeline =
             (recording_active && !recording_paused) || streaming_active || replay_active;
         let mf_recording_live = recording_active && !recording_paused && self.mf_recorder.is_some();
+        let mf_replay_live = replay_active && self.mf_replay.is_some();
+        let mf_nv12_live = mf_recording_live || mf_replay_live;
 
         let mut completed_nv12: Option<Vec<(u32, u32, Vec<u8>)>> = None;
         if capture_needed {
@@ -979,24 +993,39 @@ impl StudioRuntime {
                 || self.last_compositor_render.elapsed() >= Duration::from_millis(66);
             if should_render_gpu {
                 self.last_compositor_render = Instant::now();
-                if mf_recording_live {
-                    let rec_fps = f64::from(self.mf_video_fps.max(1));
+                if mf_nv12_live {
+                    let target_mf_fps = if mf_recording_live && mf_replay_live {
+                        self.mf_video_fps.max(self.mf_replay_video_fps).max(1)
+                    } else if mf_recording_live {
+                        self.mf_video_fps.max(1)
+                    } else {
+                        self.mf_replay_video_fps.max(1)
+                    };
+                    let rec_fps = f64::from(target_mf_fps);
                     let enqueue_now = if (canvas_fps - rec_fps).abs() <= 1.0 {
                         true
                     } else {
                         let mf_period = 1.0 / rec_fps;
-                        self.mf_video_accum_sec += f64::from(dt);
-                        if self.mf_video_accum_sec >= mf_period * 0.92 {
-                            self.mf_video_accum_sec =
-                                (self.mf_video_accum_sec - mf_period).max(0.0).min(mf_period);
+                        let accum = if mf_recording_live {
+                            &mut self.mf_video_accum_sec
+                        } else {
+                            &mut self.mf_replay_accum_sec
+                        };
+                        *accum += f64::from(dt);
+                        if *accum >= mf_period * 0.92 {
+                            *accum = (*accum - mf_period).max(0.0).min(mf_period);
                             true
                         } else {
                             false
                         }
                     };
-                    if let (Some(compositor), Some(mf)) = (&mut self.compositor, &self.mf_recorder)
-                    {
+                    if let Some(mf) = &self.mf_recorder {
                         mf.drain_recycled_buffers(&mut self.mf_nv12_pool);
+                    }
+                    if let Some(rep) = &self.mf_replay {
+                        rep.drain_recycled_buffers(&mut self.mf_nv12_pool);
+                    }
+                    if let Some(compositor) = &mut self.compositor {
                         let eng = self.engine.read();
                         match compositor.render_frame_and_poll_nv12_with_pool(
                             &eng,
@@ -1023,25 +1052,30 @@ impl StudioRuntime {
         }
 
         // 7. Advance AudioMixer in 1024-sample quanta with zero per-quantum heap allocations.
-        //    When hardware MF recording is live, lock audio quantum scheduling directly to the
-        //    exact `recording_timer` nanosecond wall-clock (same master clock as video!) so audio
-        //    can NEVER drift against high-FPS (240/300 FPS) video over long recordings.
+        //    When hardware MF recording or MF replay buffer is live, lock audio quantum scheduling
+        //    directly to the exact monotonic wall-clock timer so audio never drifts against video.
         let sample_rate = self.audio_mixer.info().sample_rate.max(1);
         let quantum_sec = AUDIO_FRAME_SIZE as f64 / f64::from(sample_rate);
-        let need_encoded_packets = (recording_active && !recording_paused) || replay_active;
-        if need_encoded_packets && (self.recording_session.is_some() || replay_active) {
+        let sw_replay_active = replay_active && !mf_replay_live;
+        let need_encoded_packets = (recording_active && !recording_paused) || sw_replay_active;
+        if need_encoded_packets && (self.recording_session.is_some() || sw_replay_active) {
             self.ensure_encoders();
         }
 
         let mut quanta_ran = 0usize;
-        if mf_recording_live {
-            let elapsed_ns = self.recording_timer.elapsed().as_nanos();
+        if mf_recording_live || mf_replay_live {
+            let (elapsed_ns, current_samples) = if mf_recording_live {
+                (self.recording_timer.elapsed().as_nanos(), self.mf_audio_sample_idx)
+            } else {
+                (
+                    self.mf_replay_timer.elapsed().as_nanos(),
+                    self.mf_replay_audio_sample_idx,
+                )
+            };
             let target_samples =
                 ((elapsed_ns * u128::from(sample_rate)) / 1_000_000_000) as u64;
-            while self
-                .mf_audio_sample_idx
-                .saturating_add(AUDIO_FRAME_SIZE as u64)
-                <= target_samples
+            let mut running_samples = current_samples;
+            while running_samples.saturating_add(AUDIO_FRAME_SIZE as u64) <= target_samples
                 && quanta_ran < MAX_AUDIO_QUANTA_PER_FRAME
             {
                 quanta_ran += 1;
@@ -1052,19 +1086,29 @@ impl StudioRuntime {
                     }
                     None => self.audio_mixer.mix_tick(),
                 };
-                if let Some(mf) = &self.mf_recorder {
-                    let ts_hns = (i128::from(self.mf_audio_sample_idx) * 10_000_000
-                        / i128::from(sample_rate)) as i64;
-                    self.mf_audio_sample_idx = self
-                        .mf_audio_sample_idx
-                        .saturating_add(mixed.tracks[0].frames as u64);
-                    mf.try_push_audio_planar(
-                        &mixed.tracks[0].planes,
-                        mixed.tracks[0].frames,
-                        ts_hns,
-                    );
+                let frames_mixed = mixed.tracks[0].frames as u64;
+                running_samples = running_samples.saturating_add(frames_mixed);
+                if mf_recording_live {
+                    if let Some(mf) = &self.mf_recorder {
+                        let ts_hns = (i128::from(self.mf_audio_sample_idx) * 10_000_000
+                            / i128::from(sample_rate)) as i64;
+                        self.mf_audio_sample_idx =
+                            self.mf_audio_sample_idx.saturating_add(frames_mixed);
+                        mf.try_push_audio_planar(
+                            &mixed.tracks[0].planes,
+                            mixed.tracks[0].frames,
+                            ts_hns,
+                        );
+                    }
                 }
-                if replay_active {
+                if mf_replay_live {
+                    if let Some(rep) = &mut self.mf_replay {
+                        self.mf_replay_audio_sample_idx =
+                            self.mf_replay_audio_sample_idx.saturating_add(frames_mixed);
+                        rep.push_audio_planar(&mixed.tracks[0].planes, mixed.tracks[0].frames);
+                    }
+                }
+                if sw_replay_active {
                     if let Some(audio_enc) = &mut self.audio_encoder {
                         let pts = self.audio_sample_pts;
                         let ts_usec =
@@ -1096,7 +1140,7 @@ impl StudioRuntime {
                     None => self.audio_mixer.mix_tick(),
                 };
 
-                if need_encoded_packets && (self.recording_session.is_some() || replay_active) {
+                if need_encoded_packets && (self.recording_session.is_some() || sw_replay_active) {
                     if let Some(audio_enc) = &mut self.audio_encoder {
                         let pts = self.audio_sample_pts;
                         let ts_usec =
@@ -1112,7 +1156,7 @@ impl StudioRuntime {
                                 recording_active
                                     && !recording_paused
                                     && self.recording_session.is_some(),
-                                replay_active,
+                                sw_replay_active,
                             );
                         }
                     }
@@ -1124,80 +1168,124 @@ impl StudioRuntime {
             self.audio_mixer.tick_idle_meters(dt);
         }
 
-        // 8. Dispatch completed GPU NV12 frames to the active hardware MF recorder locked to
-        //    the exact `recording_timer` wall-clock. If the hardware encoder queue ever drops a
-        //    frame under heavy 240 FPS GPU load, the next accepted frame advances its slot to
-        //    `wall_slot` and `MfMp4Recorder`'s 1-frame lookahead spans the gap so A/V stays
-        //    sub-frame locked with zero audio delay!
-        if mf_recording_live {
-            if let (Some(completed), Some(mf)) = (completed_nv12, &self.mf_recorder) {
-                let fps = i128::from(self.mf_video_fps.max(1));
-                let elapsed_hns = (self.recording_timer.elapsed().as_nanos() / 100) as i128;
-                let wall_slot = ((elapsed_hns * fps) / 10_000_000).max(0) as u64;
-
-                const PIPELINE_SLACK: u64 = 2;
-                let count = completed.len() as u64;
-                let deficit = if count > 0 {
-                    let after_completed = self.mf_video_frame_idx.saturating_add(count);
-                    wall_slot
-                        .saturating_sub(PIPELINE_SLACK)
-                        .saturating_sub(after_completed)
-                } else {
-                    0
-                };
-                // For small 1-4 frame jitter, duplicate to preserve smooth CFR; for larger
-                // GPU/encoder stalls, advance timestamp directly to `wall_slot` so we never
-                // flood a saturated encoder queue while keeping exact A/V sync.
-                let catchup_dups = if deficit <= 4 { deficit } else { 0 };
-                let jump_to_wall = deficit > 4;
-
-                let total_completed = completed.len();
-                for (idx, (w, h, nv12)) in completed.into_iter().enumerate() {
-                    let is_last = idx + 1 == total_completed;
-                    if is_last && catchup_dups > 0 {
-                        for _ in 0..catchup_dups {
-                            let mut dup = self.mf_nv12_pool.pop().unwrap_or_default();
-                            if dup.len() == nv12.len() {
-                                dup.copy_from_slice(&nv12);
-                            } else {
-                                dup.clear();
-                                dup.reserve(nv12.len());
-                                dup.extend_from_slice(&nv12);
-                            }
-                            let slot = self.mf_video_frame_idx;
-                            let ts_hns = (i128::from(slot) * 10_000_000 / fps) as i64;
-                            let next_ts_hns = (i128::from(slot + 1) * 10_000_000 / fps) as i64;
-                            let dur_hns = (next_ts_hns - ts_hns).max(1);
-                            if mf.try_push_video_nv12(dup, w, h, ts_hns, dur_hns) {
-                                self.mf_video_frame_idx = slot.saturating_add(1);
-                            } else {
-                                break;
-                            }
+        // 8. Dispatch completed GPU NV12 frames to the active hardware MF recorder and/or
+        //    hardware MF Replay Buffer locked to exact wall-clock slots so both stay 1:1 synced.
+        if let Some(completed) = completed_nv12 {
+            if mf_recording_live && mf_replay_live {
+                // Feed hardware Replay Buffer with recycled copies, then move originals to recorder.
+                if let Some(rep) = &mut self.mf_replay {
+                    let rf = i128::from(self.mf_replay_video_fps.max(1));
+                    let r_elapsed = (self.mf_replay_timer.elapsed().as_nanos() / 100) as i128;
+                    let r_wall = ((r_elapsed * rf) / 10_000_000).max(0) as u64;
+                    for (w, h, nv12) in &completed {
+                        let mut copy = self.mf_nv12_pool.pop().unwrap_or_default();
+                        if copy.len() == nv12.len() {
+                            copy.copy_from_slice(nv12);
+                        } else {
+                            copy.clear();
+                            copy.reserve(nv12.len());
+                            copy.extend_from_slice(nv12);
+                        }
+                        let slot = self.mf_replay_frame_idx.max(r_wall.saturating_sub(2));
+                        let ts_hns = (i128::from(slot) * 10_000_000 / rf) as i64;
+                        let next_ts_hns = (i128::from(slot + 1) * 10_000_000 / rf) as i64;
+                        let dur_hns = (next_ts_hns - ts_hns).max(1);
+                        if rep.push_video_nv12(copy, *w, *h, ts_hns, dur_hns) {
+                            self.mf_replay_frame_idx = slot.saturating_add(1);
                         }
                     }
+                }
+            }
 
-                    let slot = if is_last && jump_to_wall {
-                        self.mf_video_frame_idx
-                            .max(wall_slot.saturating_sub(PIPELINE_SLACK))
+            if mf_recording_live {
+                if let Some(mf) = &self.mf_recorder {
+                    let fps = i128::from(self.mf_video_fps.max(1));
+                    let elapsed_hns = (self.recording_timer.elapsed().as_nanos() / 100) as i128;
+                    let wall_slot = ((elapsed_hns * fps) / 10_000_000).max(0) as u64;
+
+                    const PIPELINE_SLACK: u64 = 2;
+                    let count = completed.len() as u64;
+                    let deficit = if count > 0 {
+                        let after_completed = self.mf_video_frame_idx.saturating_add(count);
+                        wall_slot
+                            .saturating_sub(PIPELINE_SLACK)
+                            .saturating_sub(after_completed)
                     } else {
-                        self.mf_video_frame_idx
+                        0
                     };
-                    let ts_hns = (i128::from(slot) * 10_000_000 / fps) as i64;
-                    let next_ts_hns = (i128::from(slot + 1) * 10_000_000 / fps) as i64;
-                    let dur_hns = (next_ts_hns - ts_hns).max(1);
-                    if mf.try_push_video_nv12(nv12, w, h, ts_hns, dur_hns) {
-                        self.mf_video_frame_idx = slot.saturating_add(1);
+                    let catchup_dups = if deficit <= 4 { deficit } else { 0 };
+                    let jump_to_wall = deficit > 4;
+
+                    let total_completed = completed.len();
+                    for (idx, (w, h, nv12)) in completed.into_iter().enumerate() {
+                        let is_last = idx + 1 == total_completed;
+                        if is_last && catchup_dups > 0 {
+                            for _ in 0..catchup_dups {
+                                let mut dup = self.mf_nv12_pool.pop().unwrap_or_default();
+                                if dup.len() == nv12.len() {
+                                    dup.copy_from_slice(&nv12);
+                                } else {
+                                    dup.clear();
+                                    dup.reserve(nv12.len());
+                                    dup.extend_from_slice(&nv12);
+                                }
+                                let slot = self.mf_video_frame_idx;
+                                let ts_hns = (i128::from(slot) * 10_000_000 / fps) as i64;
+                                let next_ts_hns =
+                                    (i128::from(slot + 1) * 10_000_000 / fps) as i64;
+                                let dur_hns = (next_ts_hns - ts_hns).max(1);
+                                if mf.try_push_video_nv12(dup, w, h, ts_hns, dur_hns) {
+                                    self.mf_video_frame_idx = slot.saturating_add(1);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+
+                        let slot = if is_last && jump_to_wall {
+                            self.mf_video_frame_idx
+                                .max(wall_slot.saturating_sub(PIPELINE_SLACK))
+                        } else {
+                            self.mf_video_frame_idx
+                        };
+                        let ts_hns = (i128::from(slot) * 10_000_000 / fps) as i64;
+                        let next_ts_hns = (i128::from(slot + 1) * 10_000_000 / fps) as i64;
+                        let dur_hns = (next_ts_hns - ts_hns).max(1);
+                        if mf.try_push_video_nv12(nv12, w, h, ts_hns, dur_hns) {
+                            self.mf_video_frame_idx = slot.saturating_add(1);
+                        }
+                    }
+                }
+            } else if mf_replay_live {
+                if let Some(rep) = &mut self.mf_replay {
+                    let fps = i128::from(self.mf_replay_video_fps.max(1));
+                    let elapsed_hns = (self.mf_replay_timer.elapsed().as_nanos() / 100) as i128;
+                    let wall_slot = ((elapsed_hns * fps) / 10_000_000).max(0) as u64;
+                    const PIPELINE_SLACK: u64 = 2;
+                    for (w, h, nv12) in completed {
+                        let slot = self
+                            .mf_replay_frame_idx
+                            .max(wall_slot.saturating_sub(PIPELINE_SLACK));
+                        let ts_hns = (i128::from(slot) * 10_000_000 / fps) as i64;
+                        let next_ts_hns = (i128::from(slot + 1) * 10_000_000 / fps) as i64;
+                        let dur_hns = (next_ts_hns - ts_hns).max(1);
+                        if rep.push_video_nv12(nv12, w, h, ts_hns, dur_hns) {
+                            self.mf_replay_frame_idx = slot.saturating_add(1);
+                        }
                     }
                 }
             }
         }
-        if need_encoded_packets && (self.recording_session.is_some() || replay_active) {
+        if need_encoded_packets && (self.recording_session.is_some() || sw_replay_active) {
             self.encode_and_dispatch_video_frame(
                 recording_active && !recording_paused && self.recording_session.is_some(),
-                replay_active,
+                sw_replay_active,
             );
         }
-        self.replay_buffer_bytes = self.replay_buffer.total_bytes();
+        self.replay_buffer_bytes = self
+            .mf_replay
+            .as_ref()
+            .map_or_else(|| self.replay_buffer.total_bytes(), MfReplayBuffer::total_bytes);
 
         // 9. Update FrameStatsTracker and TelemetrySnapshot using non-blocking sysinfo cache.
         let work_time_ns = frame_start
@@ -2673,52 +2761,107 @@ impl StudioRuntime {
         }
     }
 
-    /// Toggles the GOP-aligned in-memory Replay Buffer on or off.
+    /// Toggles the hardware-accelerated rolling Replay Buffer on or off.
     pub fn toggle_replay_buffer(&mut self) {
-        let (now_active, secs, max_mb) = {
+        let (now_active, secs, max_mb, mf_cfg_opt) = {
             let mut eng = self.engine.write();
             eng.replay_buffer_active = !eng.replay_buffer_active;
             let active = eng.replay_buffer_active;
             eng.events
                 .publish(EngineEvent::ReplayBufferStateChanged { active });
-            (
-                active,
-                eng.profile.simple_output.replay_buffer_secs,
-                eng.profile.simple_output.replay_buffer_max_mb,
-            )
+            let (secs, max_mb) = match eng.profile.output_mode {
+                OutputMode::Simple => (
+                    eng.profile.simple_output.replay_buffer_secs,
+                    eng.profile.simple_output.replay_buffer_max_mb,
+                ),
+                OutputMode::Advanced => (
+                    eng.profile.advanced_output.replay_buffer_secs,
+                    eng.profile.advanced_output.replay_buffer_max_mb,
+                ),
+            };
+            let mf_cfg = if active && cfg!(target_os = "windows") && self.compositor.is_some() {
+                Some(build_mf_recorder_config_from_profile(&eng.profile, PathBuf::from("replay.mp4"), false))
+            } else {
+                None
+            };
+            (active, secs.max(2), max_mb, mf_cfg)
         };
 
         if now_active {
+            self.mf_replay = None;
+            self.mf_replay_timer.stop();
             self.replay_buffer.clear();
             self.replay_buffer.set_config(ReplayBufferConfig {
                 max_time_secs: secs,
                 max_size_mb: max_mb,
             });
             self.replay_buffer_bytes = 0;
-            if self.recording_session.is_none() {
-                self.video_encoder = None;
-                self.audio_encoder = None;
-                self.video_frame_pts = 0;
-                self.audio_sample_pts = 0;
+
+            let mut started_hw_replay = false;
+            if let Some(mf_cfg) = mf_cfg_opt {
+                match MfReplayBuffer::start(MfReplayConfig {
+                    recorder: mf_cfg,
+                    max_time_secs: secs,
+                    max_size_mb: max_mb,
+                }) {
+                    Ok(buf) => {
+                        let fps = buf.actual_fps().max(1);
+                        self.mf_replay = Some(buf);
+                        self.mf_replay_video_fps = fps;
+                        self.mf_replay_frame_idx = 0;
+                        self.mf_replay_accum_sec = 0.0;
+                        self.mf_replay_audio_sample_idx = 0;
+                        self.mf_replay_timer.start();
+                        started_hw_replay = true;
+                        info!(fps, max_time_secs = secs, max_size_mb = max_mb, "started hardware MF Replay Buffer");
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "hardware MF Replay Buffer unavailable; falling back to software Replay Buffer");
+                    }
+                }
             }
-            self.ensure_encoders();
+
+            if !started_hw_replay {
+                if self.recording_session.is_none() {
+                    self.video_encoder = None;
+                    self.audio_encoder = None;
+                    self.video_frame_pts = 0;
+                    self.audio_sample_pts = 0;
+                }
+                self.ensure_encoders();
+            }
         } else {
+            self.mf_replay = None;
+            self.mf_replay_timer.stop();
             self.replay_buffer.clear();
             self.replay_buffer_bytes = 0;
         }
     }
 
-    /// Writes the currently buffered Replay Buffer GOPs to a finalized Hybrid MP4 clip.
+    /// Writes the currently buffered Replay Buffer window to a finalized MP4 clip.
     ///
     /// # Errors
     ///
     /// Returns an error string if the replay buffer is inactive, empty, or writing fails.
     pub fn save_replay_buffer(&mut self) -> Result<PathBuf, String> {
-        let (active, out_dir, auto_compress, target_mb) = {
+        let (active, out_dir, prefix, suffix, filename_pattern, auto_compress, target_mb) = {
             let eng = self.engine.read();
+            let (prefix, suffix) = match eng.profile.output_mode {
+                OutputMode::Simple => (
+                    eng.profile.simple_output.replay_buffer_prefix.clone(),
+                    eng.profile.simple_output.replay_buffer_suffix.clone(),
+                ),
+                OutputMode::Advanced => (
+                    eng.profile.advanced_output.replay_buffer_prefix.clone(),
+                    eng.profile.advanced_output.replay_buffer_suffix.clone(),
+                ),
+            };
             (
                 eng.replay_buffer_active,
                 resolve_recording_dir(&eng.profile, &self.config_dir),
+                prefix,
+                suffix,
+                eng.profile.advanced_output.filename_formatting.clone(),
                 eng.global.auto_compress_replay_clips,
                 eng.global.clip_compress_target_mb.clamp(1, 2000),
             )
@@ -2727,20 +2870,42 @@ impl StudioRuntime {
         if !active {
             return Err("Replay Buffer is not active".to_owned());
         }
-        if self.replay_buffer.is_empty() {
+        let is_empty = match &self.mf_replay {
+            Some(rep) => rep.is_empty(),
+            None => self.replay_buffer.is_empty(),
+        };
+        if is_empty {
             return Err("Replay Buffer has no buffered frames yet".to_owned());
         }
 
         fs::create_dir_all(&out_dir)
             .map_err(|e| format!("Failed to create replay directory {}: {e}", out_dir.display()))?;
 
-        let stamp = unix_timestamp_secs();
-        let path = unique_output_path(&out_dir, &format!("robs-replay-{stamp}"), "mp4");
-        let mp4_cfg = self.build_mp4_config(Mp4Flavor::HybridMp4, None, None);
+        let time_stem = if filename_pattern.trim().is_empty() {
+            format_obs_filename("%CCYY-%MM-%DD %hh-%mm-%ss")
+        } else {
+            format_obs_filename(&filename_pattern)
+        };
+        let pfx = prefix.trim();
+        let sfx = suffix.trim();
+        let stem = match (pfx.is_empty(), sfx.is_empty()) {
+            (false, false) => format!("{pfx} {time_stem} {sfx}"),
+            (false, true) => format!("{pfx} {time_stem}"),
+            (true, false) => format!("{time_stem} {sfx}"),
+            (true, true) => format!("Replay {time_stem}"),
+        };
+        let path = unique_output_path(&out_dir, &stem, "mp4");
 
-        self.replay_buffer
-            .save_to_mp4(&path, mp4_cfg)
-            .map_err(|e| format!("Failed to save replay clip: {e}"))?;
+        if let Some(mf_rep) = &mut self.mf_replay {
+            mf_rep
+                .save_to_mp4(&path)
+                .map_err(|e| format!("Failed to save replay clip: {e}"))?;
+        } else {
+            let mp4_cfg = self.build_mp4_config(Mp4Flavor::HybridMp4, None, None);
+            self.replay_buffer
+                .save_to_mp4(&path, mp4_cfg)
+                .map_err(|e| format!("Failed to save replay clip: {e}"))?;
+        }
 
         self.engine.read().events.publish(EngineEvent::ReplayBufferSaved {
             saved_path: path.display().to_string(),
@@ -2895,13 +3060,16 @@ impl StudioRuntime {
     /// Atomically saves `global.toml`, the active profile TOML, and the active scene
     /// collection JSON inside [`Self::config_dir`].
     ///
+    /// Always synchronizes `global.active_profile` and `global.active_collection` with the
+    /// active profile/collection names so subsequent restarts load the exact saved state.
+    ///
     /// # Errors
     ///
     /// Returns an error string if directory creation or atomic writes fail.
     pub fn save_all(&self) -> Result<(), String> {
-        // Snapshot configs under a brief read lock and release the lock BEFORE running
-        // blocking `sync_all()` (`FlushFileBuffers`) disk flushes so UI/video threads never stall.
-        let (global_snap, profile_snap, collection_snap) = {
+        // Snapshot configs under a brief lock (aligning active_profile/active_collection if
+        // needed) and release BEFORE running blocking `sync_all()` disk flushes.
+        let (mut global_snap, profile_snap, collection_snap) = {
             let eng = self.engine.read();
             (
                 eng.global.clone(),
@@ -2909,31 +3077,74 @@ impl StudioRuntime {
                 eng.collection.clone(),
             )
         };
-
-        fs::create_dir_all(&self.config_dir)
-            .map_err(|e| format!("Failed to create config dir: {e}"))?;
-
-        let global_path = self.config_dir.join("global.toml");
-        save_toml_atomic(&global_path, &global_snap)
-            .map_err(|e| format!("Failed to save global.toml: {e}"))?;
-
-        let profile_file = format!("{}.toml", sanitize_filename(&profile_snap.name));
-        let profile_path = self.config_dir.join("profiles").join(profile_file);
-        if let Some(parent) = profile_path.parent() {
-            let _ = fs::create_dir_all(parent);
+        if !profile_snap.name.trim().is_empty()
+            && global_snap.active_profile != profile_snap.name
+        {
+            global_snap.active_profile = profile_snap.name.clone();
+            self.engine.write().global.active_profile = profile_snap.name.clone();
         }
-        save_toml_atomic(&profile_path, &profile_snap)
-            .map_err(|e| format!("Failed to save profile: {e}"))?;
-
-        let scene_file = format!("{}.json", sanitize_filename(&collection_snap.name));
-        let scene_path = self.config_dir.join("scenes").join(scene_file);
-        if let Some(parent) = scene_path.parent() {
-            let _ = fs::create_dir_all(parent);
+        if !collection_snap.name.trim().is_empty()
+            && global_snap.active_collection != collection_snap.name
+        {
+            global_snap.active_collection = collection_snap.name.clone();
+            self.engine.write().global.active_collection = collection_snap.name.clone();
         }
-        robs_core::save_json_atomic(&scene_path, &collection_snap)
-            .map_err(|e| format!("Failed to save scene collection: {e}"))?;
 
-        Ok(())
+        save_config_snapshots(&self.config_dir, &global_snap, &profile_snap, &collection_snap)
+    }
+
+    /// Computes a lightweight content fingerprint of `(global, profile, collection)` for
+    /// debounced background auto-saving so changes survive sudden reboots or crashes.
+    #[must_use]
+    pub fn config_state_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let eng = self.engine.read();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Ok(g) = serde_json::to_vec(&eng.global) {
+            g.hash(&mut h);
+        }
+        if let Ok(p) = serde_json::to_vec(&eng.profile) {
+            p.hash(&mut h);
+        }
+        if let Ok(c) = serde_json::to_vec(&eng.collection) {
+            c.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Spawns a non-blocking background atomic save of the current configuration snapshot so
+    /// UI and 240 FPS video threads never stall on `FlushFileBuffers`.
+    pub fn save_all_async(&self) {
+        let (mut global_snap, profile_snap, collection_snap) = {
+            let eng = self.engine.read();
+            (
+                eng.global.clone(),
+                eng.profile.clone(),
+                eng.collection.clone(),
+            )
+        };
+        if !profile_snap.name.trim().is_empty()
+            && global_snap.active_profile != profile_snap.name
+        {
+            global_snap.active_profile = profile_snap.name.clone();
+            self.engine.write().global.active_profile = profile_snap.name.clone();
+        }
+        if !collection_snap.name.trim().is_empty()
+            && global_snap.active_collection != collection_snap.name
+        {
+            global_snap.active_collection = collection_snap.name.clone();
+            self.engine.write().global.active_collection = collection_snap.name.clone();
+        }
+        let dir = self.config_dir.clone();
+        let _ = thread::Builder::new()
+            .name("robs-autosave".to_owned())
+            .spawn(move || {
+                if let Err(err) =
+                    save_config_snapshots(&dir, &global_snap, &profile_snap, &collection_snap)
+                {
+                    warn!(error = %err, "background config auto-save failed");
+                }
+            });
     }
 
     /// Executes a non-destructive legacy OBS Studio migration from `obs_root` into
@@ -3974,6 +4185,8 @@ impl StudioRuntime {
         self.audio_captures.clear();
         self.source_showing.clear();
         self.sysinfo_monitor.stop();
+        self.mf_replay = None;
+        self.mf_replay_timer.stop();
         self.replay_buffer.clear();
         self.replay_buffer_bytes = 0;
 
@@ -5533,12 +5746,172 @@ fn poll_system_metrics(sys: &mut System) -> (f32, f64) {
     (cpu, mem_mb)
 }
 
+/// Atomically writes `global.toml`, active profile TOML, and active scene collection JSON.
+fn save_config_snapshots(
+    config_dir: &Path,
+    global_snap: &GlobalConfig,
+    profile_snap: &ProfileConfig,
+    collection_snap: &SceneCollection,
+) -> Result<(), String> {
+    static CONFIG_SAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _guard = CONFIG_SAVE_LOCK.lock();
+
+    fs::create_dir_all(config_dir)
+        .map_err(|e| format!("Failed to create config dir: {e}"))?;
+
+    let global_path = config_dir.join("global.toml");
+    save_toml_atomic(&global_path, global_snap)
+        .map_err(|e| format!("Failed to save global.toml: {e}"))?;
+
+    let profile_file = format!("{}.toml", sanitize_filename(&profile_snap.name));
+    let profile_path = config_dir.join("profiles").join(profile_file);
+    if let Some(parent) = profile_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    save_toml_atomic(&profile_path, profile_snap)
+        .map_err(|e| format!("Failed to save profile: {e}"))?;
+
+    let scene_file = format!("{}.json", sanitize_filename(&collection_snap.name));
+    let scene_path = config_dir.join("scenes").join(scene_file);
+    if let Some(parent) = scene_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    robs_core::save_json_atomic(&scene_path, collection_snap)
+        .map_err(|e| format!("Failed to save scene collection: {e}"))?;
+
+    Ok(())
+}
+
+/// Builds a hardware [`MfRecorderConfig`] matching the active OBS-compatible [`ProfileConfig`].
+fn build_mf_recorder_config_from_profile(
+    profile: &ProfileConfig,
+    output_path: PathBuf,
+    fragmented: bool,
+) -> MfRecorderConfig {
+    let (v_kbps, a_kbps, rec_encoder_name, rec_rate_control, rec_cq_level, rec_preset, rec_tune, rec_keyint_sec) =
+        match profile.output_mode {
+            OutputMode::Simple => (
+                profile.simple_output.video_bitrate_kbps.max(20_000),
+                profile.simple_output.audio_bitrate_kbps.max(160),
+                profile.simple_output.video_encoder.clone(),
+                "CQP".to_owned(),
+                18u32,
+                profile.simple_output.encoder_preset.clone(),
+                "hq".to_owned(),
+                2u32,
+            ),
+            OutputMode::Advanced => {
+                let adv = &profile.advanced_output;
+                let enc_name = if adv.rec_video_encoder.trim().is_empty()
+                    || adv.rec_video_encoder.eq_ignore_ascii_case("Use stream encoder")
+                {
+                    adv.video_encoder.clone()
+                } else {
+                    adv.rec_video_encoder.clone()
+                };
+                let base_kbps = adv
+                    .rec_bitrate_kbps
+                    .max(adv.ffmpeg_video_bitrate_kbps)
+                    .max(20_000);
+                (
+                    base_kbps,
+                    adv.track_bitrates[0].max(160),
+                    enc_name,
+                    adv.rec_rate_control.clone(),
+                    adv.rec_cq_level,
+                    adv.rec_preset.clone(),
+                    adv.rec_tune.clone(),
+                    adv.rec_keyint_sec,
+                )
+            }
+        };
+
+    let out_w = profile.video.output_width.max(16);
+    let out_h = profile.video.output_height.max(16);
+    let fps_num = profile.video.fps_num.max(1);
+    let fps_den = profile.video.fps_den.max(1);
+    let eff_fps = ((f64::from(fps_num) / f64::from(fps_den)).round() as u32).clamp(1, 480);
+    let enc_lower = rec_encoder_name.to_ascii_lowercase();
+    let prefer_hevc = enc_lower.contains("hevc") || enc_lower.contains("h265");
+    let rc_upper = rec_rate_control.trim().to_ascii_uppercase();
+    let quality_mode = matches!(
+        rc_upper.as_str(),
+        "CQP" | "CRF" | "ICQ" | "LA_ICQ" | "QVBR" | ""
+    );
+    let cq = rec_cq_level.clamp(1, 51);
+    let quality_level = 108u32.saturating_sub(cq).clamp(60, 98);
+    let mut quality_vs_speed = match rec_preset.trim().to_ascii_lowercase().as_str() {
+        "p1" | "ultrafast" | "superfast" => 0,
+        "p2" | "veryfast" => 15,
+        "p3" | "faster" => 30,
+        "p4" | "fast" => 40,
+        "p5" | "medium" => 50,
+        "p6" | "slow" => 75,
+        "p7" | "slower" | "veryslow" => 95,
+        _ => 40,
+    };
+    if eff_fps > 120 {
+        quality_vs_speed = quality_vs_speed.min(15);
+    }
+    let tune_lower = rec_tune.trim().to_ascii_lowercase();
+    let low_latency = eff_fps > 120
+        || tune_lower == "ll"
+        || tune_lower == "ull"
+        || !tune_lower.contains("lookahead");
+    let pixel_fps_scale =
+        (f64::from(out_w) * f64::from(out_h) * f64::from(eff_fps)) / (1920.0 * 1080.0 * 60.0);
+    let quality_floor_kbps = if quality_mode {
+        (35_000.0 * pixel_fps_scale.max(0.5).powf(0.65)).round() as u32
+    } else {
+        0
+    };
+    let target_bitrate_bps = v_kbps
+        .max(quality_floor_kbps)
+        .saturating_mul(1000)
+        .clamp(6_000_000, 150_000_000);
+
+    MfRecorderConfig {
+        output_path,
+        width: out_w,
+        height: out_h,
+        fps_num: eff_fps,
+        fps_den: 1,
+        video_bitrate_bps: target_bitrate_bps,
+        prefer_hevc,
+        quality_mode,
+        quality_level,
+        explicit_qp: quality_mode.then_some(cq),
+        quality_vs_speed,
+        low_latency,
+        keyint_sec: rec_keyint_sec,
+        fragmented,
+        audio_sample_rate: profile.audio.sample_rate.max(44_100),
+        audio_channels: profile.audio.speakers.channels().min(2) as u16,
+        audio_bitrate_bps: a_kbps.saturating_mul(1000),
+    }
+}
+
 /// Loads `global.toml`, the active profile, and the active scene collection from `dir`
-/// into `engine`. Returns `true` if a persisted scene collection was loaded.
+/// into `engine` (automatically falling back to `.bak` backups if a primary file was
+/// interrupted during an unexpected power loss or reboot). Returns `true` if a persisted
+/// scene collection was loaded.
 fn load_persisted_engine_state(dir: &Path, engine: &mut StudioEngine) -> bool {
     let global_path = dir.join("global.toml");
+    let global_bak = dir.join("global.toml.bak");
     if global_path.is_file() {
-        if let Ok(global) = load_toml::<GlobalConfig>(&global_path) {
+        match load_toml::<GlobalConfig>(&global_path) {
+            Ok(global) => engine.global = global,
+            Err(err) => {
+                warn!(path = %global_path.display(), error = %err, "failed to load global.toml; trying backup");
+                if global_bak.is_file() {
+                    if let Ok(global) = load_toml::<GlobalConfig>(&global_bak) {
+                        engine.global = global;
+                    }
+                }
+            }
+        }
+    } else if global_bak.is_file() {
+        if let Ok(global) = load_toml::<GlobalConfig>(&global_bak) {
             engine.global = global;
         }
     }
@@ -5555,7 +5928,11 @@ fn load_persisted_engine_state(dir: &Path, engine: &mut StudioEngine) -> bool {
     };
     if let Some(path) = profile_path {
         if let Err(err) = engine.load_profile(&path) {
-            warn!(path = %path.display(), error = %err, "failed to load profile");
+            warn!(path = %path.display(), error = %err, "failed to load profile; trying backup");
+            let bak = path.with_extension("toml.bak");
+            if bak.is_file() {
+                let _ = engine.load_profile(&bak);
+            }
         }
     }
 
@@ -5574,7 +5951,11 @@ fn load_persisted_engine_state(dir: &Path, engine: &mut StudioEngine) -> bool {
         match engine.load_collection(&path) {
             Ok(()) => return true,
             Err(err) => {
-                warn!(path = %path.display(), error = %err, "failed to load scene collection");
+                warn!(path = %path.display(), error = %err, "failed to load scene collection; trying backup");
+                let bak = path.with_extension("json.bak");
+                if bak.is_file() && engine.load_collection(&bak).is_ok() {
+                    return true;
+                }
             }
         }
     }
@@ -7499,6 +7880,75 @@ mod tests {
 
         let _ = scene1_id;
         rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_persists_across_simulated_reboot_and_recovers_from_backup() {
+        let dir = temp_config_dir("reboot_persistence");
+
+        // 1. Create a runtime, deliberately simulate mismatched active_profile / active_collection
+        //    names vs loaded profile/collection names, mutate settings, and save.
+        {
+            let mut rt = StudioRuntime::new_with_config_dir(dir.clone());
+            {
+                let mut eng = rt.engine.write();
+                eng.global.active_profile = "StaleProfileName".to_owned();
+                eng.global.active_collection = "StaleCollectionName".to_owned();
+                eng.profile.name = "Gaming 240fps".to_owned();
+                eng.profile.video.fps_num = 240;
+                eng.profile.video.fps_den = 1;
+                eng.profile.simple_output.replay_buffer_enabled = true;
+                eng.profile.simple_output.replay_buffer_secs = 45;
+                eng.collection.name = "Main Setup".to_owned();
+                let _ = eng.create_scene("Gameplay");
+            }
+            let h1 = rt.config_state_hash();
+            rt.save_all().expect("first save_all");
+            // Second save creates `.bak` files alongside the primary config files.
+            rt.engine.write().global.ui.font_scale = 1.25;
+            let h2 = rt.config_state_hash();
+            assert_ne!(h1, h2, "config_state_hash must change when settings change");
+            rt.save_all().expect("second save_all creates backups");
+            rt.shutdown();
+        }
+
+        // 2. Cold restart ("reboot") from the same config directory must reload exact config.
+        {
+            let mut rt = StudioRuntime::new_with_config_dir(dir.clone());
+            let eng = rt.engine.read();
+            assert_eq!(eng.global.active_profile, "Gaming 240fps");
+            assert_eq!(eng.global.active_collection, "Main Setup");
+            assert_eq!(eng.profile.name, "Gaming 240fps");
+            assert_eq!(eng.profile.video.fps_num, 240);
+            assert!(eng.profile.simple_output.replay_buffer_enabled);
+            assert_eq!(eng.profile.simple_output.replay_buffer_secs, 45);
+            assert!((eng.global.ui.font_scale - 1.25).abs() < 1e-4);
+            assert!(
+                eng.collection.scenes.iter().any(|s| s.name == "Gameplay"),
+                "persisted scene must reload after reboot"
+            );
+            drop(eng);
+            rt.shutdown();
+        }
+
+        // 3. Simulate torn/corrupted primary files after an abrupt power loss -> `.bak` recovery.
+        fs::write(dir.join("global.toml"), "not valid = [ toml").expect("corrupt global");
+        fs::write(dir.join("profiles").join("Gaming 240fps.toml"), "[[[broken")
+            .expect("corrupt profile");
+        fs::write(dir.join("scenes").join("Main Setup.json"), "{truncated")
+            .expect("corrupt scene collection");
+
+        {
+            let mut rt = StudioRuntime::new_with_config_dir(dir.clone());
+            let eng = rt.engine.read();
+            assert_eq!(eng.profile.name, "Gaming 240fps");
+            assert_eq!(eng.profile.video.fps_num, 240);
+            assert!(eng.collection.scenes.iter().any(|s| s.name == "Gameplay"));
+            drop(eng);
+            rt.shutdown();
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1722,8 +1722,8 @@ pub fn render_updater_dialog(ctx: &egui::Context, ui_state: &mut UiState) {
 
     let default_pos = {
         let screen = ctx.content_rect();
-        let x = (screen.center().x - 250.0).max(screen.left() + 16.0);
-        let y = (screen.center().y - 180.0).max(screen.top() + 44.0);
+        let x = (screen.center().x - 270.0).max(screen.left() + 16.0);
+        let y = (screen.center().y - 220.0).max(screen.top() + 44.0);
         egui::pos2(x, y)
     };
 
@@ -1734,18 +1734,18 @@ pub fn render_updater_dialog(ctx: &egui::Context, ui_state: &mut UiState) {
         .constrain(true)
         .collapsible(false)
         .default_pos(default_pos)
-        .default_size(vec2(500.0, 360.0))
-        .min_size(vec2(420.0, 280.0))
+        .default_size(vec2(540.0, 440.0))
+        .min_size(vec2(440.0, 300.0))
         .show(ctx, |ui| {
+            let footer_height = crate::dialogs::dialog_footer_height(ui);
+
             // Fixed-height bottom footer pinned to window bottom edge.
             egui::Panel::bottom("robs_updater_footer")
-                .exact_size(40.0)
+                .exact_size(footer_height)
                 .resizable(false)
-                .frame(egui::Frame::NONE)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
                 .show(ui, |ui| {
-                    ui.separator();
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_centered(|ui| {
                         match &status_snapshot {
                             UpdateStatus::UpdateAvailable { release, .. } => {
                                 let install_btn = egui::Button::new(
@@ -1961,20 +1961,14 @@ fn render_updater_body(ui: &mut egui::Ui, status: &UpdateStatus) {
             });
 
             ui.add_space(8.0);
-            ui.label(RichText::new("Release Notes").strong().color(TEXT));
+            ui.label(RichText::new("What's New").strong().size(13.5).color(TEXT));
             ui.add_space(4.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let notes = sanitize_release_notes(&release.body);
-                if notes.is_empty() {
-                    ui.label(
-                        RichText::new("No release notes were provided for this release.")
-                            .color(TEXT_MUTED),
-                    );
-                } else {
-                    ui.label(RichText::new(notes).color(TEXT));
-                }
-            });
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    render_release_notes_markdown(ui, &release.body);
+                });
         }
         UpdateStatus::Downloading { release, message } => {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -2039,29 +2033,223 @@ fn render_updater_body(ui: &mut egui::Ui, status: &UpdateStatus) {
     }
 }
 
-/// Normalizes remote GitHub release notes into clean ASCII plain text free of raw markdown
-/// markers and non-ASCII glyphs that might render as missing-glyph boxes.
+/// Structured block parsed from GitHub Markdown release notes for clean OBS-style rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReleaseNoteBlock {
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Bullet {
+        lead: Option<String>,
+        text: String,
+    },
+    Paragraph(String),
+}
+
+/// Converts raw Markdown inline text to crisp ASCII while stripping code backticks and links
+/// (`[label](url)` -> `label`), avoiding missing-glyph boxes in the embedded UI font.
 #[must_use]
-fn sanitize_release_notes(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for (idx, line) in raw.trim().lines().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let trimmed = line.trim_start_matches('#').trim_start();
-        let cleaned = trimmed.replace("**", "").replace('`', "");
-        for ch in cleaned.chars() {
-            match ch {
-                '\u{2014}' | '\u{2013}' => out.push('-'),
-                '\u{2022}' => out.push_str("- "),
-                '\u{2018}' | '\u{2019}' => out.push('\''),
-                '\u{201C}' | '\u{201D}' => out.push('"'),
-                c if c.is_ascii() => out.push(c),
-                _ => {}
+fn normalize_release_text_ascii(raw: &str) -> String {
+    // Strip markdown links `[text](url)` -> `text`.
+    let mut unlinked = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open_b) = rest.find('[') {
+        unlinked.push_str(&rest[..open_b]);
+        let after_open = &rest[open_b + 1..];
+        if let Some(close_b) = after_open.find("](") {
+            let label = &after_open[..close_b];
+            let after_mid = &after_open[close_b + 2..];
+            if let Some(close_p) = after_mid.find(')') {
+                unlinked.push_str(label);
+                rest = &after_mid[close_p + 1..];
+                continue;
             }
         }
+        unlinked.push('[');
+        rest = after_open;
     }
-    out.trim().to_owned()
+    unlinked.push_str(rest);
+
+    let mut out = String::with_capacity(unlinked.len());
+    for ch in unlinked.chars() {
+        match ch {
+            '`' => {}
+            '\u{2014}' | '\u{2013}' => out.push_str(" - "),
+            '\u{2022}' => out.push_str("- "),
+            '\u{2018}' | '\u{2019}' => out.push('\''),
+            '\u{201C}' | '\u{201D}' => out.push('"'),
+            '\u{00D7}' => out.push('x'),
+            '\u{2192}' => out.push_str("->"),
+            c if c.is_ascii() => out.push(c),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Parses GitHub release Markdown into OBS-style categorized headings, bold-lead bullets, and
+/// paragraphs, automatically removing noisy auto-generated `Full Changelog` trailers.
+#[must_use]
+fn parse_release_notes(raw: &str) -> Vec<ReleaseNoteBlock> {
+    let mut blocks = Vec::new();
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "***" {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("**full changelog**")
+            || lower.starts_with("full changelog:")
+            || lower == "## what's changed"
+            || lower == "### what's changed"
+        {
+            continue;
+        }
+
+        // Heading (`#`, `##`, `###`)
+        if trimmed.starts_with('#') {
+            let level = trimmed.bytes().take_while(|&b| b == b'#').count().min(3) as u8;
+            let title = normalize_release_text_ascii(
+                trimmed[level as usize..].trim().replace("**", "").as_str(),
+            );
+            if !title.is_empty() {
+                blocks.push(ReleaseNoteBlock::Heading { level, text: title });
+            }
+            continue;
+        }
+
+        // Bullet (`- ` or `* `)
+        if let Some(item_raw) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("\u{2022} "))
+        {
+            let item = item_raw.trim();
+            if let Some(after_open) = item.strip_prefix("**") {
+                if let Some(close_idx) = after_open.find("**") {
+                    let lead_raw = &after_open[..close_idx];
+                    let tail_raw = after_open[close_idx + 2..]
+                        .trim_start()
+                        .trim_start_matches(':')
+                        .trim_start_matches('-')
+                        .trim_start_matches('\u{2014}')
+                        .trim_start();
+                    let lead = normalize_release_text_ascii(lead_raw);
+                    let tail = normalize_release_text_ascii(&tail_raw.replace("**", ""));
+                    if !lead.is_empty() && !tail.is_empty() {
+                        blocks.push(ReleaseNoteBlock::Bullet {
+                            lead: Some(lead),
+                            text: tail,
+                        });
+                        continue;
+                    }
+                }
+            }
+            let text = normalize_release_text_ascii(&item.replace("**", ""));
+            if !text.is_empty() {
+                blocks.push(ReleaseNoteBlock::Bullet { lead: None, text });
+            }
+            continue;
+        }
+
+        let para = normalize_release_text_ascii(&trimmed.replace("**", ""));
+        if !para.is_empty() {
+            blocks.push(ReleaseNoteBlock::Paragraph(para));
+        }
+    }
+    blocks
+}
+
+/// Renders parsed GitHub release notes with clean OBS Studio-style section headings,
+/// aligned bullet dots, bold feature lead-ins, and comfortable typography.
+fn render_release_notes_markdown(ui: &mut egui::Ui, raw: &str) {
+    let blocks = parse_release_notes(raw);
+    if blocks.is_empty() {
+        ui.label(
+            RichText::new("No release notes were provided for this release.").color(TEXT_MUTED),
+        );
+        return;
+    }
+
+    let mut first = true;
+    for block in &blocks {
+        match block {
+            ReleaseNoteBlock::Heading { level, text } => {
+                if !first {
+                    ui.add_space(10.0);
+                }
+                let size = match level {
+                    1 => 15.0,
+                    2 => 14.0,
+                    _ => 13.0,
+                };
+                let color = if *level <= 2 { TEXT } else { PRIMARY_LIGHTER };
+                ui.label(RichText::new(text).strong().size(size).color(color));
+                ui.add_space(3.0);
+            }
+            ReleaseNoteBlock::Bullet { lead, text } => {
+                ui.horizontal_top(|ui| {
+                    ui.add_space(4.0);
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(8.0, 16.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        egui::pos2(dot_rect.center().x, dot_rect.top() + 8.5),
+                        2.1,
+                        PRIMARY_LIGHTER,
+                    );
+                    ui.add_space(2.0);
+                    let mut job = egui::text::LayoutJob::default();
+                    let body_font = egui::FontId::proportional(12.5);
+                    if let Some(lead_text) = lead {
+                        let lead_display = if lead_text.ends_with(':') {
+                            format!("{lead_text} ")
+                        } else {
+                            format!("{lead_text}: ")
+                        };
+                        job.append(
+                            &lead_display,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: body_font.clone(),
+                                color: TEXT,
+                                ..Default::default()
+                            },
+                        );
+                        job.append(
+                            text,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: body_font,
+                                color: TEXT_MUTED,
+                                ..Default::default()
+                            },
+                        );
+                    } else {
+                        job.append(
+                            text,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: body_font,
+                                color: TEXT,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    ui.label(job);
+                });
+                ui.add_space(2.0);
+            }
+            ReleaseNoteBlock::Paragraph(text) => {
+                if !first {
+                    ui.add_space(4.0);
+                }
+                ui.label(RichText::new(text).size(12.5).color(TEXT_MUTED));
+                ui.add_space(2.0);
+            }
+        }
+        first = false;
+    }
 }
 
 #[cfg(test)]
@@ -2430,5 +2618,53 @@ mod tests {
         assert!(format_size_mb(25_000_000).is_ascii());
         assert!(DEFAULT_UPDATE_REPO.is_ascii());
         assert!(platform_asset_name().is_ascii());
+    }
+
+    #[test]
+    fn parse_release_notes_formats_obs_sections_and_strips_full_changelog_spam() {
+        let md = "\
+## ROBS 26.0.2
+
+### Bug Fixes
+- **Replay Buffer:** Fixed black screen on saved clips by encoding real GPU frames.
+- Fixed [settings](https://example.com) not persisting across Windows reboots.
+
+### Improvements
+- Cleaner release notes (`26.0.2`).
+
+**Full Changelog**: https://github.com/robs-foundation/robs/compare/v26.0.1...v26.0.2
+**Full Changelog**: https://github.com/robs-foundation/robs/compare/v26.0.1...v26.0.2
+";
+        let blocks = parse_release_notes(md);
+        assert_eq!(
+            blocks,
+            vec![
+                ReleaseNoteBlock::Heading {
+                    level: 2,
+                    text: "ROBS 26.0.2".to_owned(),
+                },
+                ReleaseNoteBlock::Heading {
+                    level: 3,
+                    text: "Bug Fixes".to_owned(),
+                },
+                ReleaseNoteBlock::Bullet {
+                    lead: Some("Replay Buffer:".to_owned()),
+                    text: "Fixed black screen on saved clips by encoding real GPU frames."
+                        .to_owned(),
+                },
+                ReleaseNoteBlock::Bullet {
+                    lead: None,
+                    text: "Fixed settings not persisting across Windows reboots.".to_owned(),
+                },
+                ReleaseNoteBlock::Heading {
+                    level: 3,
+                    text: "Improvements".to_owned(),
+                },
+                ReleaseNoteBlock::Bullet {
+                    lead: None,
+                    text: "Cleaner release notes (26.0.2).".to_owned(),
+                },
+            ]
+        );
     }
 }

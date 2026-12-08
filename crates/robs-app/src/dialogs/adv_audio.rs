@@ -392,6 +392,7 @@ pub fn render_adv_audio_dialog(
 
     if !open || close_clicked {
         ui_state.show_adv_audio = false;
+        runtime.save_all_async();
     }
 }
 

@@ -15,6 +15,7 @@ pub mod error;
 pub mod flv_mux;
 pub mod interleaver;
 pub mod mf_recorder;
+pub mod mf_replay_buffer;
 pub mod mp4_mux;
 pub mod output;
 pub mod packet;
@@ -39,6 +40,7 @@ pub use crate::interleaver::PacketInterleaver;
 pub use crate::mf_recorder::{
     MfMp4Recorder, MfRecorderConfig, MfRecorderStats, format_obs_filename, rgba_to_nv12,
 };
+pub use crate::mf_replay_buffer::{MfReplayBuffer, MfReplayConfig};
 pub use crate::mp4_mux::{
     HybridMp4Config, HybridMp4Muxer, Mp4AudioTrackConfig, Mp4FinalStats, Mp4Flavor,
     Mp4VideoTrackConfig,

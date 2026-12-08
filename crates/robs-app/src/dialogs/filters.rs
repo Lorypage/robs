@@ -468,6 +468,7 @@ pub fn render_filters_dialog(
     }
 
     if !open || close_clicked {
+        runtime.save_all_async();
         ui_state.filters_source = None;
     }
 }
