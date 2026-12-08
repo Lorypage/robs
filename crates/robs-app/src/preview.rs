@@ -1377,7 +1377,11 @@ fn handle_canvas_interaction(
                             .map(|s| {
                                 s.items
                                     .iter()
-                                    .filter(|it| it.visible && !dragged_ids.contains(&it.id))
+                                    .filter(|it| {
+                                        it.visible
+                                            && !dragged_ids.contains(&it.id)
+                                            && item_has_video(&eng, it)
+                                    })
                                     .map(|it| {
                                         let sz = resolve_item_source_size(&eng, it, canvas_size);
                                         it.transform.compute(sz).aabb
@@ -1473,7 +1477,7 @@ fn handle_canvas_interaction(
                         s.items
                             .iter()
                             .map(|it| {
-                                if !it.visible || it.locked {
+                                if !it.visible || it.locked || !item_has_video(&eng, it) {
                                     return (it.id, false);
                                 }
                                 let sz = resolve_item_source_size(&eng, it, canvas_size);
@@ -1526,16 +1530,23 @@ fn handle_canvas_interaction(
 
         if nudge != Vec2::ZERO {
             let mut eng = runtime.engine.write();
-            let has_unlocked_selected = eng.get_scene(scene_id).is_some_and(|s| {
-                s.items
-                    .iter()
-                    .any(|it| it.selected && it.visible && !it.locked)
-            });
-            if has_unlocked_selected {
+            let nudge_ids: Vec<SceneItemId> = eng
+                .get_scene(scene_id)
+                .map(|s| {
+                    s.items
+                        .iter()
+                        .filter(|it| {
+                            it.selected && it.visible && !it.locked && item_has_video(&eng, it)
+                        })
+                        .map(|it| it.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !nudge_ids.is_empty() {
                 eng.push_undo("Nudge Scene Item");
                 if let Some(scene) = eng.get_scene_mut(scene_id) {
-                    for item in &mut scene.items {
-                        if item.selected && item.visible && !item.locked {
+                    for id in nudge_ids {
+                        if let Some(item) = scene.get_item_mut(id) {
                             item.transform.pos += nudge;
                         }
                     }
@@ -3372,7 +3383,7 @@ fn draw_item_overlays(
     // 1. Hover outline on non-selected hovered item.
     if let Some(hovered_id) = preview.hovered_item {
         if let Some(item) = scene.get_item(hovered_id) {
-            if item.visible && !item.selected {
+            if item.visible && !item.selected && item_has_video(engine, item) {
                 let src_sz = resolve_item_source_size(engine, item, canvas_size);
                 let comp = item.transform.compute(src_sz);
                 let sc: [egui::Pos2; 4] = [
@@ -3399,7 +3410,7 @@ fn draw_item_overlays(
     let crop_stroke = egui::Stroke::new(2.0, colors.crop);
 
     for item in &scene.items {
-        if !item.selected || !item.visible {
+        if !item.selected || !item.visible || !item_has_video(engine, item) {
             continue;
         }
         selected_visible_count += 1;
@@ -3629,6 +3640,17 @@ fn resolve_item_source_size(
     canvas_size
 }
 
+/// Returns `true` if `item`'s backing source has video output capabilities.
+///
+/// Audio-only sources (e.g. `audio_input_capture`, `audio_output_capture`,
+/// `process_audio_capture`) have no video frame and therefore must not show
+/// preview bounding boxes, resize handles, or participate in canvas hit-testing.
+fn item_has_video(engine: &StudioEngine, item: &SceneItem) -> bool {
+    engine
+        .get_source(item.source_id)
+        .is_some_and(robs_core::SourceRecord::has_video)
+}
+
 /// Hit-tests manipulation handles of all visible, unlocked selected items top-to-bottom.
 fn hit_test_selected_handles(
     engine: &StudioEngine,
@@ -3640,7 +3662,7 @@ fn hit_test_selected_handles(
 ) -> Option<(SceneItemId, HandleKind)> {
     let scene = engine.get_scene(scene_id)?;
     for item in scene.items.iter().rev() {
-        if !item.selected || !item.visible || item.locked {
+        if !item.selected || !item.visible || item.locked || !item_has_video(engine, item) {
             continue;
         }
         let src_sz = resolve_item_source_size(engine, item, canvas_size);
@@ -3663,7 +3685,7 @@ fn hit_test_top_item(
 ) -> Option<SceneItemId> {
     let scene = engine.get_scene(scene_id)?;
     for item in scene.items.iter().rev() {
-        if !item.visible || item.locked {
+        if !item.visible || item.locked || !item_has_video(engine, item) {
             continue;
         }
         let src_sz = resolve_item_source_size(engine, item, canvas_size);
@@ -4220,5 +4242,63 @@ mod tests {
         assert!(!should_show_inline_text_input(true, "Single line"));
         assert!(!should_show_inline_text_input(false, "Line 1\nLine 2"));
         assert!(!should_show_inline_text_input(true, "Line 1\nLine 2"));
+    }
+
+    #[test]
+    fn audio_only_sources_are_skipped_by_preview_hit_testing_and_overlays() {
+        let mut engine = StudioEngine::default();
+        let scene_id = engine.create_scene("Main").expect("create scene");
+
+        let video_src = engine
+            .create_source(
+                "color_source",
+                "BG",
+                robs_core::SourceKind::Input,
+                SourceCaps::VIDEO,
+            )
+            .expect("create video source");
+        let audio_src = engine
+            .create_source(
+                "audio_input_capture",
+                "Mic",
+                robs_core::SourceKind::Input,
+                SourceCaps::AUDIO,
+            )
+            .expect("create audio source");
+
+        let video_item_id = engine
+            .add_source_to_scene(scene_id, video_src)
+            .expect("add video item");
+        let audio_item_id = engine
+            .add_source_to_scene(scene_id, audio_src)
+            .expect("add audio item");
+
+        // Select the audio-only item (which is on top of the video item in z-order).
+        engine
+            .get_scene_mut(scene_id)
+            .unwrap()
+            .select_item(audio_item_id, false);
+
+        let canvas_size = Vec2::new(1920.0, 1080.0);
+        let scene = engine.get_scene(scene_id).unwrap();
+        assert!(!item_has_video(
+            &engine,
+            scene.get_item(audio_item_id).unwrap()
+        ));
+        assert!(item_has_video(
+            &engine,
+            scene.get_item(video_item_id).unwrap()
+        ));
+
+        // Clicking the canvas center should hit the underlying video item, not the audio item.
+        assert_eq!(
+            hit_test_top_item(&engine, scene_id, Vec2::new(960.0, 540.0), canvas_size),
+            Some(video_item_id)
+        );
+        // Handle hit-testing should ignore the selected audio-only item.
+        assert_eq!(
+            hit_test_selected_handles(&engine, scene_id, Vec2::ZERO, canvas_size, 12.0, 20.0),
+            None
+        );
     }
 }
