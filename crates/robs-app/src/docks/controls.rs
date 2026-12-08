@@ -77,47 +77,55 @@ struct ControlsSnapshot {
     studio_mode: bool,
 }
 
-/// Renders a clean OBS Studio Yami full-width control button with centered white text,
-/// `#3C404D` resting fill, `#464B59` hover fill, and `#284CB8` active fill.
+/// Renders a clean theme-aware OBS Studio full-width control button using the active
+/// [`theme::ThemePalette`] for resting, hover, pressed, and active accent states.
 fn render_control_button(
     ui: &mut egui::Ui,
     size: Vec2,
     label: &str,
     active: bool,
 ) -> Response {
+    let palette = theme::active_palette(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
+        let is_pressed = response.is_pointer_button_down_on();
+        let is_accent = active || is_pressed;
         let fill = if active {
             if response.hovered() {
-                theme::PRIMARY_LIGHT
+                palette.primary_light
             } else {
-                theme::PRIMARY
+                palette.primary
             }
-        } else if response.is_pointer_button_down_on() {
-            theme::PRIMARY
+        } else if is_pressed {
+            palette.primary
         } else if response.hovered() {
-            theme::BUTTON_HOVER
+            palette.button_hover
         } else {
-            theme::INPUT_BG
+            palette.input_bg
         };
 
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(4), fill);
 
-        if active || response.hovered() {
-            let stroke_color = if active {
-                theme::PRIMARY_LIGHT
-            } else {
-                theme::INPUT_BORDER
-            };
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0, stroke_color),
-                StrokeKind::Inside,
-            );
-        }
+        let stroke_color = if is_accent {
+            palette.primary_light
+        } else if response.hovered() {
+            palette.input_border
+        } else {
+            palette.subtle_border
+        };
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, stroke_color),
+            StrokeKind::Inside,
+        );
 
+        let text_color = if is_accent {
+            palette.text_on_primary
+        } else {
+            palette.text
+        };
         let clip_rect = rect.shrink2(Vec2::new(6.0, 0.0));
         let clip_painter = ui.painter_at(clip_rect);
         clip_painter.text(
@@ -125,13 +133,13 @@ fn render_control_button(
             Align2::CENTER_CENTER,
             label,
             FontId::proportional(13.0),
-            theme::TEXT,
+            text_color,
         );
     }
     response
 }
 
-/// Renders a compact square OBS Yami button containing a centered vector icon
+/// Renders a compact square theme-aware OBS button containing a centered vector icon
 /// (used for the Virtual Camera settings gear button beside `Start Virtual Camera`).
 fn render_control_square_icon_button(
     ui: &mut egui::Ui,
@@ -139,29 +147,42 @@ fn render_control_square_icon_button(
     icon: Icon,
     tooltip: &str,
 ) -> Response {
+    let palette = theme::active_palette(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
-        let fill = if response.is_pointer_button_down_on() {
-            theme::PRIMARY
+        let is_pressed = response.is_pointer_button_down_on();
+        let fill = if is_pressed {
+            palette.primary
         } else if response.hovered() {
-            theme::BUTTON_HOVER
+            palette.button_hover
         } else {
-            theme::INPUT_BG
+            palette.input_bg
         };
 
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(4), fill);
-        if response.hovered() {
-            painter.rect_stroke(
-                rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0, theme::INPUT_BORDER),
-                StrokeKind::Inside,
-            );
-        }
 
+        let stroke_color = if is_pressed {
+            palette.primary_light
+        } else if response.hovered() {
+            palette.input_border
+        } else {
+            palette.subtle_border
+        };
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, stroke_color),
+            StrokeKind::Inside,
+        );
+
+        let icon_color = if is_pressed {
+            palette.text_on_primary
+        } else {
+            palette.text
+        };
         let icon_rect = rect.shrink(6.5);
-        paint_icon(painter, icon_rect, icon, theme::TEXT);
+        paint_icon(painter, icon_rect, icon, icon_color);
     }
     response.on_hover_text(tooltip)
 }

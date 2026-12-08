@@ -2,8 +2,8 @@
 //! removing, and configuring scene transition presets.
 
 use egui::{
-    Align, Button, Color32, ComboBox, DragValue, Frame, Layout, Popup, PopupCloseBehavior,
-    RichText, ScrollArea, Vec2,
+    Align, Button, ComboBox, DragValue, Frame, Layout, Popup, PopupCloseBehavior, RichText,
+    ScrollArea, Vec2,
 };
 use robs_core::{TransitionId, TransitionRecord};
 
@@ -20,9 +20,6 @@ pub const MAX_TRANSITION_DURATION_MS: u32 = 20_000;
 
 /// Default scene transition duration in milliseconds (`300 ms`).
 const DEFAULT_TRANSITION_DURATION_MS: u32 = 300;
-
-/// Crisp light-grey text/icon tint matching OBS Yami (`#E6E8EE`).
-const TEXT_YAMI: Color32 = Color32::from_rgb(0xE6, 0xE8, 0xEE);
 
 /// Configurable transition types offered in the `+` Add Transition popup menu.
 pub const ADDABLE_TRANSITIONS: [(&str, &str); 6] = [
@@ -121,6 +118,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
         && snap.transitions.len() > 1
         && selected_fixed_duration.is_none();
 
+    let palette = theme::active_palette(ui.ctx());
     let mut action: Option<TransitionAction> = None;
 
     egui::CentralPanel::default()
@@ -160,7 +158,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                             ui,
                             btn_size,
                             Icon::MoreVert,
-                            TEXT_YAMI,
+                            palette.text,
                             "Transition Properties & Options",
                         );
                         let more_popup_id = ui.scope_id().with("robs_transition_more_popup");
@@ -209,9 +207,9 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
 
                         // Middle: Trash — Remove Selected Transition.
                         let remove_tint = if can_remove {
-                            TEXT_YAMI
+                            palette.text
                         } else {
-                            theme::TEXT_MUTED
+                            palette.text_muted
                         };
                         if ui
                             .add_enabled_ui(can_remove, |ui| {
@@ -236,7 +234,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                             ui,
                             btn_size,
                             Icon::Plus,
-                            TEXT_YAMI,
+                            palette.text,
                             "Add Transition",
                         );
                         let add_popup_id = ui.scope_id().with("robs_add_transition_popup");
@@ -262,7 +260,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new("Duration").color(TEXT_YAMI).size(12.5));
+                            ui.label(RichText::new("Duration").color(palette.text).size(12.5));
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let mut duration = clamp_transition_duration(snap.duration_ms);

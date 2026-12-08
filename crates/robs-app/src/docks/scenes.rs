@@ -25,9 +25,6 @@ const SCENE_ROW_HEIGHT: f32 = 26.0;
 /// Minimum width per tile when laying out scenes in Grid Mode.
 const GRID_MIN_TILE_WIDTH: f32 = 96.0;
 
-/// Crisp light-grey text color for unselected scene rows (`#E6E8EE`).
-const TEXT_UNSELECTED: Color32 = Color32::from_rgb(0xE6, 0xE8, 0xEE);
-
 /// Computes a unique scene name based on `base` that does not collide with `existing`.
 ///
 /// If `base` is already unused, returns `base`. Otherwise appends `" 2"`, `" 3"`, etc.
@@ -172,6 +169,8 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
         snap.program_scene
     };
 
+    let palette = theme::active_palette(ui.ctx());
+
     let rename_focus_id = ui.scope_id().with("scene_inline_rename_needs_focus");
     let mut action: Option<SceneAction> = None;
 
@@ -183,7 +182,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
             .show_separator_line(true)
             .frame(
                 Frame::new()
-                    .fill(theme::BG_BASE)
+                    .fill(palette.bg_base)
                     .inner_margin(Margin::symmetric(4, 2)),
             )
             .show(ui, |ui| {
@@ -191,7 +190,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let btn_size = Vec2::new(24.0, 22.0);
 
-                    if flat_icon_button(ui, btn_size, Icon::Plus, TEXT_UNSELECTED, "Add Scene")
+                    if flat_icon_button(ui, btn_size, Icon::Plus, palette.text, "Add Scene")
                         .clicked()
                     {
                         action = Some(SceneAction::Create);
@@ -199,9 +198,9 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
 
                     let can_remove = active_scene_id.is_some() && snap.scenes.len() > 1;
                     let remove_tint = if can_remove {
-                        TEXT_UNSELECTED
+                        palette.text
                     } else {
-                        theme::TEXT_MUTED
+                        palette.text_muted
                     };
                     if ui
                         .add_enabled_ui(can_remove, |ui| {
@@ -223,9 +222,9 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
 
                     let has_active = active_scene_id.is_some();
                     let filters_tint = if has_active {
-                        TEXT_UNSELECTED
+                        palette.text
                     } else {
-                        theme::TEXT_MUTED
+                        palette.text_muted
                     };
                     if ui
                         .add_enabled_ui(has_active, |ui| {
@@ -250,9 +249,9 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
 
                     let can_up = active_idx.is_some_and(|idx| idx > 0);
                     let up_tint = if can_up {
-                        TEXT_UNSELECTED
+                        palette.text
                     } else {
-                        theme::TEXT_MUTED
+                        palette.text_muted
                     };
                     if ui
                         .add_enabled_ui(can_up, |ui| {
@@ -268,9 +267,9 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
 
                     let can_down = active_idx.is_some_and(|idx| idx + 1 < snap.scenes.len());
                     let down_tint = if can_down {
-                        TEXT_UNSELECTED
+                        palette.text
                     } else {
-                        theme::TEXT_MUTED
+                        palette.text_muted
                     };
                     if ui
                         .add_enabled_ui(can_down, |ui| {
@@ -335,7 +334,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
     }
 }
 
-/// Renders scenes in OBS's vertical list view with `26px` rows and `#284CB8` selection.
+/// Renders scenes in OBS's vertical list view with `26px` rows and active-theme selection.
 fn render_list_mode(
     ui: &mut egui::Ui,
     snap: &ScenesSnapshot,
@@ -344,6 +343,7 @@ fn render_list_mode(
     rename_focus_id: egui::Id,
     action: &mut Option<SceneAction>,
 ) {
+    let palette = theme::active_palette(ui.ctx());
     ui.spacing_mut().item_spacing.y = 2.0;
     let scene_count = snap.scenes.len();
 
@@ -365,9 +365,9 @@ fn render_list_mode(
 
         if ui.is_rect_visible(rect) {
             let bg = if is_active {
-                theme::PRIMARY
+                palette.primary
             } else if response.hovered() {
-                theme::BUTTON_HOVER
+                palette.button_hover
             } else {
                 Color32::TRANSPARENT
             };
@@ -377,15 +377,15 @@ fn render_list_mode(
             }
 
             let text_color = if is_active {
-                theme::TEXT
+                palette.text_on_primary
             } else {
-                TEXT_UNSELECTED
+                palette.text
             };
 
             let mut text_x = rect.min.x + 8.0;
             if is_program_in_studio {
                 let dot_center = egui::pos2(rect.min.x + 10.0, rect.center().y);
-                ui.painter().circle_filled(dot_center, 3.5, theme::GREEN);
+                ui.painter().circle_filled(dot_center, 3.5, palette.green);
                 text_x += 10.0;
             }
 
@@ -431,6 +431,7 @@ fn render_grid_mode(
     rename_focus_id: egui::Id,
     action: &mut Option<SceneAction>,
 ) {
+    let palette = theme::active_palette(ui.ctx());
     let scene_count = snap.scenes.len();
     let avail_w = (ui.available_width() - 2.0).max(48.0);
     let cols = grid_column_count(avail_w);
@@ -466,9 +467,9 @@ fn render_grid_mode(
 
                 let mut label = egui::RichText::new(name).size(12.5);
                 if is_active {
-                    label = label.color(theme::TEXT).strong();
+                    label = label.color(palette.text_on_primary).strong();
                 } else {
-                    label = label.color(TEXT_UNSELECTED);
+                    label = label.color(palette.text);
                 }
 
                 let mut btn = Button::new(label)
@@ -476,7 +477,7 @@ fn render_grid_mode(
                     .wrap_mode(egui::TextWrapMode::Truncate);
 
                 if is_active {
-                    btn = btn.fill(theme::PRIMARY);
+                    btn = btn.fill(palette.primary);
                 }
 
                 let response = ui.add_sized(Vec2::new(tile_width, tile_height), btn);
@@ -485,7 +486,7 @@ fn render_grid_mode(
                     ui.painter().rect_stroke(
                         response.rect,
                         CornerRadius::same(4),
-                        Stroke::new(1.5, theme::GREEN),
+                        Stroke::new(1.5, palette.green),
                         StrokeKind::Inside,
                     );
                 }

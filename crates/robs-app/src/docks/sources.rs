@@ -39,9 +39,6 @@ const SOURCE_ROW_HEIGHT: f32 = 26.0;
 /// Horizontal indentation in pixels applied to items nested inside a group.
 const GROUP_INDENT_PX: f32 = 16.0;
 
-/// Crisp light-grey text color for unselected source rows (`#E6E8EE`).
-const TEXT_UNSELECTED: Color32 = Color32::from_rgb(0xE6, 0xE8, 0xEE);
-
 /// Primary OBS Studio 32.0.2 `+` Add Source menu entries in alphabetical order.
 pub const OBS_ADD_SOURCE_ENTRIES: [(&str, &str); 14] = [
     ("process_audio_capture", "Application Audio Capture (BETA)"),
@@ -416,6 +413,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
     let mut action: Option<SourceAction> = None;
     let mut hovered_this_frame: Option<SceneItemId> = None;
 
+    let palette = theme::active_palette(ui.ctx());
     let has_copied_items = !ui_state.copied_items.is_empty();
     let has_copied_transform = ui_state.copied_transform.is_some();
     let has_copied_filters = !ui_state.copied_filters.is_empty();
@@ -428,7 +426,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
             .show_separator_line(true)
             .frame(
                 Frame::new()
-                    .fill(theme::BG_BASE)
+                    .fill(palette.bg_base)
                     .inner_margin(Margin::symmetric(4, 2)),
             )
             .show(ui, |ui| {
@@ -455,7 +453,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                                         "No sources in this scene.\nClick '+' below or right-click to add one.",
                                     )
                                     .size(12.0)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(palette.text_muted),
                                 )
                                 .sense(Sense::click()),
                             );
@@ -564,6 +562,7 @@ fn render_source_row(
     hovered_this_frame: &mut Option<SceneItemId>,
     action: &mut Option<SourceAction>,
 ) {
+    let palette = theme::active_palette(ui.ctx());
     let row_height = SOURCE_ROW_HEIGHT;
     let indent = if row.is_child { GROUP_INDENT_PX } else { 0.0 };
     let is_renaming = ui_state
@@ -600,13 +599,13 @@ fn render_source_row(
             );
         }
 
-        // Selected item highlight using OBS primary blue (#284CB8) or subtle hover highlight.
+        // Selected item highlight using active theme primary or subtle hover highlight.
         if row.selected {
             ui.painter()
-                .rect_filled(full_rect, CornerRadius::same(4), theme::PRIMARY);
+                .rect_filled(full_rect, CornerRadius::same(4), palette.primary);
         } else if row_hovered {
             ui.painter()
-                .rect_filled(full_rect, CornerRadius::same(4), theme::BUTTON_HOVER);
+                .rect_filled(full_rect, CornerRadius::same(4), palette.button_hover);
         }
 
         if indent > 0.0 {
@@ -621,9 +620,9 @@ fn render_source_row(
                 (Icon::ChevronDown, "Collapse Group")
             };
             let chevron_tint = if row.selected {
-                theme::TEXT
+                palette.text_on_primary
             } else {
-                theme::TEXT_MUTED
+                palette.text_muted
             };
             if inline_icon_button(ui, Vec2::new(16.0, 22.0), chevron_icon, chevron_tint, tip)
                 .clicked()
@@ -667,12 +666,16 @@ fn render_source_row(
                 ui.allocate_exact_size(Vec2::new(label_width, row_height), Sense::click());
 
             if ui.is_rect_visible(label_rect) {
-                let text_color = if !row.visible {
-                    theme::TEXT_MUTED
-                } else if row.selected {
-                    theme::TEXT
+                let text_color = if row.selected {
+                    if row.visible {
+                        palette.text_on_primary
+                    } else {
+                        palette.text_on_primary.gamma_multiply(0.7)
+                    }
+                } else if !row.visible {
+                    palette.text_muted
                 } else {
-                    TEXT_UNSELECTED
+                    palette.text
                 };
 
                 let clip_painter = ui.painter_at(label_rect);
@@ -735,9 +738,17 @@ fn render_source_row(
             ui.spacing_mut().item_spacing.x = 2.0;
 
             let (lock_icon, lock_color, lock_tip) = if row.locked {
-                (Icon::LockClosed, theme::YELLOW, "Unlock Source")
+                (Icon::LockClosed, palette.yellow, "Unlock Source")
             } else {
-                (Icon::LockOpen, theme::TEXT_MUTED, "Lock Source")
+                (
+                    Icon::LockOpen,
+                    if row.selected {
+                        palette.text_on_primary.gamma_multiply(0.75)
+                    } else {
+                        palette.text_muted
+                    },
+                    "Lock Source",
+                )
             };
             if inline_icon_button(ui, Vec2::new(20.0, 20.0), lock_icon, lock_color, lock_tip)
                 .clicked()
@@ -752,14 +763,22 @@ fn render_source_row(
                 (
                     Icon::EyeOpen,
                     if row.selected {
-                        theme::TEXT
+                        palette.text_on_primary
                     } else {
-                        TEXT_UNSELECTED
+                        palette.text
                     },
                     "Hide Source",
                 )
             } else {
-                (Icon::EyeClosed, theme::TEXT_MUTED, "Show Source")
+                (
+                    Icon::EyeClosed,
+                    if row.selected {
+                        palette.text_on_primary.gamma_multiply(0.7)
+                    } else {
+                        palette.text_muted
+                    },
+                    "Show Source",
+                )
             };
             if inline_icon_button(ui, Vec2::new(20.0, 20.0), eye_icon, eye_color, eye_tip)
                 .clicked()
@@ -1175,14 +1194,15 @@ fn color_preset_menu_item(
     rgba: [u8; 4],
     selected: bool,
 ) -> egui::Response {
+    let palette = theme::active_palette(ui.ctx());
     let desired = Vec2::new(ui.available_width().max(150.0), 22.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if selected {
-            painter.rect_filled(rect, CornerRadius::same(3), theme::PRIMARY);
+            painter.rect_filled(rect, CornerRadius::same(3), palette.primary);
         } else if response.hovered() {
-            painter.rect_filled(rect, CornerRadius::same(3), theme::BUTTON_HOVER);
+            painter.rect_filled(rect, CornerRadius::same(3), palette.button_hover);
         }
         let swatch = egui::Rect::from_center_size(
             egui::pos2(rect.min.x + 12.0, rect.center().y),
@@ -1198,7 +1218,11 @@ fn color_preset_menu_item(
             egui::Align2::LEFT_CENTER,
             label,
             FontId::proportional(12.5),
-            if selected { theme::TEXT } else { TEXT_UNSELECTED },
+            if selected {
+                palette.text_on_primary
+            } else {
+                palette.text
+            },
         );
     }
     response
@@ -1253,24 +1277,25 @@ fn add_source_menu_item(
     label: &str,
     tooltip: Option<&str>,
 ) -> egui::Response {
+    let palette = theme::active_palette(ui.ctx());
     let desired = Vec2::new(ui.available_width().max(216.0), 22.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         if response.hovered() {
-            painter.rect_filled(rect, CornerRadius::same(3), theme::BUTTON_HOVER);
+            painter.rect_filled(rect, CornerRadius::same(3), palette.button_hover);
         }
         let icon_rect = egui::Rect::from_center_size(
             egui::pos2(rect.min.x + 12.0, rect.center().y),
             Vec2::splat(14.0),
         );
-        paint_icon(painter, icon_rect, icon, TEXT_UNSELECTED);
+        paint_icon(painter, icon_rect, icon, palette.text);
         painter.text(
             egui::pos2(icon_rect.max.x + 7.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
             FontId::proportional(12.5),
-            TEXT_UNSELECTED,
+            palette.text,
         );
     }
     if let Some(tip) = tooltip {
@@ -1287,6 +1312,7 @@ fn render_bottom_toolbar(
     selected_top_level: &[(SceneItemId, SourceId)],
     action: &mut Option<SourceAction>,
 ) {
+    let palette = theme::active_palette(ui.ctx());
     let primary_selected = selected_top_level.first().copied();
     let has_selection = !selected_top_level.is_empty();
 
@@ -1295,7 +1321,7 @@ fn render_bottom_toolbar(
         let icon_btn = Vec2::new(24.0, 22.0);
 
         // 1. Plus — Add Source popup listing all OBS 32 source types alphabetically.
-        let add_btn = flat_icon_button(ui, icon_btn, Icon::Plus, TEXT_UNSELECTED, "Add Source");
+        let add_btn = flat_icon_button(ui, icon_btn, Icon::Plus, palette.text, "Add Source");
 
         let add_popup_id = ui.scope_id().with("robs_add_source_popup");
         Popup::from_toggle_button_response(&add_btn)
@@ -1307,9 +1333,9 @@ fn render_bottom_toolbar(
 
         // 2. Trash — Remove Selected Source(s).
         let remove_tint = if has_selection {
-            TEXT_UNSELECTED
+            palette.text
         } else {
-            theme::TEXT_MUTED
+            palette.text_muted
         };
         if ui
             .add_enabled_ui(has_selection, |ui| {
@@ -1329,9 +1355,9 @@ fn render_bottom_toolbar(
 
         let has_primary = primary_selected.is_some();
         let primary_tint = if has_primary {
-            TEXT_UNSELECTED
+            palette.text
         } else {
-            theme::TEXT_MUTED
+            palette.text_muted
         };
 
         // 3. Gear — Open Source Properties.
