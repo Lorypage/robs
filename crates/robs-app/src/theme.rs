@@ -221,25 +221,26 @@ impl ThemePalette {
         }
     }
 
-    /// OBS Studio Yami - Grey neutral charcoal palette (`#242424` window, `#303030` base, `#3A6BD6` accent).
+    /// OBS Studio Grey palette matching OBS 28+ Grey/Classic (`#3A393A` window/panels,
+    /// `#4C4C4C` preview surround & buttons, `#1F1E1F` recessed lists, neutral `#464546` selection).
     #[must_use]
     pub const fn yami_grey() -> Self {
         Self {
             is_dark: true,
-            bg_window: Color32::from_rgb(0x24, 0x24, 0x24),
-            bg_base: Color32::from_rgb(0x30, 0x30, 0x30),
-            bg_preview: Color32::from_rgb(0x18, 0x18, 0x18),
-            dock_header_bg: Color32::from_rgb(0x37, 0x37, 0x37),
-            grey5: Color32::from_rgb(0x40, 0x40, 0x40),
-            subtle_border: Color32::from_rgb(0x47, 0x47, 0x47),
-            input_bg: Color32::from_rgb(0x45, 0x45, 0x45),
-            button_hover: Color32::from_rgb(0x52, 0x52, 0x52),
-            input_border: Color32::from_rgb(0x68, 0x68, 0x68),
-            primary: Color32::from_rgb(0x3A, 0x6B, 0xD6),
-            primary_light: Color32::from_rgb(0x54, 0x82, 0xE6),
-            primary_lighter: Color32::from_rgb(0x7D, 0xA4, 0xF2),
-            text: Color32::from_rgb(0xF5, 0xF5, 0xF5),
-            text_muted: Color32::from_rgb(0xA3, 0xA3, 0xA3),
+            bg_window: Color32::from_rgb(0x3A, 0x39, 0x3A),
+            bg_base: Color32::from_rgb(0x1F, 0x1E, 0x1F),
+            bg_preview: Color32::from_rgb(0x4C, 0x4C, 0x4C),
+            dock_header_bg: Color32::from_rgb(0x46, 0x45, 0x46),
+            grey5: Color32::from_rgb(0x2B, 0x2A, 0x2B),
+            subtle_border: Color32::from_rgb(0x2B, 0x2A, 0x2B),
+            input_bg: Color32::from_rgb(0x4C, 0x4C, 0x4C),
+            button_hover: Color32::from_rgb(0x61, 0x61, 0x61),
+            input_border: Color32::from_rgb(0x7A, 0x79, 0x7A),
+            primary: Color32::from_rgb(0x46, 0x45, 0x46),
+            primary_light: Color32::from_rgb(0x59, 0x58, 0x59),
+            primary_lighter: Color32::from_rgb(0x7A, 0x79, 0x7A),
+            text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            text_muted: Color32::from_rgb(0xAD, 0xAD, 0xAD),
             text_on_primary: TEXT,
             green: GREEN,
             green_bg: GREEN_BG,
@@ -253,7 +254,7 @@ impl ThemePalette {
             hover_blue: HOVER_BLUE,
             crop_green: CROP_GREEN,
             snap_cyan: SNAP_CYAN,
-            icon_inactive: Color32::from_rgb(0x84, 0x84, 0x84),
+            icon_inactive: Color32::from_rgb(0x88, 0x88, 0x88),
         }
     }
 
@@ -293,25 +294,26 @@ impl ThemePalette {
         }
     }
 
-    /// OBS Studio Yami - Classic deep slate palette (`#1F1E1F` window, `#2B2A2B` base, `#3B68CC` accent).
+    /// OBS Studio Yami - Classic palette from `Yami_Classic.ovt` (`#3A393A` window, `#1F1E1F` base,
+    /// `#4C4C4C` preview surround, `#19344C` steel-blue accent).
     #[must_use]
     pub const fn yami_classic() -> Self {
         Self {
             is_dark: true,
-            bg_window: Color32::from_rgb(0x1F, 0x1E, 0x1F),
-            bg_base: Color32::from_rgb(0x2B, 0x2A, 0x2B),
-            bg_preview: Color32::from_rgb(0x14, 0x13, 0x14),
-            dock_header_bg: Color32::from_rgb(0x33, 0x31, 0x33),
-            grey5: Color32::from_rgb(0x3C, 0x3A, 0x3C),
-            subtle_border: Color32::from_rgb(0x45, 0x43, 0x45),
-            input_bg: Color32::from_rgb(0x3F, 0x3D, 0x3F),
-            button_hover: Color32::from_rgb(0x4C, 0x4A, 0x4C),
-            input_border: Color32::from_rgb(0x64, 0x61, 0x64),
-            primary: Color32::from_rgb(0x3B, 0x68, 0xCC),
-            primary_light: Color32::from_rgb(0x55, 0x81, 0xDF),
-            primary_lighter: Color32::from_rgb(0x7D, 0xA2, 0xEE),
+            bg_window: Color32::from_rgb(0x3A, 0x39, 0x3A),
+            bg_base: Color32::from_rgb(0x1F, 0x1E, 0x1F),
+            bg_preview: Color32::from_rgb(0x4C, 0x4C, 0x4C),
+            dock_header_bg: Color32::from_rgb(0x46, 0x45, 0x46),
+            grey5: Color32::from_rgb(0x2B, 0x2A, 0x2B),
+            subtle_border: Color32::from_rgb(0x2B, 0x2A, 0x2B),
+            input_bg: Color32::from_rgb(0x4C, 0x4C, 0x4C),
+            button_hover: Color32::from_rgb(0x61, 0x61, 0x61),
+            input_border: Color32::from_rgb(0x7A, 0x79, 0x7A),
+            primary: Color32::from_rgb(0x19, 0x34, 0x4C),
+            primary_light: Color32::from_rgb(0x21, 0x47, 0x6D),
+            primary_lighter: Color32::from_rgb(0x3B, 0x6F, 0xA0),
             text: Color32::from_rgb(0xFA, 0xFA, 0xFA),
-            text_muted: Color32::from_rgb(0x9C, 0x99, 0x9C),
+            text_muted: Color32::from_rgb(0xAD, 0xAD, 0xAD),
             text_on_primary: TEXT,
             green: GREEN,
             green_bg: GREEN_BG,
@@ -1151,12 +1153,15 @@ mod tests {
 
         // Exact key colors match the OBS 32 palette specification.
         assert_eq!(yami.bg_window, Color32::from_rgb(0x1D, 0x1F, 0x26));
-        assert_eq!(grey.bg_window, Color32::from_rgb(0x24, 0x24, 0x24));
+        assert_eq!(grey.bg_window, Color32::from_rgb(0x3A, 0x39, 0x3A));
+        assert_eq!(grey.bg_base, Color32::from_rgb(0x1F, 0x1E, 0x1F));
+        assert_eq!(grey.bg_preview, Color32::from_rgb(0x4C, 0x4C, 0x4C));
         assert_eq!(light.bg_window, Color32::from_rgb(0xE5, 0xE7, 0xEB));
         assert_eq!(light.bg_base, Color32::from_rgb(0xF3, 0xF4, 0xF6));
         assert_eq!(light.input_bg, Color32::from_rgb(0xFF, 0xFF, 0xFF));
         assert_eq!(light.text, Color32::from_rgb(0x11, 0x18, 0x27));
-        assert_eq!(classic.bg_window, Color32::from_rgb(0x1F, 0x1E, 0x1F));
+        assert_eq!(classic.bg_window, Color32::from_rgb(0x3A, 0x39, 0x3A));
+        assert_eq!(classic.primary, Color32::from_rgb(0x19, 0x34, 0x4C));
         assert_eq!(rachni.bg_window, Color32::from_rgb(0x23, 0x26, 0x29));
         assert_eq!(rachni.primary, Color32::from_rgb(0x3D, 0xAE, 0xE9));
         assert_eq!(acri.bg_window, Color32::from_rgb(0x18, 0x18, 0x19));

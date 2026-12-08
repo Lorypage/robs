@@ -53,12 +53,13 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 /// Builds the native `eframe` window and `wgpu` surface options.
 ///
-/// Selects [`wgpu::PresentMode::AutoVsync`] so Windows DWM composition and capture APIs
-/// (`PrintWindow` / WGC) always receive clean frames without tearing or Optimus flip glitches,
-/// while ROBS's high-resolution timer wakeup thread drives smooth pacing up to 240 FPS.
+/// Selects [`wgpu::PresentMode::AutoNoVsync`] because ROBS's dedicated high-resolution
+/// `robs-video-thread` already paces UI repaints cleanly to the configured canvas FPS, while
+/// Windows DWM flip-model composition stays tear-free without `Fifo` VSync halving or
+/// mixed-refresh-rate 60 Hz throttling on 144/165/240/300 Hz monitors.
 fn build_native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
-    wgpu_options.surface.present_mode = wgpu::PresentMode::AutoVsync;
+    wgpu_options.surface.present_mode = wgpu::PresentMode::AutoNoVsync;
 
     eframe::NativeOptions {
         viewport,
@@ -182,7 +183,7 @@ mod tests {
         assert!(matches!(options.renderer, eframe::Renderer::Wgpu));
         assert_eq!(
             options.wgpu_options.surface.present_mode,
-            wgpu::PresentMode::AutoVsync
+            wgpu::PresentMode::AutoNoVsync
         );
     }
 }

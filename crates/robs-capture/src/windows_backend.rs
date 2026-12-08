@@ -1739,10 +1739,10 @@ impl CursorBlitter {
 enum DxgiGrabResult {
     /// A fresh desktop frame was acquired and copied into `BGRA8`.
     Frame(u32, u32, Vec<u8>),
-    /// Only the hardware mouse pointer moved (no desktop pixel regions changed).
-    MouseOnly,
-    /// No new flip arrived within `timeout_ms` (or duplication was lost).
-    NoChange,
+    /// Only the hardware mouse pointer moved (returns caller's recycled buffer intact).
+    MouseOnly(Vec<u8>),
+    /// No new flip arrived within `timeout_ms` (returns caller's recycled buffer intact).
+    NoChange(Vec<u8>),
 }
 
 /// Hardware DXGI Desktop Duplication session bound directly to the GPU adapter owning
@@ -1955,7 +1955,7 @@ impl DxgiOutputDuplicator {
             if err.code() != DXGI_ERROR_WAIT_TIMEOUT {
                 self.lost = true;
             }
-            return DxgiGrabResult::NoChange;
+            return DxgiGrabResult::NoChange(reuse);
         }
 
         let (final_w, final_h, read_slot) = {
@@ -1964,17 +1964,17 @@ impl DxgiOutputDuplicator {
             // Cursor-only / metadata-only ticks where no desktop pixels changed.
             if frame_info.LastPresentTime == 0 {
                 return if frame_info.LastMouseUpdateTime != 0 {
-                    DxgiGrabResult::MouseOnly
+                    DxgiGrabResult::MouseOnly(reuse)
                 } else {
-                    DxgiGrabResult::NoChange
+                    DxgiGrabResult::NoChange(reuse)
                 };
             }
 
             let Some(desktop_res) = desktop_res else {
-                return DxgiGrabResult::NoChange;
+                return DxgiGrabResult::NoChange(reuse);
             };
             let Ok(src_tex) = desktop_res.cast::<ID3D11Texture2D>() else {
-                return DxgiGrabResult::NoChange;
+                return DxgiGrabResult::NoChange(reuse);
             };
             let mut src_desc = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: `src_desc` is valid stack storage.
@@ -1986,12 +1986,12 @@ impl DxgiOutputDuplicator {
                 || crop_x >= src_desc.Width
                 || crop_y >= src_desc.Height
             {
-                return DxgiGrabResult::NoChange;
+                return DxgiGrabResult::NoChange(reuse);
             }
             let final_w = width.min(src_desc.Width - crop_x);
             let final_h = height.min(src_desc.Height - crop_y);
             if final_w == 0 || final_h == 0 {
-                return DxgiGrabResult::NoChange;
+                return DxgiGrabResult::NoChange(reuse);
             }
 
             if self.staging_tex[0].is_none()
@@ -2022,7 +2022,7 @@ impl DxgiOutputDuplicator {
                     .is_err()
                     {
                         self.lost = true;
-                        return DxgiGrabResult::NoChange;
+                        return DxgiGrabResult::NoChange(reuse);
                     }
                     *slot = new_staging;
                 }
@@ -2033,13 +2033,13 @@ impl DxgiOutputDuplicator {
 
             let cur_write = self.write_slot;
             let Some(staging_tex) = self.staging_tex[cur_write].as_ref() else {
-                return DxgiGrabResult::NoChange;
+                return DxgiGrabResult::NoChange(reuse);
             };
             let Ok(staging_res) = staging_tex.cast::<ID3D11Resource>() else {
-                return DxgiGrabResult::NoChange;
+                return DxgiGrabResult::NoChange(reuse);
             };
             let Ok(src_res) = src_tex.cast::<ID3D11Resource>() else {
-                return DxgiGrabResult::NoChange;
+                return DxgiGrabResult::NoChange(reuse);
             };
 
             if crop_x == 0
@@ -2091,7 +2091,7 @@ impl DxgiOutputDuplicator {
 
         match self.map_staging_slot(read_slot, final_w, final_h, reuse) {
             Some((fw, fh, data)) => DxgiGrabResult::Frame(fw, fh, data),
-            None => DxgiGrabResult::NoChange,
+            None => DxgiGrabResult::NoChange(Vec::new()),
         }
     }
 }
@@ -2099,6 +2099,10 @@ impl DxgiOutputDuplicator {
 // ---------------------------------------------------------------------------
 // Live Display Capture Session (300 Hz DXGI Desktop Duplication + GDI fallback)
 // ---------------------------------------------------------------------------
+
+/// Minimum interval between cursor-only DXGI staging re-reads (~333 Hz max) so 1000 Hz
+/// gaming mice never thrash CPU/memory bandwidth while staying above 144/165/240/300 Hz monitors.
+const MOUSE_ONLY_MIN_INTERVAL: Duration = Duration::from_millis(3);
 
 /// Live Windows monitor capture session backed by hardware DXGI Desktop Duplication
 /// (`IDXGIOutputDuplication` at full monitor refresh rate up to 240/300+ Hz) with automatic
@@ -2109,6 +2113,8 @@ pub struct WinGdiDisplaySession {
     dxgi_failed: bool,
     emitted_first_frame: bool,
     cursor_blitter: CursorBlitter,
+    last_mouse_only_emit: Instant,
+    spare_buf: Vec<u8>,
     screen_dc: OwnedScreenDc,
     surface: OwnedDibSurface,
     monitor_x: i32,
@@ -2149,6 +2155,8 @@ impl WinGdiDisplaySession {
             dxgi_failed,
             emitted_first_frame: false,
             cursor_blitter: CursorBlitter::new(),
+            last_mouse_only_emit: Instant::now() - MOUSE_ONLY_MIN_INTERVAL,
+            spare_buf: Vec::new(),
             screen_dc,
             surface,
             monitor_x: mon.x,
@@ -2187,6 +2195,9 @@ impl VideoCaptureSession for WinGdiDisplaySession {
         &mut self,
         mut reuse: Vec<u8>,
     ) -> CaptureResult<Option<CapturedVideoFrame>> {
+        if reuse.capacity() < self.spare_buf.capacity() {
+            reuse = std::mem::take(&mut self.spare_buf);
+        }
         let (width, height) = self.surface.dimensions();
 
         if self.dxgi.as_ref().is_some_and(DxgiOutputDuplicator::is_lost) {
@@ -2215,6 +2226,7 @@ impl VideoCaptureSession for WinGdiDisplaySession {
                         None
                     };
                     self.emitted_first_frame = true;
+                    self.last_mouse_only_emit = Instant::now();
                     self.status = CaptureStatus::Active;
                     let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
                     return Ok(Some(CapturedVideoFrame {
@@ -2228,9 +2240,18 @@ impl VideoCaptureSession for WinGdiDisplaySession {
                         cursor,
                     }));
                 }
-                DxgiGrabResult::MouseOnly => {
+                DxgiGrabResult::MouseOnly(reuse_back) => {
                     if self.capture_cursor {
-                        if let Some((fw, fh, mut data)) = dxgi.try_reread_last_bgra(Vec::new()) {
+                        if self.last_mouse_only_emit.elapsed() < MOUSE_ONLY_MIN_INTERVAL
+                            && self.emitted_first_frame
+                            && !dxgi.is_lost()
+                        {
+                            if reuse_back.capacity() > self.spare_buf.capacity() {
+                                self.spare_buf = reuse_back;
+                            }
+                            return Ok(None);
+                        }
+                        if let Some((fw, fh, mut data)) = dxgi.try_reread_last_bgra(reuse_back) {
                             let cursor = self.cursor_blitter.composite_into_bgra(
                                 &mut data,
                                 self.monitor_x,
@@ -2239,6 +2260,7 @@ impl VideoCaptureSession for WinGdiDisplaySession {
                                 fh,
                             );
                             self.emitted_first_frame = true;
+                            self.last_mouse_only_emit = Instant::now();
                             self.status = CaptureStatus::Active;
                             let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
                             return Ok(Some(CapturedVideoFrame {
@@ -2254,19 +2276,25 @@ impl VideoCaptureSession for WinGdiDisplaySession {
                         }
                         // Desktop has been static since open (no DXGI staging frame yet); fall
                         // through to GDI BitBlt once so cursor movement is visible immediately.
-                        reuse = Vec::new();
+                        reuse = std::mem::take(&mut self.spare_buf);
                     } else if self.emitted_first_frame && !dxgi.is_lost() {
+                        if reuse_back.capacity() > self.spare_buf.capacity() {
+                            self.spare_buf = reuse_back;
+                        }
                         return Ok(None);
                     } else {
-                        reuse = Vec::new();
+                        reuse = reuse_back;
                     }
                 }
-                DxgiGrabResult::NoChange => {
+                DxgiGrabResult::NoChange(reuse_back) => {
                     if self.emitted_first_frame && !dxgi.is_lost() {
                         // Even when desktop pixels are static and DXGI timed out, re-blit cursor
                         // if the user moved the pointer so Display Capture cursor motion is always live.
-                        if self.capture_cursor && self.cursor_blitter.cursor_changed() {
-                            if let Some((fw, fh, mut data)) = dxgi.try_reread_last_bgra(Vec::new()) {
+                        if self.capture_cursor
+                            && self.cursor_blitter.cursor_changed()
+                            && self.last_mouse_only_emit.elapsed() >= MOUSE_ONLY_MIN_INTERVAL
+                        {
+                            if let Some((fw, fh, mut data)) = dxgi.try_reread_last_bgra(reuse_back) {
                                 let cursor = self.cursor_blitter.composite_into_bgra(
                                     &mut data,
                                     self.monitor_x,
@@ -2274,6 +2302,7 @@ impl VideoCaptureSession for WinGdiDisplaySession {
                                     fw,
                                     fh,
                                 );
+                                self.last_mouse_only_emit = Instant::now();
                                 let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
                                 return Ok(Some(CapturedVideoFrame {
                                     timestamp_ns,
@@ -2287,12 +2316,15 @@ impl VideoCaptureSession for WinGdiDisplaySession {
                                 }));
                             }
                             // Static desktop with no DXGI staging frame yet: fall through to BitBlt.
-                            reuse = Vec::new();
+                            reuse = std::mem::take(&mut self.spare_buf);
                         } else {
+                            if reuse_back.capacity() > self.spare_buf.capacity() {
+                                self.spare_buf = reuse_back;
+                            }
                             return Ok(None);
                         }
                     } else {
-                        reuse = Vec::new();
+                        reuse = reuse_back;
                     }
                 }
             }
@@ -2872,6 +2904,7 @@ pub struct WinWindowSession {
     dxgi_failed_monitor: Option<HMONITOR>,
     using_dxgi_now: bool,
     cursor_blitter: CursorBlitter,
+    last_mouse_only_emit: Instant,
     wgc: Option<WgcWindowCapture>,
     wgc_failed_hwnd: Option<HWND>,
     surface: Option<OwnedDibSurface>,
@@ -2911,6 +2944,7 @@ impl WinWindowSession {
                 dxgi_failed_monitor: None,
                 using_dxgi_now: false,
                 cursor_blitter: CursorBlitter::new(),
+                last_mouse_only_emit: Instant::now() - MOUSE_ONLY_MIN_INTERVAL,
                 wgc: None,
                 wgc_failed_hwnd: None,
                 surface: None,
@@ -2955,6 +2989,7 @@ impl WinWindowSession {
             dxgi_failed_monitor: None,
             using_dxgi_now: false,
             cursor_blitter: CursorBlitter::new(),
+            last_mouse_only_emit: Instant::now() - MOUSE_ONLY_MIN_INTERVAL,
             wgc: None,
             wgc_failed_hwnd: None,
             surface: None,
@@ -3154,10 +3189,11 @@ impl VideoCaptureSession for WinWindowSession {
                                         cursor,
                                     }));
                                 }
-                                DxgiGrabResult::MouseOnly => {
+                                DxgiGrabResult::MouseOnly(reuse_back) => {
                                     if self.capture_cursor
+                                        && self.last_mouse_only_emit.elapsed() >= MOUSE_ONLY_MIN_INTERVAL
                                         && let Some((fw, fh, mut data)) =
-                                            dxgi.try_reread_last_bgra(Vec::new())
+                                            dxgi.try_reread_last_bgra(reuse_back)
                                     {
                                         let cursor = self.cursor_blitter.composite_into_bgra(
                                             &mut data,
@@ -3166,6 +3202,7 @@ impl VideoCaptureSession for WinWindowSession {
                                             fw,
                                             fh,
                                         );
+                                        self.last_mouse_only_emit = Instant::now();
                                         let timestamp_ns =
                                             self.start_instant.elapsed().as_nanos() as u64;
                                         return Ok(Some(CapturedVideoFrame {
@@ -3186,13 +3223,13 @@ impl VideoCaptureSession for WinWindowSession {
                                     self.using_dxgi_now = false;
                                     reuse = Vec::new();
                                 }
-                                DxgiGrabResult::NoChange => {
+                                DxgiGrabResult::NoChange(reuse_back) => {
                                     if !dxgi.is_lost() {
                                         return Ok(None);
                                     }
                                     self.dxgi = None;
                                     self.using_dxgi_now = false;
-                                    reuse = Vec::new();
+                                    reuse = reuse_back;
                                 }
                             }
                         }

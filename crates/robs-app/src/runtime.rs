@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -91,8 +91,9 @@ struct AsyncVideoCapture {
 }
 
 impl AsyncVideoCapture {
-    /// Spawns a high-priority background thread (`"robs-capture-worker"`) owning `session`.
-    fn new(mut session: Box<dyn VideoCaptureSession>) -> Self {
+    /// Spawns a background thread (`"robs-capture-worker"`) owning `session`, paced cleanly to
+    /// `target_period_ns` so capture never wastes 300 Hz GPU/PCIe bandwidth on a 60/165 FPS canvas.
+    fn new(mut session: Box<dyn VideoCaptureSession>, target_period_ns: Arc<AtomicU64>) -> Self {
         let latest_frame = Arc::new(Mutex::new(None));
         let recycle_buf = Arc::new(Mutex::new(None));
         let active = Arc::new((Mutex::new(false), Condvar::new()));
@@ -101,24 +102,13 @@ impl AsyncVideoCapture {
         let latest_clone = Arc::clone(&latest_frame);
         let recycle_clone = Arc::clone(&recycle_buf);
         let active_clone = Arc::clone(&active);
+        let period_clone = target_period_ns;
         let stop_clone = Arc::clone(&stop);
 
         let worker = thread::Builder::new()
             .name("robs-capture-worker".to_owned())
             .spawn(move || {
-                #[cfg(target_os = "windows")]
-                {
-                    #[link(name = "kernel32")]
-                    unsafe extern "system" {
-                        fn GetCurrentThread() -> *mut std::ffi::c_void;
-                        fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
-                    }
-                    // Elevate capture worker (`THREAD_PRIORITY_ABOVE_NORMAL = 1`) so heavy games
-                    // cannot starve WGC frame delivery.
-                    unsafe {
-                        let _ = SetThreadPriority(GetCurrentThread(), 1);
-                    }
-                }
+                let mut last_grab = Instant::now() - Duration::from_secs(1);
 
                 while !stop_clone.load(Ordering::SeqCst) {
                     {
@@ -131,10 +121,26 @@ impl AsyncVideoCapture {
                         break;
                     }
 
+                    // Pace captures to the user's configured canvas FPS (with 15% headroom) so a
+                    // 300+ FPS game on a 60/165/240 FPS profile never wastes GPU/PCIe copies.
+                    let period_ns = period_clone.load(Ordering::Relaxed).clamp(2_000_000, 250_000_000);
+                    let min_gap = Duration::from_nanos((period_ns * 85) / 100);
+                    let elapsed = last_grab.elapsed();
+                    if elapsed < min_gap {
+                        let rem = (min_gap - elapsed).min(Duration::from_millis(8));
+                        if rem >= Duration::from_millis(1) {
+                            thread::sleep(rem);
+                            if stop_clone.load(Ordering::SeqCst) {
+                                break;
+                            }
+                        }
+                    }
+
                     let mut got_frame = false;
                     let reuse = recycle_clone.lock().take().unwrap_or_default();
                     match session.try_next_frame_with_buf(reuse) {
                         Ok(Some(captured)) if captured.width > 0 && captured.height > 0 => {
+                            last_grab = Instant::now();
                             let (width, height) = (captured.width, captured.height);
                             let expected = (width as usize)
                                 .saturating_mul(height as usize)
@@ -417,6 +423,8 @@ pub struct StudioRuntime {
     pub auto_migrated_report: Option<MigrationReport>,
 
     capture_backend: Box<dyn CaptureBackend>,
+    capture_target_period_ns: Arc<AtomicU64>,
+    preview_hidden: bool,
     video_captures: HashMap<SourceId, AsyncVideoCapture>,
     video_capture_gen: HashMap<SourceId, u64>,
     video_capture_attempted: HashSet<SourceId>,
@@ -548,6 +556,8 @@ impl StudioRuntime {
             replay_buffer_bytes: 0,
             auto_migrated_report: None,
             capture_backend: default_platform_backend(),
+            capture_target_period_ns: Arc::new(AtomicU64::new(16_666_667)),
+            preview_hidden: false,
             video_captures: HashMap::new(),
             video_capture_gen: HashMap::new(),
             video_capture_attempted: HashSet::new(),
@@ -657,6 +667,13 @@ impl StudioRuntime {
         }
     }
 
+    /// Informs the runtime whether the Studio preview window is currently minimized or
+    /// completely occluded behind a fullscreen/maximized foreground game so idle capture and
+    /// GPU compositing drop to ~0% overhead without impacting active recordings or streams.
+    pub fn set_preview_hidden(&mut self, hidden: bool) {
+        self.preview_hidden = hidden;
+    }
+
     /// Advances all sources, capture sessions, transitions, GPU compositing, audio mixing,
     /// recording/replay encoding, and telemetry metrics for one frame of length `dt_sec`.
     pub fn tick_and_render(
@@ -680,17 +697,29 @@ impl StudioRuntime {
             self.sync_compositor_dimensions(render_state);
         }
 
-        // 1. Collect sources referenced by visible items in the active Program scene,
-        //    Preview scene (when Studio Mode is enabled), and active Transition scenes,
-        //    plus the exact OBS 32 active audio source set (global audio channels +
-        //    visible sources in active Program/Transition scenes).
-        let (active_video_sources, active_audio_sources) = {
+        // 1. Collect active video/audio sources and check whether any output (recording,
+        //    streaming, replay buffer, virtual cam) needs active compositing even while hidden.
+        let (
+            active_video_sources,
+            active_audio_sources,
+            any_output_active,
+            profile_frame_interval_ns,
+        ) = {
             let eng = self.engine.read();
+            let any_out = (eng.recording && !eng.recording_paused)
+                || eng.streaming
+                || eng.replay_buffer_active
+                || eng.virtual_cam_active;
             (
                 collect_active_video_sources(&eng),
                 collect_active_audio_sources(&eng),
+                any_out,
+                eng.profile.video.frame_interval_ns(),
             )
         };
+        let capture_needed = any_output_active || !self.preview_hidden;
+        self.capture_target_period_ns
+            .store(profile_frame_interval_ns.max(2_000_000), Ordering::Relaxed);
 
         // 2. Sync showing lifecycle and tick built-in SourceRuntimes: always notify
         //    `set_showing` on visibility transitions, always tick & drain audio sources
@@ -783,7 +812,7 @@ impl StudioRuntime {
         }
 
         for (&id, capture) in &self.video_captures {
-            let is_active = active_video_sources.contains(&id);
+            let is_active = capture_needed && active_video_sources.contains(&id);
             capture.set_active(is_active);
             if !is_active {
                 continue;
@@ -863,14 +892,18 @@ impl StudioRuntime {
             )
         };
 
-        // 6. Render GPU compositor frame (Preview, Program, and scaled Output when active).
+        // 6. Render GPU compositor frame (skip entirely when minimized/occluded & idle so
+        //    foreground games like Minecraft suffer 0% GPU/CPU overhead).
         let needs_output_pipeline =
             (recording_active && !recording_paused) || streaming_active || replay_active;
-        if let Some(compositor) = &mut self.compositor {
-            let eng = self.engine.read();
-            if let Err(err) = compositor.render_frame(&eng, self.elapsed_sec, needs_output_pipeline)
-            {
-                warn!(error = %err, "GPU compositor render_frame failed");
+        if capture_needed {
+            if let Some(compositor) = &mut self.compositor {
+                let eng = self.engine.read();
+                if let Err(err) =
+                    compositor.render_frame(&eng, self.elapsed_sec, needs_output_pipeline)
+                {
+                    warn!(error = %err, "GPU compositor render_frame failed");
+                }
             }
         }
 
@@ -3805,8 +3838,13 @@ impl StudioRuntime {
                 };
                 match self.capture_backend.open_display(cfg) {
                     Ok(session) => {
-                        self.video_captures
-                            .insert(id, AsyncVideoCapture::new(session));
+                        self.video_captures.insert(
+                            id,
+                            AsyncVideoCapture::new(
+                                session,
+                                Arc::clone(&self.capture_target_period_ns),
+                            ),
+                        );
                     }
                     Err(err) => {
                         warn!(?id, error = %err, "failed to open display capture session");
@@ -3837,8 +3875,13 @@ impl StudioRuntime {
                 };
                 match self.capture_backend.open_window(cfg) {
                     Ok(session) => {
-                        self.video_captures
-                            .insert(id, AsyncVideoCapture::new(session));
+                        self.video_captures.insert(
+                            id,
+                            AsyncVideoCapture::new(
+                                session,
+                                Arc::clone(&self.capture_target_period_ns),
+                            ),
+                        );
                     }
                     Err(err) => {
                         warn!(?id, error = %err, "failed to open window capture session");
@@ -3874,8 +3917,13 @@ impl StudioRuntime {
                 };
                 match self.capture_backend.open_window(cfg) {
                     Ok(session) => {
-                        self.video_captures
-                            .insert(id, AsyncVideoCapture::new(session));
+                        self.video_captures.insert(
+                            id,
+                            AsyncVideoCapture::new(
+                                session,
+                                Arc::clone(&self.capture_target_period_ns),
+                            ),
+                        );
                     }
                     Err(err) => {
                         warn!(?id, error = %err, "failed to open game capture session");
@@ -3939,8 +3987,13 @@ impl StudioRuntime {
                 };
                 match self.capture_backend.open_camera(cfg) {
                     Ok(session) => {
-                        self.video_captures
-                            .insert(id, AsyncVideoCapture::new(session));
+                        self.video_captures.insert(
+                            id,
+                            AsyncVideoCapture::new(
+                                session,
+                                Arc::clone(&self.capture_target_period_ns),
+                            ),
+                        );
                     }
                     Err(err) => {
                         warn!(?id, error = %err, "failed to open camera capture session");
@@ -5889,10 +5942,13 @@ mod tests {
 
         let polls = Arc::new(AtomicUsize::new(0));
         let produce = Arc::new(AtomicBool::new(true));
-        let capture = AsyncVideoCapture::new(Box::new(MockCaptureSession {
-            polls: Arc::clone(&polls),
-            produce: Arc::clone(&produce),
-        }));
+        let capture = AsyncVideoCapture::new(
+            Box::new(MockCaptureSession {
+                polls: Arc::clone(&polls),
+                produce: Arc::clone(&produce),
+            }),
+            Arc::new(AtomicU64::new(2_000_000)),
+        );
         capture.set_active(true);
 
         // Wait briefly for the background worker to produce and convert a frame.
@@ -5982,9 +6038,12 @@ mod tests {
 
         // 1. Newly spawned worker must start parked (0 polls) and drop instantaneously.
         let never_active_polls = Arc::new(AtomicUsize::new(0));
-        let parked_capture = AsyncVideoCapture::new(Box::new(ParkedCheckSession {
-            polls: Arc::clone(&never_active_polls),
-        }));
+        let parked_capture = AsyncVideoCapture::new(
+            Box::new(ParkedCheckSession {
+                polls: Arc::clone(&never_active_polls),
+            }),
+            Arc::new(AtomicU64::new(2_000_000)),
+        );
         thread::sleep(Duration::from_millis(60));
         assert_eq!(
             never_active_polls.load(Ordering::SeqCst),
@@ -6004,9 +6063,12 @@ mod tests {
 
         // 2. Activating resumes polling immediately; deactivating re-parks cleanly.
         let polls = Arc::new(AtomicUsize::new(0));
-        let capture = AsyncVideoCapture::new(Box::new(ParkedCheckSession {
-            polls: Arc::clone(&polls),
-        }));
+        let capture = AsyncVideoCapture::new(
+            Box::new(ParkedCheckSession {
+                polls: Arc::clone(&polls),
+            }),
+            Arc::new(AtomicU64::new(2_000_000)),
+        );
         thread::sleep(Duration::from_millis(50));
         assert_eq!(polls.load(Ordering::SeqCst), 0);
 
@@ -6125,9 +6187,12 @@ mod tests {
         let mock_polls = Arc::new(AtomicUsize::new(0));
         rt2.video_captures.insert(
             disp_id,
-            AsyncVideoCapture::new(Box::new(SceneMockCapture {
-                polls: Arc::clone(&mock_polls),
-            })),
+            AsyncVideoCapture::new(
+                Box::new(SceneMockCapture {
+                    polls: Arc::clone(&mock_polls),
+                }),
+                Arc::clone(&rt2.capture_target_period_ns),
+            ),
         );
 
         // While Scene 1 is active, Scene 2's capture stays parked (0 polls).

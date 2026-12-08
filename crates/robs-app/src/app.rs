@@ -7,7 +7,7 @@
 //! dialogs, bottom telemetry status bar, and clean RAII shutdown.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -55,18 +55,23 @@ const MIN_WAKEUP_PERIOD_NS: u64 = 2_083_333;
 /// Maximum wakeup period in nanoseconds enforced on the background video thread (`1.0 FPS`).
 const MAX_WAKEUP_PERIOD_NS: u64 = 1_000_000_000;
 
-/// UI repaint cadence when ROBS Studio has focus (up to 240+ Hz, paced cleanly by swapchain VSync).
-const UI_FOCUSED_REPAINT_INTERVAL: Duration = Duration::from_millis(4);
+/// Ceiling interval for high-refresh preview repaints (~333 Hz max) when canvas FPS > 300.
+const UI_MAX_PREVIEW_REPAINT_INTERVAL: Duration = Duration::from_millis(3);
 
-/// UI repaint cadence when ROBS is unfocused but visible and idle (smooth 60 FPS preview).
-const UI_UNFOCUSED_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
+/// UI repaint cadence when ROBS is unfocused, visible on another monitor, and actively recording
+/// (smooth 60 FPS preview without competing with foreground games or 240/360 FPS recording).
+const UI_UNFOCUSED_RECORDING_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 
-/// UI repaint cadence when ROBS is unfocused AND actively recording (30 FPS preview on 2nd
-/// monitor halves UI/runtime mutex contention so 240/360 FPS recording never drops a tick).
-const UI_UNFOCUSED_RECORDING_REPAINT_INTERVAL: Duration = Duration::from_millis(33);
+/// UI repaint cadence when ROBS is minimized or completely occluded behind a fullscreen/maximized
+/// foreground game (2 Hz — restores Windows Independent Flip / MPO and near-0% GPU/CPU overhead).
+const UI_HIDDEN_REPAINT_INTERVAL: Duration = Duration::from_millis(500);
 
-/// UI repaint cadence when ROBS is minimized to taskbar/tray (near-0% GPU/CPU overhead).
-const UI_MINIMIZED_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
+/// Video-thread tick cadence when ROBS is completely hidden/minimized AND idle (no active
+/// recording, streaming, replay buffer, or virtual cam) so games suffer zero FPS loss.
+const IDLE_HIDDEN_VIDEO_PERIOD: Duration = Duration::from_millis(250);
+
+/// Interval between lightweight Win32 occlusion probes (~4 Hz, ~2 µs each).
+const OCCLUSION_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Background global hotkey poll interval when ROBS is unfocused or minimized (`~60 Hz`).
 const BACKGROUND_HOTKEY_POLL_INTERVAL: Duration = Duration::from_millis(16);
@@ -217,8 +222,94 @@ mod win_timer {
         pub fn SetThreadPriority(h_thread: Handle, n_priority: i32) -> i32;
     }
 
-    /// `THREAD_PRIORITY_ABOVE_NORMAL` (`1`) so the video/compositor thread never starves under game load.
+    /// `THREAD_PRIORITY_NORMAL` (`0`) when idle so ROBS never preempts foreground games.
+    pub const THREAD_PRIORITY_NORMAL: i32 = 0;
+
+    /// `THREAD_PRIORITY_ABOVE_NORMAL` (`1`) only while actively recording or streaming.
     pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+
+    /// Win32 `RECT` for occlusion checks.
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub struct Rect {
+        pub left: i32,
+        pub top: i32,
+        pub right: i32,
+        pub bottom: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn GetForegroundWindow() -> Handle;
+        pub fn GetWindowRect(hwnd: Handle, lp_rect: *mut Rect) -> i32;
+        pub fn IsWindow(hwnd: Handle) -> i32;
+        pub fn IsWindowVisible(hwnd: Handle) -> i32;
+        pub fn IsIconic(hwnd: Handle) -> i32;
+        pub fn GetWindowThreadProcessId(hwnd: Handle, lpdw_process_id: *mut u32) -> u32;
+    }
+
+    /// Captures ROBS's main window handle when focused so background occlusion checks can tell
+    /// whether a fullscreen or maximized game on the same monitor completely covers ROBS.
+    pub fn current_foreground_if_owned() -> isize {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return 0;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut pid);
+            if pid == std::process::id() {
+                fg as isize
+            } else {
+                0
+            }
+        }
+    }
+
+    /// Returns `true` when `robs_hwnd_raw` is completely covered by a foreground window from
+    /// another process (e.g. fullscreen/maximized game on the same monitor).
+    ///
+    /// Returns `false` whenever ROBS is on a second monitor or visible side-by-side so live
+    /// previews remain smooth whenever the user can actually see the ROBS window.
+    pub fn is_window_occluded_by_foreground(robs_hwnd_raw: isize) -> bool {
+        if robs_hwnd_raw == 0 {
+            return false;
+        }
+        unsafe {
+            let robs_hwnd = robs_hwnd_raw as Handle;
+            if IsWindow(robs_hwnd) == 0 || IsWindowVisible(robs_hwnd) == 0 {
+                return true;
+            }
+            if IsIconic(robs_hwnd) != 0 {
+                return true;
+            }
+            let fg = GetForegroundWindow();
+            if fg.is_null() || fg == robs_hwnd {
+                return false;
+            }
+            let mut fg_pid: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut fg_pid);
+            if fg_pid == 0 || fg_pid == std::process::id() {
+                return false;
+            }
+            if IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
+                return false;
+            }
+            let mut fg_rect = Rect::default();
+            let mut robs_rect = Rect::default();
+            if GetWindowRect(fg, &mut fg_rect) == 0 || GetWindowRect(robs_hwnd, &mut robs_rect) == 0 {
+                return false;
+            }
+            if fg_rect.right <= fg_rect.left || fg_rect.bottom <= fg_rect.top {
+                return false;
+            }
+            const TOL: i32 = 12;
+            fg_rect.left <= robs_rect.left + TOL
+                && fg_rect.top <= robs_rect.top + TOL
+                && fg_rect.right >= robs_rect.right - TOL
+                && fg_rect.bottom >= robs_rect.bottom - TOL
+        }
+    }
 }
 
 /// Thread-safe wrapper around a Win32 kernel `HANDLE`.
@@ -345,6 +436,7 @@ impl FrameWakeupThread {
             None,
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicIsize::new(0)),
         )
     }
 
@@ -358,6 +450,7 @@ impl FrameWakeupThread {
         hotkeys: Arc<Mutex<HotkeyDispatcher>>,
         ui_focused: Arc<AtomicBool>,
         ui_minimized: Arc<AtomicBool>,
+        robs_hwnd: Arc<AtomicIsize>,
     ) -> Self {
         Self::spawn_internal(
             ctx,
@@ -366,6 +459,7 @@ impl FrameWakeupThread {
             Some(hotkeys),
             ui_focused,
             ui_minimized,
+            robs_hwnd,
         )
     }
 
@@ -377,6 +471,7 @@ impl FrameWakeupThread {
         hotkeys: Option<Arc<Mutex<HotkeyDispatcher>>>,
         ui_focused: Arc<AtomicBool>,
         ui_minimized: Arc<AtomicBool>,
+        robs_hwnd: Arc<AtomicIsize>,
     ) -> Self {
         let epoch = Instant::now();
         let target_period_ns = Arc::new(AtomicU64::new(clamp_wakeup_period_ns(initial_period)));
@@ -404,12 +499,7 @@ impl FrameWakeupThread {
             .name("robs-video-thread".to_owned())
             .spawn(move || {
                 #[cfg(target_os = "windows")]
-                unsafe {
-                    // Elevate video/compositor thread priority above normal so foreground games
-                    // cannot starve compositing, audio mixing, or hardware MP4 encoding.
-                    let cur = win_timer::GetCurrentThread();
-                    let _ = win_timer::SetThreadPriority(cur, win_timer::THREAD_PRIORITY_ABOVE_NORMAL);
-                }
+                let mut elevated_priority = false;
 
                 #[cfg(target_os = "windows")]
                 let _timer_guard = {
@@ -441,13 +531,22 @@ impl FrameWakeupThread {
                 let mut last_tick = epoch;
                 let mut last_ui_repaint = epoch;
                 let mut last_bg_hotkey_poll = epoch;
+                let mut last_occlusion_check = epoch;
+                let mut ui_occluded = false;
+                let mut output_active_last = false;
                 let mut last_published_ns: u64 = 0;
 
                 while !stop_clone.load(Ordering::Acquire) {
-                    let period_ns = period_clone
-                        .load(Ordering::Relaxed)
-                        .clamp(MIN_WAKEUP_PERIOD_NS, MAX_WAKEUP_PERIOD_NS);
-                    let period = Duration::from_nanos(period_ns);
+                    let hidden_and_idle =
+                        (ui_minimized.load(Ordering::Relaxed) || ui_occluded) && !output_active_last;
+                    let period = if hidden_and_idle && runtime.is_some() {
+                        IDLE_HIDDEN_VIDEO_PERIOD
+                    } else {
+                        let period_ns = period_clone
+                            .load(Ordering::Relaxed)
+                            .clamp(MIN_WAKEUP_PERIOD_NS, MAX_WAKEUP_PERIOD_NS);
+                        Duration::from_nanos(period_ns)
+                    };
 
                     // Drift-free phase-locked accumulator.
                     next_wake += period;
@@ -492,27 +591,68 @@ impl FrameWakeupThread {
 
                     let tick_now = Instant::now();
                     if let Some(ref rt_arc) = runtime {
+                        let is_focused = ui_focused.load(Ordering::Relaxed);
+                        if is_focused {
+                            ui_occluded = false;
+                        } else if tick_now.saturating_duration_since(last_occlusion_check)
+                            >= OCCLUSION_CHECK_INTERVAL
+                        {
+                            last_occlusion_check = tick_now;
+                            #[cfg(target_os = "windows")]
+                            {
+                                ui_occluded = win_timer::is_window_occluded_by_foreground(
+                                    robs_hwnd.load(Ordering::Relaxed),
+                                );
+                            }
+                        }
+                        let is_hidden = ui_minimized.load(Ordering::Relaxed) || ui_occluded;
+
                         let dt_sec = clamp_dt_sec(
                             tick_now.saturating_duration_since(last_tick).as_secs_f32(),
                         );
                         last_tick = tick_now;
                         let mut is_recording_now = false;
+                        let mut desired_fps_now = 60.0_f64;
                         if let Some(mut rt) = rt_arc.try_lock_for(Duration::from_millis(12)) {
                             // Keep video thread target FPS synchronized with profile even while unfocused/minimized.
-                            let (desired_fps, rec_active) = {
+                            let (desired_fps, rec_active, any_output) = {
                                 let eng = rt.engine.read();
-                                (eng.profile.video.fps(), eng.recording && !eng.recording_paused)
+                                let rec = eng.recording && !eng.recording_paused;
+                                let out = rec
+                                    || eng.streaming
+                                    || eng.replay_buffer_active
+                                    || eng.virtual_cam_active;
+                                (eng.profile.video.fps(), rec, out)
                             };
+                            desired_fps_now = desired_fps;
                             is_recording_now = rec_active;
+                            output_active_last = any_output;
                             let desired_period = FramePacer::target_period(desired_fps);
                             period_clone.store(
                                 clamp_wakeup_period_ns(desired_period),
                                 Ordering::Relaxed,
                             );
 
+                            // Only elevate thread priority while actually recording/streaming so
+                            // idle ROBS never preempts foreground games (like Minecraft).
+                            #[cfg(target_os = "windows")]
+                            if any_output != elevated_priority {
+                                elevated_priority = any_output;
+                                unsafe {
+                                    let cur = win_timer::GetCurrentThread();
+                                    let prio = if elevated_priority {
+                                        win_timer::THREAD_PRIORITY_ABOVE_NORMAL
+                                    } else {
+                                        win_timer::THREAD_PRIORITY_NORMAL
+                                    };
+                                    let _ = win_timer::SetThreadPriority(cur, prio);
+                                }
+                            }
+
+                            rt.set_preview_hidden(is_hidden);
                             rt.tick_and_render(dt_sec, None);
 
-                            if !ui_focused.load(Ordering::Relaxed)
+                            if !is_focused
                                 && tick_now.saturating_duration_since(last_bg_hotkey_poll)
                                     >= BACKGROUND_HOTKEY_POLL_INTERVAL
                             {
@@ -525,20 +665,24 @@ impl FrameWakeupThread {
                             }
                         }
 
-                        // Decouple egui UI repaint cadence from video/recording FPS:
-                        // full monitor VSync when focused, 60 Hz when unfocused & idle,
-                        // 30 Hz when unfocused & actively recording (halves mutex contention),
-                        // and lean 4 Hz when minimized so games keep max headroom.
-                        let ui_interval = if ui_minimized.load(Ordering::Relaxed) {
-                            UI_MINIMIZED_REPAINT_INTERVAL
-                        } else if ui_focused.load(Ordering::Relaxed) {
-                            UI_FOCUSED_REPAINT_INTERVAL
-                        } else if is_recording_now {
-                            UI_UNFOCUSED_RECORDING_REPAINT_INTERVAL
+                        // Sync live preview repaint cadence cleanly:
+                        // - Minimized or occluded behind a fullscreen/maximized game: 2 Hz
+                        //   (restores Windows Independent Flip / MPO and near-0% GPU overhead).
+                        // - Visible & (focused or idle): repaint every composited frame (<= 300 Hz,
+                        //   clamped to ~333 Hz if canvas FPS > 300) so mouse/game motion matches native Hz.
+                        // - Unfocused, visible on 2nd monitor & actively recording: smooth 60 Hz preview.
+                        let should_repaint = if is_hidden {
+                            tick_now.saturating_duration_since(last_ui_repaint)
+                                >= UI_HIDDEN_REPAINT_INTERVAL
+                        } else if is_focused || !is_recording_now {
+                            desired_fps_now <= 300.0
+                                || tick_now.saturating_duration_since(last_ui_repaint)
+                                    >= UI_MAX_PREVIEW_REPAINT_INTERVAL
                         } else {
-                            UI_UNFOCUSED_REPAINT_INTERVAL
+                            tick_now.saturating_duration_since(last_ui_repaint)
+                                >= UI_UNFOCUSED_RECORDING_REPAINT_INTERVAL
                         };
-                        if tick_now.saturating_duration_since(last_ui_repaint) >= ui_interval {
+                        if should_repaint {
                             last_ui_repaint = tick_now;
                             ctx.request_repaint();
                         }
@@ -768,8 +912,10 @@ pub struct RobsApp {
     hotkey_dispatcher: Arc<Mutex<HotkeyDispatcher>>,
     /// Tracks whether the ROBS Studio window currently has OS focus (controls UI repaint cadence).
     ui_focused: Arc<AtomicBool>,
-    /// Tracks whether the ROBS Studio window is currently minimized (throttles UI repaints to 4 Hz).
+    /// Tracks whether the ROBS Studio window is currently minimized (throttles UI repaints).
     ui_minimized: Arc<AtomicBool>,
+    /// Cached native Win32 HWND of ROBS Studio for occlusion detection behind fullscreen games.
+    robs_hwnd: Arc<AtomicIsize>,
     /// Timestamp of the previous fallback runtime frame tick (only used if video thread unavailable).
     last_frame: Instant,
     /// Non-blocking FPS pacer enforcing the configured `profile.video.fps()` ceiling.
@@ -875,6 +1021,7 @@ impl RobsApp {
         let hotkey_dispatcher = Arc::new(Mutex::new(HotkeyDispatcher::new()));
         let ui_focused = Arc::new(AtomicBool::new(true));
         let ui_minimized = Arc::new(AtomicBool::new(false));
+        let robs_hwnd = Arc::new(AtomicIsize::new(0));
         let wakeup_thread = FrameWakeupThread::spawn_video_loop(
             cc.egui_ctx.clone(),
             initial_target_period,
@@ -882,6 +1029,7 @@ impl RobsApp {
             Arc::clone(&hotkey_dispatcher),
             Arc::clone(&ui_focused),
             Arc::clone(&ui_minimized),
+            Arc::clone(&robs_hwnd),
         );
 
         Self {
@@ -890,6 +1038,7 @@ impl RobsApp {
             hotkey_dispatcher,
             ui_focused,
             ui_minimized,
+            robs_hwnd,
             last_frame: Instant::now(),
             frame_pacer: FramePacer::new(),
             wakeup_thread,
@@ -1076,6 +1225,13 @@ impl eframe::App for RobsApp {
         });
         self.ui_focused.store(focused, Ordering::Relaxed);
         self.ui_minimized.store(minimized, Ordering::Relaxed);
+        #[cfg(target_os = "windows")]
+        if focused {
+            let hwnd = win_timer::current_foreground_if_owned();
+            if hwnd != 0 {
+                self.robs_hwnd.store(hwnd, Ordering::Relaxed);
+            }
+        }
 
         let mut runtime = self.runtime.lock();
 
@@ -1461,7 +1617,17 @@ fn render_dock_card(
     };
 
     let painter = parent_ui.painter();
-    painter.rect_filled(card_rect, rounding, palette.bg_base);
+    // In OBS Grey/Classic themes where `bg_window` is lighter than recessed list `bg_base`,
+    // Transitions and Controls dock bodies match `bg_window` while Scenes/Sources/Mixer stay dark `bg_base`.
+    let classic_panel_fill = palette.is_dark
+        && palette.bg_window.r() > palette.bg_base.r()
+        && matches!(kind, DockKind::Transitions | DockKind::Controls | DockKind::Stats);
+    let card_body_fill = if classic_panel_fill {
+        palette.bg_window
+    } else {
+        palette.bg_base
+    };
+    painter.rect_filled(card_rect, rounding, card_body_fill);
 
     let header_bottom = (card_rect.min.y + DOCK_HEADER_HEIGHT).min(card_rect.max.y);
     let header_rect = Rect::from_min_max(card_rect.min, Pos2::new(card_rect.max.x, header_bottom));

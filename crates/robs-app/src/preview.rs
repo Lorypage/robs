@@ -493,7 +493,7 @@ fn render_disabled_preview_overlay(
 
     let pal = active_palette(ui.ctx());
     let painter = ui.painter().with_clip_rect(viewport_rect);
-    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, pal.bg_window);
+    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, pal.bg_preview);
 
     let bg_resp = ui.interact(
         viewport_rect,
@@ -949,7 +949,7 @@ fn render_readonly_program_canvas(
 
     let pal = active_palette(ui.ctx());
     let painter = ui.painter().with_clip_rect(viewport_rect);
-    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, pal.bg_window);
+    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, pal.bg_preview);
     draw_canvas_surface(&painter, &eng, program_scene_id, &vp, tex_id);
 
     if eng.global.ui.show_safe_areas {
@@ -1123,7 +1123,7 @@ pub fn render_interactive_canvas(
     let pal = active_palette(ui.ctx());
     let acc_override = preview_accessibility_override(ui.ctx());
     let painter = ui.painter().with_clip_rect(viewport_rect);
-    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, pal.bg_window);
+    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, pal.bg_preview);
     let overlay_colors = {
         let eng = runtime.engine.read();
         let active_acc = acc_override
@@ -2641,7 +2641,7 @@ pub fn render_context_bar(
 
     let pal = active_palette(ui.ctx());
     let frame_resp = egui::Frame::new()
-        .fill(pal.bg_base)
+        .fill(pal.bg_window)
         .inner_margin(egui::Margin::symmetric(6, 4))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
