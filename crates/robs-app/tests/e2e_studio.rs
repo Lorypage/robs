@@ -412,6 +412,7 @@ fn e2e_legacy_obs_migrate_compose_audio_and_mp4_record() {
         import_profiles: true,
         import_collections: true,
         overwrite_existing: false,
+        import_secrets: true,
     })
     .expect("ObsMigrator::migrate succeeds");
 

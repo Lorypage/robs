@@ -671,6 +671,7 @@ where
                     import_profiles: true,
                     import_collections: true,
                     overwrite_existing: opts.overwrite_obs_migration,
+                    import_secrets: false,
                 };
                 match ObsMigrator::migrate(&mig_opts) {
                     Ok(mig_report) => {

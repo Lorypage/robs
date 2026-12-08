@@ -1370,7 +1370,9 @@ fn render_tools_menu(
                         .mcp_addr
                         .as_deref()
                         .unwrap_or("127.0.0.1:4456");
-                    ui_state.set_status(format!("MCP server listening on http://{addr}/mcp"));
+                    ui_state.set_status(format!(
+                        "MCP server listening on http://{addr}/mcp (Bearer token required — copy via Tools menu)"
+                    ));
                 }
                 Ok(false) => {
                     ui_state.set_status("MCP server stopped");
@@ -1380,6 +1382,15 @@ fn render_tools_menu(
                 }
             }
             ui.close();
+        }
+        if runtime.mcp_running {
+            if let Some(token) = runtime.mcp_token.clone() {
+                if ui.button("Copy MCP Bearer Token").clicked() {
+                    ui.ctx().copy_text(token);
+                    ui_state.set_status("MCP Bearer token copied to clipboard");
+                    ui.close();
+                }
+            }
         }
 
         ui.separator();

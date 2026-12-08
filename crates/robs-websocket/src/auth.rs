@@ -58,7 +58,7 @@ pub fn verify_auth_response(password: &str, salt: &str, challenge: &str, provide
 
 /// Compares two byte slices without short-circuiting on the first differing byte.
 #[inline]
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

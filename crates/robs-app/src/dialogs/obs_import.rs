@@ -26,6 +26,7 @@ use crate::theme::{GREEN, PRIMARY, PRIMARY_LIGHTER, RED, TEXT_MUTED, YELLOW};
 #[derive(Clone, Debug, Default)]
 struct ObsImportScanState {
     initialized: bool,
+    import_secrets: bool,
     installation: Option<ObsInstallation>,
     inspect_error: Option<String>,
     migrate_error: Option<String>,
@@ -217,6 +218,11 @@ pub fn render_obs_import_dialog(
                                         );
                                     }
                                 });
+                                ui.add_space(4.0);
+                                ui.checkbox(
+                                    &mut scan.import_secrets,
+                                    "Also import stream keys & WebSocket credentials (off by default for security)",
+                                );
                             });
 
                             ui.add_space(8.0);
@@ -323,7 +329,7 @@ pub fn render_obs_import_dialog(
 
     if run_migration {
         let obs_path = PathBuf::from(ui_state.obs_import_custom_path.trim());
-        match runtime.run_obs_migration(&obs_path) {
+        match runtime.run_obs_migration_with_secrets(&obs_path, scan.import_secrets) {
             Ok(report) => {
                 let summary = format!(
                     "Migrated {} profile(s) and {} scene collection(s) from OBS Studio",

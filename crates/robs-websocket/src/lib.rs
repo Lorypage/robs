@@ -18,7 +18,7 @@ pub use crate::auth::{compute_auth_response, generate_salt_and_challenge, verify
 pub use crate::handler::{AVAILABLE_REQUESTS, dispatch_batch, dispatch_request};
 pub use crate::mcp::{
     DEFAULT_MCP_PORT, MCP_PROTOCOL_VERSION, McpRuntimeCommand, McpServerConfig, McpServerHandle,
-    handle_mcp_jsonrpc, run_mcp_stdio_bridge, start_mcp_server,
+    generate_mcp_auth_token, handle_mcp_jsonrpc, run_mcp_stdio_bridge, start_mcp_server,
 };
 pub use crate::protocol::{
     AuthChallenge, CLOSE_CODE_ALREADY_IDENTIFIED, CLOSE_CODE_AUTH_FAILED,

@@ -36,6 +36,13 @@ pub struct MigrationOptions {
     pub import_collections: bool,
     /// Whether to overwrite existing destination files in [`Self::robs_config_root`].
     pub overwrite_existing: bool,
+    /// Whether to also copy sensitive credentials (`stream_key`, `auth_password`,
+    /// `websocket.password`) and WebSocket autostart state from OBS Studio.
+    ///
+    /// Defaults to `false` during automatic first-run migration so stream keys and
+    /// remote-control passwords are never imported silently without explicit user opt-in.
+    #[serde(default)]
+    pub import_secrets: bool,
 }
 
 /// Detailed report returned by [`ObsMigrator::migrate`].
@@ -199,6 +206,29 @@ impl ObsMigrator {
                             active_collection_path,
                             &mut result.warnings,
                         );
+                        if !options.import_secrets {
+                            let had_secrets = !result.profile.stream.stream_key.is_empty()
+                                || !result.profile.stream.auth_password.is_empty()
+                                || !result.profile.websocket.password.is_empty()
+                                || result.profile.websocket.enabled;
+                            result.profile.stream.stream_key.clear();
+                            result.profile.stream.auth_password.clear();
+                            result.profile.websocket.password.clear();
+                            result.profile.websocket.enabled = false;
+                            if had_secrets {
+                                result.warnings.push(
+                                    "Stream credentials and WebSocket autostart were skipped for security (re-enter in Settings or enable secret import explicitly)".to_owned(),
+                                );
+                            }
+                        } else if result.profile.websocket.enabled
+                            && (!result.profile.websocket.auth_enabled
+                                || result.profile.websocket.password.trim().is_empty())
+                        {
+                            result.profile.websocket.enabled = false;
+                            result.warnings.push(
+                                "Disabled migrated WebSocket autostart because authentication or password was not configured".to_owned(),
+                            );
+                        }
                         for w in result.warnings {
                             report
                                 .warnings
@@ -305,6 +335,7 @@ impl ObsMigrator {
             import_profiles: true,
             import_collections: true,
             overwrite_existing: false,
+            import_secrets: false,
         };
 
         Self::migrate(&options).map(Some)
@@ -455,6 +486,7 @@ mod tests {
             import_profiles: true,
             import_collections: true,
             overwrite_existing: false,
+            import_secrets: true,
         };
 
         let report = ObsMigrator::migrate(&options).expect("migration succeeds");
@@ -531,6 +563,7 @@ mod tests {
             import_profiles: true,
             import_collections: true,
             overwrite_existing: false,
+            import_secrets: false,
         };
         let res = ObsMigrator::migrate(&opts);
         assert!(matches!(res, Err(MigrateError::Parse(_))));
@@ -608,6 +641,7 @@ mod tests {
             import_profiles: true,
             import_collections: true,
             overwrite_existing: true,
+            import_secrets: true,
         };
         ObsMigrator::migrate(&opts).expect("migration succeeds");
 
@@ -632,6 +666,83 @@ mod tests {
         let col: SceneCollection =
             load_json(robs_root.join("scenes/Senza titolo.json")).expect("load collection");
         assert!(col.modules.contains_key("virtual-camera"));
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn migrate_strips_stream_key_and_passwords_when_import_secrets_is_false() {
+        let sandbox = unique_temp_dir("strip_secrets");
+        let obs_root = sandbox.join("obs-studio");
+        let robs_root = sandbox.join("robs");
+        fs::create_dir_all(obs_root.join("plugin_config/obs-websocket")).unwrap();
+
+        create_sample_obs_dir(&obs_root);
+        fs::write(
+            obs_root.join("plugin_config/obs-websocket/config.json"),
+            r#"{"server_enabled":true,"server_port":4455,"auth_required":true,"server_password":"secret_ws_pw"}"#,
+        )
+        .unwrap();
+
+        let opts = MigrationOptions {
+            obs_config_root: obs_root.clone(),
+            robs_config_root: robs_root.clone(),
+            import_global: true,
+            import_profiles: true,
+            import_collections: true,
+            overwrite_existing: true,
+            import_secrets: false,
+        };
+        let report = ObsMigrator::migrate(&opts).expect("migration succeeds");
+
+        let profile: ProfileConfig =
+            load_toml(robs_root.join("profiles/Stream1080.toml")).expect("load profile");
+        assert_eq!(profile.stream.service, "Twitch");
+        assert!(profile.stream.stream_key.is_empty());
+        assert!(profile.stream.auth_password.is_empty());
+        assert!(profile.websocket.password.is_empty());
+        assert!(!profile.websocket.enabled);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("Stream credentials and WebSocket autostart were skipped"))
+        );
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn migrate_disables_unauthenticated_websocket_autostart_even_when_import_secrets_true() {
+        let sandbox = unique_temp_dir("ws_no_unauth_autostart");
+        let obs_root = sandbox.join("obs-studio");
+        let robs_root = sandbox.join("robs");
+        fs::create_dir_all(obs_root.join("plugin_config/obs-websocket")).unwrap();
+
+        create_sample_obs_dir(&obs_root);
+        fs::write(
+            obs_root.join("plugin_config/obs-websocket/config.json"),
+            r#"{"server_enabled":true,"server_port":4455,"auth_required":false,"server_password":""}"#,
+        )
+        .unwrap();
+
+        let opts = MigrationOptions {
+            obs_config_root: obs_root.clone(),
+            robs_config_root: robs_root.clone(),
+            import_global: true,
+            import_profiles: true,
+            import_collections: true,
+            overwrite_existing: true,
+            import_secrets: true,
+        };
+        ObsMigrator::migrate(&opts).expect("migration succeeds");
+
+        let profile: ProfileConfig =
+            load_toml(robs_root.join("profiles/Stream1080.toml")).expect("load profile");
+        assert!(
+            !profile.websocket.enabled,
+            "unauthenticated OBS WebSocket server must never be migrated with autostart enabled"
+        );
 
         let _ = fs::remove_dir_all(&sandbox);
     }

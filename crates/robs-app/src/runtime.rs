@@ -427,6 +427,8 @@ pub struct StudioRuntime {
     pub mcp_running: bool,
     /// Bound socket address string of the running MCP HTTP server, if active.
     pub mcp_addr: Option<String>,
+    /// Active 256-bit Bearer authentication token for the embedded MCP HTTP server, if running.
+    pub mcp_token: Option<String>,
     /// Current memory footprint of packets cached in the replay buffer, in bytes.
     pub replay_buffer_bytes: usize,
     /// Report from automatic first-run or manual OBS Studio migration, if any.
@@ -500,18 +502,26 @@ impl StudioRuntime {
         let mut runtime = Self::new_with_config_dir(dir);
         runtime.auto_migrated_report = auto_report;
 
-        // If the profile requested WebSocket autostart, bring it up on first launch.
-        let autostart_ws = runtime.engine.read().profile.websocket.enabled;
-        if autostart_ws {
+        // Only auto-start the embedded WebSocket server when explicitly enabled AND protected
+        // by SHA-256 authentication with a non-empty password.
+        let (ws_enabled, ws_authed) = {
+            let eng = runtime.engine.read();
+            let ws = &eng.profile.websocket;
+            (ws.enabled, ws.auth_enabled && !ws.password.trim().is_empty())
+        };
+        if ws_enabled && ws_authed {
             if let Err(err) = runtime.toggle_websocket_server() {
                 warn!(error = %err, "failed to autostart embedded WebSocket server");
             }
+        } else if ws_enabled {
+            warn!(
+                "skipped embedded WebSocket server autostart because authentication or password is not configured"
+            );
         }
 
-        // Start the embedded local-only MCP HTTP server (127.0.0.1:4456/mcp) for AI control.
-        if let Err(err) = runtime.toggle_mcp_server() {
-            debug!(error = %err, "embedded MCP server autostart skipped");
-        }
+        // Security: NEVER auto-start the embedded MCP HTTP server on launch. Users must
+        // explicitly enable it via Tools -> Start MCP Server (AI Control), which requires a
+        // freshly generated 256-bit Bearer token.
 
         runtime
     }
@@ -568,6 +578,7 @@ impl StudioRuntime {
             websocket_addr: None,
             mcp_running: false,
             mcp_addr: None,
+            mcp_token: None,
             replay_buffer_bytes: 0,
             auto_migrated_report: None,
             capture_backend: default_platform_backend(),
@@ -2305,7 +2316,7 @@ impl StudioRuntime {
     }
 
     /// Starts or stops the embedded local-only MCP (Model Context Protocol) HTTP server
-    /// (`http://127.0.0.1:4456/mcp`) so AI assistants can live-edit and test ROBS Studio.
+    /// (`http://127.0.0.1:4456/mcp`) protected by a freshly generated 256-bit Bearer token.
     ///
     /// # Errors
     ///
@@ -2315,6 +2326,7 @@ impl StudioRuntime {
             self.tokio_rt.block_on(handle.shutdown());
             self.mcp_running = false;
             self.mcp_addr = None;
+            self.mcp_token = None;
             info!("stopped embedded MCP HTTP server");
             return Ok(false);
         }
@@ -2324,10 +2336,12 @@ impl StudioRuntime {
             .tokio_rt
             .block_on(start_mcp_server(engine_arc, McpServerConfig::default()))?;
         let bound = handle.local_addr().to_string();
+        let token = handle.auth_token().to_owned();
         self.mcp_handle = Some(handle);
         self.mcp_running = true;
         self.mcp_addr = Some(bound.clone());
-        info!(addr = %bound, "started embedded MCP HTTP server");
+        self.mcp_token = Some(token);
+        info!(addr = %bound, "started authenticated embedded MCP HTTP server");
         Ok(true)
     }
 
@@ -2661,7 +2675,12 @@ impl StudioRuntime {
             } else {
                 cfg.bind_address.trim().to_owned()
             };
-            let password = if cfg.auth_enabled && !cfg.password.is_empty() {
+            let password = if cfg.auth_enabled {
+                if cfg.password.trim().is_empty() {
+                    return Err(
+                        "WebSocket authentication is enabled but no Server Password is set. Configure a password in Settings -> Advanced -> WebSocket first.".to_owned(),
+                    );
+                }
                 Some(cfg.password.clone())
             } else {
                 None
@@ -2742,13 +2761,29 @@ impl StudioRuntime {
     }
 
     /// Executes a non-destructive legacy OBS Studio migration from `obs_root` into
-    /// [`Self::config_dir`], loads the first migrated profile and scene collection into the
-    /// live [`StudioEngine`], and rebuilds all source runtimes and audio channels.
+    /// [`Self::config_dir`] without copying streaming or WebSocket credentials, loads the first
+    /// migrated profile and scene collection into the live [`StudioEngine`], and rebuilds all
+    /// source runtimes and audio channels.
     ///
     /// # Errors
     ///
     /// Returns an error string if [`ObsMigrator::migrate`] fails.
     pub fn run_obs_migration(&mut self, obs_root: &Path) -> Result<MigrationReport, String> {
+        self.run_obs_migration_with_secrets(obs_root, false)
+    }
+
+    /// Executes a non-destructive legacy OBS Studio migration from `obs_root` into
+    /// [`Self::config_dir`], optionally copying streaming/WebSocket secrets when `import_secrets`
+    /// is explicitly enabled by the user.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if [`ObsMigrator::migrate`] fails.
+    pub fn run_obs_migration_with_secrets(
+        &mut self,
+        obs_root: &Path,
+        import_secrets: bool,
+    ) -> Result<MigrationReport, String> {
         let options = MigrationOptions {
             obs_config_root: obs_root.to_path_buf(),
             robs_config_root: self.config_dir.clone(),
@@ -2756,6 +2791,7 @@ impl StudioRuntime {
             import_profiles: true,
             import_collections: true,
             overwrite_existing: true,
+            import_secrets,
         };
 
         let report = ObsMigrator::migrate(&options)
@@ -3747,6 +3783,7 @@ impl StudioRuntime {
             self.tokio_rt.block_on(handle.shutdown());
             self.mcp_running = false;
             self.mcp_addr = None;
+            self.mcp_token = None;
         }
         if self.recording_session.is_some() || self.mf_recorder.is_some() {
             let _ = self.stop_recording();
@@ -5986,6 +6023,26 @@ mod tests {
         assert!(!rt.engine.read().streaming);
 
         // Toggle embedded WebSocket v5 server on and off.
+        // First verify that auth_enabled=true with empty password is rejected (no silent downgrade).
+        {
+            let mut eng = rt.engine.write();
+            eng.profile.websocket.auth_enabled = true;
+            eng.profile.websocket.password.clear();
+        }
+        assert!(
+            rt.toggle_websocket_server().is_err(),
+            "WebSocket server must refuse to start with auth_enabled=true and empty password"
+        );
+        assert!(!rt.websocket_running);
+
+        // Verify MCP server is disabled by default (strictly opt-in).
+        assert!(!rt.mcp_running);
+        assert!(rt.mcp_token.is_none());
+
+        {
+            let mut eng = rt.engine.write();
+            eng.profile.websocket.auth_enabled = false;
+        }
         let started = rt
             .toggle_websocket_server()
             .expect("start websocket server");

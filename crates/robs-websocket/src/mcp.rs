@@ -3,12 +3,15 @@
 //! Exposes ROBS Studio's live [`StudioEngine`] state, resources, and 26 inspection/editing/control
 //! tools to AI assistants over two transports:
 //!
-//! - **Streamable HTTP** (`POST /mcp`, `GET /health`, `GET /mcp`, `OPTIONS /mcp`) bound on
-//!   `127.0.0.1:4456` by default via [`start_mcp_server`].
+//! - **Streamable HTTP** (`POST /mcp`, `GET /health`, `GET /mcp`) bound on `127.0.0.1:4456` by
+//!   default via [`start_mcp_server`], strictly opt-in, requiring a constant-time verified
+//!   `Authorization: Bearer <token>` header, rejecting cross-origin browser requests (`Origin`)
+//!   and non-loopback `Host` headers, and redacting streaming/WebSocket credentials from all
+//!   resources and tools.
 //! - **Stdio bridge** (`stdin`/`stdout` newline-delimited JSON-RPC 2.0) via
-//!   [`run_mcp_stdio_bridge`], automatically forwarding to a running ROBS Studio HTTP server when
-//!   available and seamlessly falling back to an offline [`StudioEngine`] with persistence callback
-//!   when Studio is not running.
+//!   [`run_mcp_stdio_bridge`], optionally forwarding to a running ROBS Studio HTTP server when
+//!   `ROBS_MCP_TOKEN` is provided and seamlessly falling back to an offline [`StudioEngine`] with
+//!   persistence callback when Studio is not running.
 //!
 //! Side-effecting runtime actions (recording, streaming, replay buffer, screenshots, config saves,
 //! source runtime reloads, audio/filter synchronization) emit typed [`McpRuntimeCommand`]s that
@@ -31,7 +34,27 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::auth::constant_time_eq;
 use crate::protocol::finite_volume_db;
+
+/// Environment variable read by [`run_mcp_stdio_bridge`] for Bearer authentication when
+/// forwarding JSON-RPC requests to a live ROBS Studio HTTP MCP server.
+pub const MCP_AUTH_TOKEN_ENV: &str = "ROBS_MCP_TOKEN";
+
+/// Generates a fresh 256-bit cryptographically random lowercase hexadecimal Bearer token
+/// suitable for authenticating requests to the embedded MCP Streamable HTTP server.
+#[must_use]
+pub fn generate_mcp_auth_token() -> String {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
 
 /// Default TCP port for the ROBS Studio Streamable HTTP MCP server (`4456`).
 pub const DEFAULT_MCP_PORT: u16 = 4456;
@@ -86,13 +109,19 @@ pub enum McpRuntimeCommand {
     ReloadSource(SourceId),
 }
 
-/// Network binding configuration for the embedded MCP Streamable HTTP server.
+/// Network binding and authentication configuration for the embedded MCP Streamable HTTP server.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServerConfig {
     /// Local network interface address to bind (default `"127.0.0.1"`).
     pub bind_addr: String,
     /// TCP listening port (`0` requests an OS-assigned ephemeral port; default `4456`).
     pub port: u16,
+    /// Optional Bearer authentication token required in `Authorization: Bearer <token>`.
+    ///
+    /// When `None` or blank, [`start_mcp_server`] automatically generates a fresh 256-bit
+    /// random token via [`generate_mcp_auth_token`] so the HTTP server is never exposed
+    /// without authentication.
+    pub auth_token: Option<String>,
 }
 
 impl Default for McpServerConfig {
@@ -100,6 +129,7 @@ impl Default for McpServerConfig {
         Self {
             bind_addr: "127.0.0.1".to_owned(),
             port: DEFAULT_MCP_PORT,
+            auth_token: None,
         }
     }
 }
@@ -108,6 +138,7 @@ impl Default for McpServerConfig {
 #[derive(Debug)]
 pub struct McpServerHandle {
     local_addr: SocketAddr,
+    auth_token: String,
     cmd_rx: Mutex<mpsc::UnboundedReceiver<McpRuntimeCommand>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
@@ -118,6 +149,12 @@ impl McpServerHandle {
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Returns the Bearer authentication token required on all HTTP requests to this server.
+    #[must_use]
+    pub fn auth_token(&self) -> &str {
+        &self.auth_token
     }
 
     /// Drains all pending [`McpRuntimeCommand`]s queued by MCP tool calls without blocking.
@@ -155,11 +192,11 @@ impl Drop for McpServerHandle {
 
 /// Starts the asynchronous Streamable HTTP MCP server bound to `cfg.bind_addr:cfg.port`.
 ///
-/// Serves:
+/// Serves (all endpoints require `Authorization: Bearer <token>`, loopback `Host`, and no
+/// browser `Origin` header):
 /// - `POST /mcp` and `POST /`: single or batched JSON-RPC 2.0 MCP requests (`200 OK` JSON or
 ///   `202 Accepted` for notifications).
 /// - `GET /health` and `GET /mcp`: JSON server health and metadata payload (`200 OK`).
-/// - `OPTIONS /mcp` (and `OPTIONS /`): CORS preflight (`204 No Content`).
 ///
 /// # Errors
 ///
@@ -175,6 +212,13 @@ pub async fn start_mcp_server(
         .local_addr()
         .map_err(|err| format!("failed to query MCP HTTP local address: {err}"))?;
 
+    let effective_token = cfg
+        .auth_token
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(generate_mcp_auth_token);
+    let shared_token: Arc<str> = Arc::from(effective_token.as_str());
+
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<McpRuntimeCommand>();
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
@@ -189,8 +233,16 @@ pub async fn start_mcp_server(
                         Ok((stream, peer_addr)) => {
                             let conn_engine = Arc::clone(&engine);
                             let conn_cmd_tx = cmd_tx.clone();
+                            let conn_token = Arc::clone(&shared_token);
                             tokio::spawn(async move {
-                                handle_http_connection(stream, peer_addr, conn_engine, conn_cmd_tx).await;
+                                handle_http_connection(
+                                    stream,
+                                    peer_addr,
+                                    conn_engine,
+                                    conn_cmd_tx,
+                                    conn_token,
+                                )
+                                .await;
                             });
                         }
                         Err(err) => {
@@ -204,6 +256,7 @@ pub async fn start_mcp_server(
 
     Ok(McpServerHandle {
         local_addr,
+        auth_token: effective_token,
         cmd_rx: Mutex::new(cmd_rx),
         shutdown_tx: Some(shutdown_tx),
         join_handle: Some(join_handle),
@@ -491,8 +544,12 @@ fn handle_resources_read(
             .map_err(|e| (-32603, format!("Failed to serialize status: {e}"))),
         "robs://collection" => serde_json::to_string_pretty(&guard.collection)
             .map_err(|e| (-32603, format!("Failed to serialize collection: {e}"))),
-        "robs://profile" => serde_json::to_string_pretty(&guard.profile)
-            .map_err(|e| (-32603, format!("Failed to serialize profile: {e}"))),
+        "robs://profile" => sanitize_profile_for_mcp(&guard.profile)
+            .and_then(|val| {
+                serde_json::to_string_pretty(&val)
+                    .map_err(|e| format!("Failed to serialize profile: {e}"))
+            })
+            .map_err(|e| (-32603, e)),
         "robs://global" => serde_json::to_string_pretty(&guard.global)
             .map_err(|e| (-32603, format!("Failed to serialize global config: {e}"))),
         other => Err((-32002, format!("Resource not found: '{other}'"))),
@@ -2148,8 +2205,125 @@ fn tool_remove_filter(
 
 fn tool_get_profile_settings(engine: &Arc<RwLock<StudioEngine>>) -> Result<Value, String> {
     let guard = engine.read();
-    serde_json::to_value(&guard.profile)
-        .map_err(|e| format!("failed to serialize profile settings: {e}"))
+    sanitize_profile_for_mcp(&guard.profile)
+}
+
+/// Serializes `profile` for MCP resources/tools with all streaming and WebSocket secrets
+/// strictly redacted so credentials (stream keys, auth passwords, WebSocket passwords, or
+/// inline URL credentials/passphrases) are never returned over MCP.
+fn sanitize_profile_for_mcp(profile: &robs_core::ProfileConfig) -> Result<Value, String> {
+    let mut val = serde_json::to_value(profile)
+        .map_err(|e| format!("failed to serialize profile settings: {e}"))?;
+
+    if let Some(stream_obj) = val.get_mut("stream").and_then(Value::as_object_mut) {
+        let has_key = !profile.stream.stream_key.is_empty();
+        stream_obj.insert(
+            "stream_key".to_owned(),
+            Value::String(if has_key {
+                "[REDACTED]".to_owned()
+            } else {
+                String::new()
+            }),
+        );
+        stream_obj.insert("stream_key_configured".to_owned(), Value::Bool(has_key));
+
+        let has_pw = !profile.stream.auth_password.is_empty();
+        stream_obj.insert(
+            "auth_password".to_owned(),
+            Value::String(if has_pw {
+                "[REDACTED]".to_owned()
+            } else {
+                String::new()
+            }),
+        );
+        stream_obj.insert("auth_password_configured".to_owned(), Value::Bool(has_pw));
+
+        if let Some(server) = stream_obj.get("server").and_then(Value::as_str) {
+            stream_obj.insert("server".to_owned(), Value::String(redact_url_secrets(server)));
+        }
+        if let Some(custom_server) = stream_obj.get("custom_server").and_then(Value::as_str) {
+            stream_obj.insert(
+                "custom_server".to_owned(),
+                Value::String(redact_url_secrets(custom_server)),
+            );
+        }
+    }
+
+    if let Some(ws_obj) = val.get_mut("websocket").and_then(Value::as_object_mut) {
+        let has_ws_pw = !profile.websocket.password.is_empty();
+        ws_obj.insert(
+            "password".to_owned(),
+            Value::String(if has_ws_pw {
+                "[REDACTED]".to_owned()
+            } else {
+                String::new()
+            }),
+        );
+        ws_obj.insert("password_configured".to_owned(), Value::Bool(has_ws_pw));
+    }
+
+    if let Some(adv_obj) = val.get_mut("advanced_output").and_then(Value::as_object_mut) {
+        if let Some(url) = adv_obj.get("ffmpeg_url").and_then(Value::as_str) {
+            adv_obj.insert("ffmpeg_url".to_owned(), Value::String(redact_url_secrets(url)));
+        }
+    }
+
+    Ok(val)
+}
+
+/// Redacts inline `user:password@` authority credentials and sensitive query parameters
+/// (`passphrase`, `password`, `key`, `token`, `secret`, `streamid`) from a URL string.
+fn redact_url_secrets(url: &str) -> String {
+    let mut sanitized = if let Some(scheme_pos) = url.find("://") {
+        let after_scheme = &url[scheme_pos + 3..];
+        let auth_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            format!(
+                "{}://[REDACTED]@{}",
+                &url[..scheme_pos],
+                &after_scheme[at_pos + 1..]
+            )
+        } else {
+            url.to_owned()
+        }
+    } else {
+        url.to_owned()
+    };
+
+    if let Some(q_pos) = sanitized.find('?') {
+        let (base, query_and_frag) = sanitized.split_at(q_pos + 1);
+        let (query, frag) = match query_and_frag.find('#') {
+            Some(f_pos) => (&query_and_frag[..f_pos], &query_and_frag[f_pos..]),
+            None => (query_and_frag, ""),
+        };
+        let redacted_pairs: Vec<String> = query
+            .split('&')
+            .map(|pair| {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let lower = k.to_ascii_lowercase();
+                    if !v.is_empty()
+                        && (lower.contains("pass")
+                            || lower.contains("secret")
+                            || lower.contains("token")
+                            || lower == "key"
+                            || lower == "streamid")
+                    {
+                        format!("{k}=[REDACTED]")
+                    } else {
+                        pair.to_owned()
+                    }
+                } else {
+                    pair.to_owned()
+                }
+            })
+            .collect();
+        sanitized = format!("{base}{}{frag}", redacted_pairs.join("&"));
+    }
+
+    sanitized
 }
 
 fn tool_update_video_settings(
@@ -2299,7 +2473,60 @@ fn tool_control_output(
 struct ParsedHttpRequest {
     method: String,
     path: String,
+    host: Option<String>,
+    origin: Option<String>,
+    authorization: Option<String>,
     body: Vec<u8>,
+}
+
+fn is_valid_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty()
+            && !tail
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        ipv6
+    } else {
+        match trimmed.rsplit_once(':') {
+            Some((h, port))
+                if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                h
+            }
+            _ => trimmed,
+        }
+    };
+
+    host_only.eq_ignore_ascii_case("127.0.0.1")
+        || host_only.eq_ignore_ascii_case("localhost")
+        || host_only == "::1"
+}
+
+fn verify_bearer_token(auth_header: Option<&str>, expected_token: &str) -> bool {
+    let Some(raw) = auth_header.map(str::trim) else {
+        return false;
+    };
+    let Some((scheme, provided)) = raw.split_once(char::is_whitespace) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let provided = provided.trim();
+    if provided.is_empty() {
+        return false;
+    }
+    constant_time_eq(provided.as_bytes(), expected_token.as_bytes())
 }
 
 async fn handle_http_connection(
@@ -2307,6 +2534,7 @@ async fn handle_http_connection(
     peer_addr: SocketAddr,
     engine: Arc<RwLock<StudioEngine>>,
     cmd_tx: mpsc::UnboundedSender<McpRuntimeCommand>,
+    expected_token: Arc<str>,
 ) {
     let req = match tokio::time::timeout(HTTP_READ_TIMEOUT, read_http_request(&mut stream)).await {
         Ok(Ok(Some(req))) => req,
@@ -2314,22 +2542,55 @@ async fn handle_http_connection(
         Ok(Err(err)) => {
             debug!(peer = %peer_addr, error = %err, "MCP HTTP bad request");
             let body = serde_json::to_vec(&json!({ "error": err })).unwrap_or_default();
-            let _ = write_http_response(&mut stream, "400 Bad Request", Some(&body)).await;
+            let _ = write_http_response(&mut stream, "400 Bad Request", None, Some(&body)).await;
             return;
         }
         Err(_) => {
             debug!(peer = %peer_addr, "MCP HTTP request timed out");
-            let _ = write_http_response(&mut stream, "408 Request Timeout", None).await;
+            let _ = write_http_response(&mut stream, "408 Request Timeout", None, None).await;
             return;
         }
     };
 
+    // Reject browser cross-origin requests (CSRF) and non-loopback Host headers (DNS rebinding).
+    if req.origin.is_some() {
+        debug!(peer = %peer_addr, "MCP HTTP rejected cross-origin request");
+        let body =
+            serde_json::to_vec(&json!({ "error": "forbidden: browser Origin header is not allowed" }))
+                .unwrap_or_default();
+        let _ = write_http_response(&mut stream, "403 Forbidden", None, Some(&body)).await;
+        return;
+    }
+    if let Some(host) = req.host.as_deref() {
+        if !is_valid_loopback_host(host) {
+            debug!(peer = %peer_addr, host = %host, "MCP HTTP rejected non-loopback Host header");
+            let body = serde_json::to_vec(&json!({ "error": "forbidden: non-loopback Host header" }))
+                .unwrap_or_default();
+            let _ = write_http_response(&mut stream, "403 Forbidden", None, Some(&body)).await;
+            return;
+        }
+    }
+
+    // Require constant-time verified Bearer token on every endpoint.
+    if !verify_bearer_token(req.authorization.as_deref(), &expected_token) {
+        debug!(peer = %peer_addr, "MCP HTTP rejected unauthenticated request");
+        let body = serde_json::to_vec(&json!({
+            "error": "unauthorized: missing or invalid Authorization Bearer token"
+        }))
+        .unwrap_or_default();
+        let _ = write_http_response(
+            &mut stream,
+            "401 Unauthorized",
+            Some("WWW-Authenticate: Bearer realm=\"robs-studio-mcp\"\r\n"),
+            Some(&body),
+        )
+        .await;
+        return;
+    }
+
     let path = req.path.split('?').next().unwrap_or(req.path.as_str());
 
     match (req.method.as_str(), path) {
-        ("OPTIONS", "/mcp" | "/" | "/health") => {
-            let _ = write_http_response(&mut stream, "204 No Content", None).await;
-        }
         ("GET", "/health" | "/mcp") => {
             let payload = json!({
                 "status": "ok",
@@ -2338,7 +2599,7 @@ async fn handle_http_connection(
                 "protocolVersion": MCP_PROTOCOL_VERSION,
             });
             let body = serde_json::to_vec(&payload).unwrap_or_default();
-            let _ = write_http_response(&mut stream, "200 OK", Some(&body)).await;
+            let _ = write_http_response(&mut stream, "200 OK", None, Some(&body)).await;
         }
         ("POST", "/mcp" | "/") => {
             match serde_json::from_slice::<Value>(&req.body) {
@@ -2346,10 +2607,12 @@ async fn handle_http_connection(
                     match handle_mcp_payload(&engine, Some(&cmd_tx), &json_val) {
                         Some(resp_val) => {
                             let body = serde_json::to_vec(&resp_val).unwrap_or_default();
-                            let _ = write_http_response(&mut stream, "200 OK", Some(&body)).await;
+                            let _ =
+                                write_http_response(&mut stream, "200 OK", None, Some(&body)).await;
                         }
                         None => {
-                            let _ = write_http_response(&mut stream, "202 Accepted", None).await;
+                            let _ =
+                                write_http_response(&mut stream, "202 Accepted", None, None).await;
                         }
                     }
                 }
@@ -2357,13 +2620,15 @@ async fn handle_http_connection(
                     let err_val =
                         jsonrpc_error(Value::Null, -32700, format!("Parse error: {err}"));
                     let body = serde_json::to_vec(&err_val).unwrap_or_default();
-                    let _ = write_http_response(&mut stream, "400 Bad Request", Some(&body)).await;
+                    let _ =
+                        write_http_response(&mut stream, "400 Bad Request", None, Some(&body))
+                            .await;
                 }
             }
         }
         _ => {
             let body = serde_json::to_vec(&json!({ "error": "not found" })).unwrap_or_default();
-            let _ = write_http_response(&mut stream, "404 Not Found", Some(&body)).await;
+            let _ = write_http_response(&mut stream, "404 Not Found", None, Some(&body)).await;
         }
     }
 }
@@ -2410,17 +2675,27 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
         .to_owned();
 
     let mut content_length: usize = 0;
+    let mut host: Option<String> = None;
+    let mut origin: Option<String> = None;
+    let mut authorization: Option<String> = None;
     for line in lines {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         if let Some((name, value)) = trimmed.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
+            let name = name.trim();
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
                 content_length = value
-                    .trim()
                     .parse::<usize>()
                     .map_err(|_| "invalid Content-Length header".to_owned())?;
+            } else if name.eq_ignore_ascii_case("host") {
+                host = Some(value.to_owned());
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin = Some(value.to_owned());
+            } else if name.eq_ignore_ascii_case("authorization") {
+                authorization = Some(value.to_owned());
             }
         }
     }
@@ -2445,7 +2720,14 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedHttpRe
     }
 
     let body = buf[header_end..total_needed].to_vec();
-    Ok(Some(ParsedHttpRequest { method, path, body }))
+    Ok(Some(ParsedHttpRequest {
+        method,
+        path,
+        host,
+        origin,
+        authorization,
+        body,
+    }))
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -2458,15 +2740,17 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 async fn write_http_response(
     stream: &mut TcpStream,
     status: &str,
+    extra_headers: Option<&str>,
     json_body: Option<&[u8]>,
 ) -> io::Result<()> {
     let mut header = format!(
         "HTTP/1.1 {status}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id\r\n\
+         Cache-Control: no-store\r\n\
          Connection: close\r\n"
     );
+    if let Some(extra) = extra_headers {
+        header.push_str(extra);
+    }
     match json_body {
         Some(body) => {
             header.push_str("Content-Type: application/json\r\n");
@@ -2487,14 +2771,30 @@ async fn write_http_response(
 // -----------------------------------------------------------------------------
 
 fn forward_jsonrpc_over_http(http_port: u16, json_payload: &str) -> io::Result<Option<String>> {
+    let token = std::env::var(MCP_AUTH_TOKEN_ENV)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    forward_jsonrpc_over_http_with_token(http_port, token.as_deref(), json_payload)
+}
+
+fn forward_jsonrpc_over_http_with_token(
+    http_port: u16,
+    auth_token: Option<&str>,
+    json_payload: &str,
+) -> io::Result<Option<String>> {
     let addr = SocketAddr::from(([127, 0, 0, 1], http_port));
     let mut stream = StdTcpStream::connect_timeout(&addr, STDIO_LIVE_CONNECT_TIMEOUT)?;
     stream.set_read_timeout(Some(STDIO_LIVE_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(STDIO_LIVE_IO_TIMEOUT))?;
 
+    let auth_line = auth_token
+        .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
+        .unwrap_or_default();
     let req = format!(
         "POST /mcp HTTP/1.1\r\n\
          Host: 127.0.0.1:{http_port}\r\n\
+         {auth_line}\
          Content-Type: application/json\r\n\
          Accept: application/json\r\n\
          Content-Length: {}\r\n\
@@ -2525,6 +2825,18 @@ fn forward_jsonrpc_over_http(http_port: u16, json_payload: &str) -> io::Result<O
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(500);
+
+    if status_code == 401 || status_code == 403 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("live ROBS Studio MCP server rejected request with HTTP {status_code}"),
+        ));
+    }
+    if status_code >= 400 {
+        return Err(io::Error::other(format!(
+            "live ROBS Studio MCP server returned HTTP {status_code}"
+        )));
+    }
 
     let body = &raw[header_end..];
     if status_code == 202 || body.is_empty() {
@@ -3101,11 +3413,16 @@ mod tests {
         (status, headers, body)
     }
 
-    async fn post_mcp(addr: SocketAddr, payload: &Value) -> (u16, String, String) {
+    async fn post_mcp(
+        addr: SocketAddr,
+        token: &str,
+        payload: &Value,
+    ) -> (u16, String, String) {
         let body = serde_json::to_string(payload).expect("serialize JSON");
         let req = format!(
             "POST /mcp HTTP/1.1\r\n\
              Host: {addr}\r\n\
+             Authorization: Bearer {token}\r\n\
              Content-Type: application/json\r\n\
              Content-Length: {}\r\n\
              Connection: close\r\n\
@@ -3124,37 +3441,35 @@ mod tests {
             McpServerConfig {
                 bind_addr: "127.0.0.1".to_owned(),
                 port: 0,
+                auth_token: None,
             },
         )
         .await
         .expect("start MCP HTTP server");
 
         let addr = handle.local_addr();
+        let token = handle.auth_token().to_owned();
+        assert_eq!(token.len(), 64, "auto-generated MCP token must be 256-bit hex");
 
-        // 1. GET /health and OPTIONS /mcp
+        // 1. Authenticated GET /health must succeed and never emit wildcard CORS headers.
         let (status, headers, body) = send_http_request(
             addr,
-            &format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            ),
         )
         .await;
         assert_eq!(status, 200);
-        assert!(headers.contains("Access-Control-Allow-Origin: *"));
+        assert!(!headers.contains("Access-Control-Allow-Origin"));
+        assert!(headers.contains("Cache-Control: no-store"));
         let health: Value = serde_json::from_str(&body).expect("health JSON");
         assert_eq!(health["status"], "ok");
         assert_eq!(health["server"], "robs-studio-mcp");
 
-        let (opt_status, opt_headers, opt_body) = send_http_request(
-            addr,
-            &format!("OPTIONS /mcp HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
-        )
-        .await;
-        assert_eq!(opt_status, 204);
-        assert!(opt_headers.contains("Access-Control-Allow-Origin: *"));
-        assert!(opt_body.is_empty());
-
         // 2. POST /mcp initialize + notifications/initialized (202)
         let (status, _, body) = post_mcp(
             addr,
+            &token,
             &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
         )
         .await;
@@ -3164,6 +3479,7 @@ mod tests {
 
         let (notif_status, _, notif_body) = post_mcp(
             addr,
+            &token,
             &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
         )
         .await;
@@ -3173,6 +3489,7 @@ mod tests {
         // 3. POST /mcp tools/list
         let (status, _, body) = post_mcp(
             addr,
+            &token,
             &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         )
         .await;
@@ -3183,6 +3500,7 @@ mod tests {
         // 4. POST /mcp batch creating scene + audio source + updating audio
         let (status, _, body) = post_mcp(
             addr,
+            &token,
             &json!([
                 {
                     "jsonrpc": "2.0",
@@ -3251,11 +3569,27 @@ mod tests {
         assert!(matches!(cmds[1], McpRuntimeCommand::SyncSourceAudio(_)));
         assert!(handle.drain_commands().is_empty());
 
-        // 5. Verify synchronous forwarder used by run_mcp_stdio_bridge works against live server
+        // 5. Verify synchronous forwarder requires valid token and works with it
         let port = addr.port();
-        let fwd = tokio::task::spawn_blocking(move || {
-            forward_jsonrpc_over_http(
+        let unauth_fwd = tokio::task::spawn_blocking(move || {
+            forward_jsonrpc_over_http_with_token(
                 port,
+                None,
+                r#"{"jsonrpc":"2.0","id":98,"method":"tools/call","params":{"name":"list_scenes","arguments":{}}}"#,
+            )
+        })
+        .await
+        .expect("blocking join");
+        assert!(
+            matches!(unauth_fwd, Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "unauthenticated stdio forwarder must be rejected"
+        );
+
+        let token_clone = token.clone();
+        let fwd = tokio::task::spawn_blocking(move || {
+            forward_jsonrpc_over_http_with_token(
+                port,
+                Some(&token_clone),
                 r#"{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{"name":"list_scenes","arguments":{}}}"#,
             )
         })
@@ -3268,5 +3602,174 @@ mod tests {
         assert_eq!(fwd_val["result"]["isError"], false);
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_http_server_rejects_unauthenticated_wrong_token_origin_and_dns_rebinding() {
+        let engine = Arc::new(RwLock::new(StudioEngine::new_default()));
+        {
+            let mut eng = engine.write();
+            eng.profile.stream.stream_key = "live_super_secret_stream_key_999".to_owned();
+            eng.profile.stream.auth_password = "rtmp_secret_pw".to_owned();
+            eng.profile.websocket.password = "ws_secret_pw".to_owned();
+        }
+        let handle = start_mcp_server(
+            Arc::clone(&engine),
+            McpServerConfig {
+                bind_addr: "127.0.0.1".to_owned(),
+                port: 0,
+                auth_token: None,
+            },
+        )
+        .await
+        .expect("start MCP HTTP server");
+        let addr = handle.local_addr();
+        let token = handle.auth_token().to_owned();
+
+        let profile_req_body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "resources/read",
+            "params": { "uri": "robs://profile" }
+        }))
+        .unwrap();
+
+        // 1. Missing Authorization header -> 401 Unauthorized (never returns stream key).
+        let (status, headers, body) = send_http_request(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{profile_req_body}",
+                profile_req_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status, 401);
+        assert!(headers.contains("WWW-Authenticate: Bearer"));
+        assert!(!body.contains("live_super_secret_stream_key_999"));
+
+        // 2. Wrong Bearer token -> 401 Unauthorized.
+        let (status, _, body) = post_mcp(
+            addr,
+            "wrong_token_value",
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "get_profile_settings", "arguments": {} }
+            }),
+        )
+        .await;
+        assert_eq!(status, 401);
+        assert!(!body.contains("live_super_secret_stream_key_999"));
+
+        // 3. Unauthenticated GET /health -> 401 Unauthorized.
+        let (status, _, _) = send_http_request(
+            addr,
+            &format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // 4. Browser cross-origin request with Origin header -> 403 Forbidden (even with valid token).
+        let (status, headers, _) = send_http_request(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{profile_req_body}",
+                profile_req_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert!(!headers.contains("Access-Control-Allow-Origin"));
+
+        // 5. Non-loopback Host header (DNS rebinding) -> 403 Forbidden.
+        let (status, _, _) = send_http_request(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: attacker.example:4456\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{profile_req_body}",
+                profile_req_body.len()
+            ),
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        handle.shutdown().await;
+    }
+
+    #[test]
+    fn mcp_profile_resource_and_tool_never_expose_stream_key_or_passwords() {
+        let engine = Arc::new(RwLock::new(StudioEngine::new_default()));
+        {
+            let mut eng = engine.write();
+            eng.profile.stream.service = "Twitch".to_owned();
+            eng.profile.stream.server =
+                "srt://ingest.example:9000?passphrase=top_secret_srt&streamid=secret_sid".to_owned();
+            eng.profile.stream.custom_server =
+                "rtmp://user:inline_pw@live.example/app".to_owned();
+            eng.profile.stream.stream_key = "live_123456_ultra_secret_key".to_owned();
+            eng.profile.stream.auth_password = "stream_auth_password_xyz".to_owned();
+            eng.profile.websocket.password = "websocket_password_abc".to_owned();
+            eng.profile.advanced_output.ffmpeg_url =
+                "rtmp://enc:ffmpeg_pw@out.example/live?token=abc123".to_owned();
+        }
+
+        // 1. robs://profile resource must redact every secret.
+        let res = handle_mcp_jsonrpc(
+            &engine,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "resources/read",
+                "params": { "uri": "robs://profile" }
+            }),
+        )
+        .expect("resources/read response");
+        let raw_text = res["result"]["contents"][0]["text"]
+            .as_str()
+            .expect("profile JSON text");
+        for forbidden in [
+            "live_123456_ultra_secret_key",
+            "stream_auth_password_xyz",
+            "websocket_password_abc",
+            "top_secret_srt",
+            "secret_sid",
+            "inline_pw",
+            "ffmpeg_pw",
+            "abc123",
+        ] {
+            assert!(
+                !raw_text.contains(forbidden),
+                "robs://profile leaked secret '{forbidden}'"
+            );
+        }
+        let parsed: Value = serde_json::from_str(raw_text).expect("valid JSON");
+        assert_eq!(parsed["stream"]["stream_key"], "[REDACTED]");
+        assert_eq!(parsed["stream"]["stream_key_configured"], true);
+        assert_eq!(parsed["stream"]["auth_password"], "[REDACTED]");
+        assert_eq!(parsed["stream"]["auth_password_configured"], true);
+        assert_eq!(parsed["websocket"]["password"], "[REDACTED]");
+        assert_eq!(parsed["websocket"]["password_configured"], true);
+
+        // 2. get_profile_settings tool must also redact every secret.
+        let (is_err, prof) = call_tool(&engine, None, 2, "get_profile_settings", json!({}));
+        assert!(!is_err);
+        let serialized = serde_json::to_string(&prof).unwrap();
+        for forbidden in [
+            "live_123456_ultra_secret_key",
+            "stream_auth_password_xyz",
+            "websocket_password_abc",
+            "top_secret_srt",
+            "inline_pw",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "get_profile_settings leaked secret '{forbidden}'"
+            );
+        }
+        assert_eq!(prof["stream"]["stream_key"], "[REDACTED]");
+        assert_eq!(prof["stream"]["stream_key_configured"], true);
+        assert_eq!(prof["websocket"]["password"], "[REDACTED]");
+        assert_eq!(prof["websocket"]["password_configured"], true);
     }
 }
