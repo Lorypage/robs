@@ -1,6 +1,6 @@
 //! Full 1:1 OBS Studio 32.0.2 9-tab Settings dialog for `robs-app`.
 //!
-//! Renders the classic left-sidebar (`145px`) + right-scroll-page + pinned `OK | Apply | Cancel`
+//! Renders the classic left-sidebar (`145px`) + right-scroll-page + pinned `OK | Cancel | Apply`
 //! Settings window covering all nine OBS Studio configuration pages:
 //! 1. **General** - language, updates, output confirmations & auto-record/replay, source snapping,
 //!    projectors, system tray, preview overflow/guides, importers, Studio Mode, and Multiview
@@ -340,6 +340,8 @@ struct SettingsDialogState {
     initialized: bool,
     global: GlobalConfig,
     profile: ProfileConfig,
+    saved_global: GlobalConfig,
+    saved_profile: ProfileConfig,
     adv_output_tab: AdvancedOutputTab,
     show_stream_key: bool,
     show_auth_password: bool,
@@ -363,6 +365,8 @@ impl Default for SettingsDialogState {
             initialized: false,
             global: GlobalConfig::default(),
             profile: ProfileConfig::default(),
+            saved_global: GlobalConfig::default(),
+            saved_profile: ProfileConfig::default(),
             adv_output_tab: AdvancedOutputTab::Streaming,
             show_stream_key: false,
             show_auth_password: false,
@@ -376,6 +380,70 @@ impl Default for SettingsDialogState {
             hotkey_filter_combo: None,
         }
     }
+}
+
+impl SettingsDialogState {
+    /// Captures the engine configuration as both the editable draft and the clean baseline.
+    fn load_from(&mut self, global: GlobalConfig, profile: ProfileConfig) {
+        self.saved_global = global.clone();
+        self.saved_profile = profile.clone();
+        self.global = global;
+        self.profile = profile;
+    }
+
+    /// Returns `true` when either the global or profile draft differs from the last applied state.
+    #[must_use]
+    fn has_unsaved_changes(&self) -> bool {
+        self.global != self.saved_global || self.profile != self.saved_profile
+    }
+
+    /// Promotes the current draft to the clean baseline after applying settings.
+    fn mark_saved(&mut self) {
+        self.saved_global = self.global.clone();
+        self.saved_profile = self.profile.clone();
+    }
+}
+
+/// Action returned by [`render_settings_footer_buttons`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct SettingsFooterAction {
+    ok_clicked: bool,
+    cancel_clicked: bool,
+    apply_clicked: bool,
+}
+
+/// Renders the OBS Studio Settings footer buttons in right-aligned `OK | Cancel | Apply` order.
+///
+/// The `Apply` button is disabled (grayed out) whenever `has_changes` is `false`.
+fn render_settings_footer_buttons(
+    ui: &mut egui::Ui,
+    has_changes: bool,
+) -> (SettingsFooterAction, egui::Response, egui::Response, egui::Response) {
+    let mut action = SettingsFooterAction::default();
+    let (apply_resp, cancel_resp, ok_resp) = ui
+        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // In right-to-left layout, buttons added first appear rightmost,
+            // producing visual left-to-right order: OK | Cancel | Apply.
+            let apply_resp = ui.add_enabled(has_changes, egui::Button::new("Apply"));
+            if apply_resp.clicked() {
+                action.apply_clicked = true;
+            }
+            let cancel_resp = ui.button("Cancel");
+            if cancel_resp.clicked() {
+                action.cancel_clicked = true;
+            }
+            let pal = active_palette(ui.ctx());
+            let ok_btn =
+                egui::Button::new(RichText::new("OK").color(pal.text_on_primary).strong())
+                    .fill(pal.primary);
+            let ok_resp = ui.add(ok_btn);
+            if ok_resp.clicked() {
+                action.ok_clicked = true;
+            }
+            (apply_resp, cancel_resp, ok_resp)
+        })
+        .inner;
+    (action, ok_resp, cancel_resp, apply_resp)
 }
 
 /// Returns the human-readable label for a recording format identifier across all 10 OBS formats.
@@ -622,8 +690,7 @@ pub fn render_settings_dialog(
     if !draft.initialized {
         {
             let engine = runtime.engine.read();
-            draft.global = engine.global.clone();
-            draft.profile = engine.profile.clone();
+            draft.load_from(engine.global.clone(), engine.profile.clone());
             draft.hotkey_snapshot = HotkeyCollectionSnapshot {
                 scenes: engine
                     .collection
@@ -653,10 +720,9 @@ pub fn render_settings_dialog(
         draft.initialized = true;
     }
 
+    let has_changes_before = draft.has_unsaved_changes();
     let mut open = ui_state.show_settings;
-    let mut should_apply = false;
-    let mut should_close = false;
-    let mut should_cancel = false;
+    let mut footer_action = SettingsFooterAction::default();
 
     egui::Window::new("Settings")
         .id(egui::Id::unique("robs_settings_window"))
@@ -669,30 +735,13 @@ pub fn render_settings_dialog(
         .show(ctx, |ui| {
             let footer_height = crate::dialogs::dialog_footer_height(ui);
 
-            // Footer strictly pinned to bottom with OK | Apply | Cancel.
+            // Footer strictly pinned to bottom with OBS Studio order: OK | Cancel | Apply.
             egui::Panel::bottom("robs_settings_footer")
                 .exact_size(footer_height)
                 .resizable(false)
                 .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
                 .show(ui, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
-                            should_cancel = true;
-                            should_close = true;
-                        }
-                        if ui.button("Apply").clicked() {
-                            should_apply = true;
-                        }
-                        let pal = active_palette(ui.ctx());
-                        let ok_btn = egui::Button::new(
-                            RichText::new("OK").color(pal.text_on_primary).strong(),
-                        )
-                        .fill(pal.primary);
-                        if ui.add(ok_btn).clicked() {
-                            should_apply = true;
-                            should_close = true;
-                        }
-                    });
+                    footer_action = render_settings_footer_buttons(ui, has_changes_before).0;
                 });
 
             // Left 145px category sidebar.
@@ -795,6 +844,16 @@ pub fn render_settings_dialog(
                 });
         });
 
+    // Re-evaluate dirty state after tab widgets run so the Apply button reflects edits immediately.
+    let has_changes_after = draft.has_unsaved_changes();
+    if has_changes_after != has_changes_before {
+        ctx.request_repaint();
+    }
+
+    let should_apply = (footer_action.apply_clicked || footer_action.ok_clicked) && has_changes_after;
+    let should_cancel = footer_action.cancel_clicked;
+    let should_close = footer_action.ok_clicked || footer_action.cancel_clicked;
+
     // Live-preview Appearance and Accessibility draft changes immediately while the dialog stays
     // open, and cleanly apply or revert on OK / Apply / Cancel / close.
     if should_apply {
@@ -808,6 +867,7 @@ pub fn render_settings_dialog(
             );
             engine.telemetry.target_fps = engine.profile.video.fps();
         }
+        draft.mark_saved();
         set_preview_theme_override(ctx, None);
         set_preview_accessibility_override(ctx, None);
         apply_obs_theme(ctx, &draft.global.ui);
@@ -821,6 +881,7 @@ pub fn render_settings_dialog(
                 .iter()
                 .map(|s| (s.id, s.name.clone()))
                 .collect();
+            ctx.request_repaint();
         }
         match runtime.save_all() {
             Ok(()) => ui_state.set_status("Settings saved"),
@@ -4669,14 +4730,7 @@ mod tests {
                             .resizable(false)
                             .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(8, 6)))
                             .show(ui, |ui| {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let _ = ui.button("Cancel");
-                                        let _ = ui.button("Apply");
-                                        let _ = ui.button("OK");
-                                    },
-                                );
+                                let _ = render_settings_footer_buttons(ui, false);
                             });
                         egui::Panel::left("test_settings_sidebar")
                             .exact_size(145.0)
@@ -4719,5 +4773,95 @@ mod tests {
                 "Settings window drifted from {settled:?} to {sz:?}: all={sizes:?}"
             );
         }
+    }
+
+    #[test]
+    fn settings_apply_dirty_tracking_transitions() {
+        let mut state = SettingsDialogState::default();
+        let global = GlobalConfig::default();
+        let profile = ProfileConfig::default();
+        state.load_from(global.clone(), profile.clone());
+        assert!(!state.has_unsaved_changes());
+
+        // Editing global settings marks dirty; reverting clears dirty.
+        state.global.hide_obs_from_capture = !state.global.hide_obs_from_capture;
+        assert!(state.has_unsaved_changes());
+        state.global.hide_obs_from_capture = global.hide_obs_from_capture;
+        assert!(!state.has_unsaved_changes());
+
+        // Editing profile settings marks dirty; mark_saved clears dirty.
+        state.profile.video.fps_num = 120;
+        assert!(state.has_unsaved_changes());
+        state.mark_saved();
+        assert!(!state.has_unsaved_changes());
+    }
+
+    #[test]
+    fn settings_footer_order_is_ok_cancel_apply_and_apply_disabled_when_clean() {
+        let ctx = egui::Context::default();
+        for has_changes in [false, true] {
+            let mut rects = None;
+            let mut apply_enabled = None;
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(600.0, 100.0),
+            ));
+            let mut out = ctx.run_ui(raw, |ui| {
+                let (_, ok_resp, cancel_resp, apply_resp) =
+                    render_settings_footer_buttons(ui, has_changes);
+                rects = Some((ok_resp.rect, cancel_resp.rect, apply_resp.rect));
+                apply_enabled = Some(apply_resp.enabled());
+            });
+            out.textures_delta.clear();
+
+            let (ok_rect, cancel_rect, apply_rect) = rects.expect("footer buttons rendered");
+            assert!(
+                ok_rect.right() <= cancel_rect.left(),
+                "expected OK to the left of Cancel: ok={ok_rect:?}, cancel={cancel_rect:?}"
+            );
+            assert!(
+                cancel_rect.right() <= apply_rect.left(),
+                "expected Cancel to the left of Apply: cancel={cancel_rect:?}, apply={apply_rect:?}"
+            );
+            assert_eq!(apply_enabled, Some(has_changes));
+        }
+    }
+
+    #[test]
+    fn rendering_settings_tabs_without_input_leaves_draft_clean() {
+        let ctx = egui::Context::default();
+        let mut state = SettingsDialogState::default();
+        state.load_from(GlobalConfig::default(), ProfileConfig::default());
+        let mut hotkey_filter = String::new();
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            render_general_tab(ui, &mut state.global);
+            render_appearance_tab(ui, &mut state.global);
+            render_stream_tab(
+                ui,
+                &mut state.profile,
+                &mut state.show_stream_key,
+                &mut state.show_auth_password,
+            );
+            render_output_tab(ui, &mut state.profile, &mut state.adv_output_tab);
+            render_video_tab(ui, &mut state.profile);
+            render_hotkeys_tab(
+                ui,
+                &mut state.profile,
+                &state.hotkey_snapshot,
+                &mut hotkey_filter,
+                &mut state.recording_hotkey,
+                &mut state.capturing_filter_hotkey,
+                &mut state.hotkey_filter_combo,
+            );
+            render_accessibility_tab(ui, &mut state.global.accessibility);
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            !state.has_unsaved_changes(),
+            "rendering settings tabs without user input unexpectedly mutated draft state"
+        );
     }
 }
