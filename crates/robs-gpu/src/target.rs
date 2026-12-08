@@ -487,7 +487,7 @@ pub struct AsyncReadbackRing {
 }
 
 /// Number of persistent staging slots maintained inside [`AsyncReadbackRing`].
-const ASYNC_READBACK_SLOTS: usize = 4;
+const ASYNC_READBACK_SLOTS: usize = 6;
 
 struct AsyncReadbackSlot {
     buffer: wgpu::Buffer,

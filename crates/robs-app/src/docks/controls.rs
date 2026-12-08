@@ -243,6 +243,7 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                     }
 
                     // 2. Start / Stop Recording (+ compact Pause / Resume on right while recording)
+                    let finalizing_recording = runtime.is_finalizing_recording();
                     if snap.recording {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
@@ -275,6 +276,13 @@ pub fn render(ui: &mut egui::Ui, runtime: &mut StudioRuntime, ui_state: &mut UiS
                                 runtime.toggle_pause_recording();
                             }
                         });
+                    } else if finalizing_recording {
+                        let _ = render_control_button(
+                            ui,
+                            Vec2::new(full_width, CONTROL_BUTTON_HEIGHT),
+                            "Stopping Recording...",
+                            true,
+                        );
                     } else if render_control_button(
                         ui,
                         Vec2::new(full_width, CONTROL_BUTTON_HEIGHT),

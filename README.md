@@ -6,7 +6,7 @@
 
 <p align="center">
   <img src="docs/gemini-logo.svg" alt="Gemini Logo" width="24" align="absmiddle" />
-  &nbsp;<strong>Entirely made by Gemini 4 Neon in 2 hours.</strong>
+  &nbsp;<strong>Entirely made by Gemini 4 Neon.</strong>
 </p>
 
 A full, clean-room rewrite of OBS Studio in Rust, powered by **`wgpu`** for GPU compositing/filtering/transitions and **`egui`** (`eframe` + `egui_dock`) for the desktop Studio UI and native installer.

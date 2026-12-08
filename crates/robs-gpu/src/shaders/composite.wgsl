@@ -16,7 +16,7 @@ struct CompositeUniforms {
     /// - `flags.x`: `0.0` = textured quad, `1.0` = solid color quad
     /// - `flags.y`: opacity scalar (typically `1.0`)
     /// - `flags.z`: `1.0` = premultiply straight alpha on sample, `0.0` = already premultiplied
-    /// - `flags.w`: reserved
+    /// - `flags.w`: `1.0` = force opaque alpha (`1.0`, for desktop/window BGRA captures), `0.0` = preserve source alpha
     flags: vec4<f32>,
 }
 
@@ -54,7 +54,12 @@ fn vs_quad(@builtin(vertex_index) vid: u32) -> VsOut {
 /// optional straight-to-premultiplied conversion, outputting premultiplied RGBA.
 @fragment
 fn fs_composite(in: VsOut) -> @location(0) vec4<f32> {
-    let sampled = textureSample(src_tex, src_sampler, in.uv);
+    let raw_sampled = textureSample(src_tex, src_sampler, in.uv);
+    let sampled = select(
+        raw_sampled,
+        vec4<f32>(raw_sampled.rgb, 1.0),
+        u.flags.w > 0.5,
+    );
     let premul_sample = select(
         sampled,
         vec4<f32>(sampled.rgb * sampled.a, sampled.a),

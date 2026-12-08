@@ -128,6 +128,10 @@ pub struct SourceTexture {
     pub width: u32,
     /// Height of the uploaded texture in pixels.
     pub height: u32,
+    /// Underlying GPU texture format (`Rgba8UnormSrgb` or `Bgra8UnormSrgb`).
+    pub format: wgpu::TextureFormat,
+    /// When `true`, forces alpha to `1.0` in the compositor shader (used for opaque desktop/WGC BGRA captures).
+    pub force_opaque: bool,
     /// Owning GPU 2D texture handle.
     pub texture: wgpu::Texture,
     /// Default 2D texture view covering mip level 0.
@@ -672,6 +676,44 @@ impl SceneCompositor {
         generation: u64,
         rgba: &[u8],
     ) -> GpuResult<()> {
+        self.upload_source_pixels(source_id, width, height, generation, rgba, self.format, false)
+    }
+
+    /// Uploads a tightly packed 8-bit opaque `BGRA8` image (e.g. from Windows Graphics Capture
+    /// or Win32 GDI) directly into a native `Bgra8UnormSrgb` GPU texture without CPU channel
+    /// swizzling, forcing alpha to `1.0` in the compositor shader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::InvalidDimensions`] if `width == 0`, `height == 0`, or stride
+    /// computation overflows, or [`GpuError::Other`] if `bgra.len() != width * height * 4`.
+    pub fn upload_source_bgra(
+        &mut self,
+        source_id: SourceId,
+        width: u32,
+        height: u32,
+        generation: u64,
+        bgra: &[u8],
+    ) -> GpuResult<()> {
+        let bgra_format = if self.format.is_srgb() {
+            wgpu::TextureFormat::Bgra8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Bgra8Unorm
+        };
+        self.upload_source_pixels(source_id, width, height, generation, bgra, bgra_format, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_source_pixels(
+        &mut self,
+        source_id: SourceId,
+        width: u32,
+        height: u32,
+        generation: u64,
+        pixels: &[u8],
+        tex_format: wgpu::TextureFormat,
+        force_opaque: bool,
+    ) -> GpuResult<()> {
         if width == 0 || height == 0 {
             return Err(GpuError::InvalidDimensions(width, height));
         }
@@ -683,15 +725,19 @@ impl SceneCompositor {
             .and_then(|px| px.checked_mul(4))
             .ok_or(GpuError::InvalidDimensions(width, height))?;
 
-        if rgba.len() != expected_len {
+        if pixels.len() != expected_len {
             return Err(GpuError::Other(format!(
-                "source RGBA upload size mismatch for {width}x{height}: expected {expected_len} bytes, got {}",
-                rgba.len()
+                "source pixel upload size mismatch for {width}x{height}: expected {expected_len} bytes, got {}",
+                pixels.len()
             )));
         }
 
         if let Some(existing) = self.sources.get_mut(&source_id) {
-            if existing.width == width && existing.height == height {
+            if existing.width == width
+                && existing.height == height
+                && existing.format == tex_format
+            {
+                existing.force_opaque = force_opaque;
                 if existing.generation == generation {
                     return Ok(());
                 }
@@ -702,7 +748,7 @@ impl SceneCompositor {
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
                     },
-                    rgba,
+                    pixels,
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(bytes_per_row),
@@ -729,7 +775,7 @@ impl SceneCompositor {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: self.format,
+            format: tex_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -741,7 +787,7 @@ impl SceneCompositor {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            rgba,
+            pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(bytes_per_row),
@@ -760,6 +806,8 @@ impl SceneCompositor {
             SourceTexture {
                 width,
                 height,
+                format: tex_format,
+                force_opaque,
                 texture,
                 view,
                 generation,
@@ -1079,6 +1127,7 @@ impl SceneCompositor {
                     elapsed_sec,
                 );
 
+                let opaque_flag = if src_tex.force_opaque { 1.0 } else { 0.0 };
                 if active_filters.is_empty() {
                     self.draw_quad(
                         encoder,
@@ -1091,13 +1140,14 @@ impl SceneCompositor {
                             mvp: mvp.to_cols_array_2d(),
                             uv_rect,
                             color: [1.0, 1.0, 1.0, 1.0],
-                            flags: [0.0, 1.0, 1.0, 0.0],
+                            flags: [0.0, 1.0, 1.0, opaque_flag],
                         },
                     );
                 } else {
                     let filtered_view = self.run_filter_chain_from_texture(
                         encoder,
                         &src_tex.view,
+                        opaque_flag,
                         &active_filters,
                     );
                     self.draw_quad(
@@ -1249,6 +1299,7 @@ impl SceneCompositor {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         src_view: &wgpu::TextureView,
+        opaque_flag: f32,
         active_filters: &[VideoFilterParams],
     ) -> &wgpu::TextureView {
         let fullscreen_mvp = ortho_2d(0.0, 1.0, 1.0, 0.0);
@@ -1263,7 +1314,7 @@ impl SceneCompositor {
                 mvp: fullscreen_mvp.to_cols_array_2d(),
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                 color: [1.0, 1.0, 1.0, 1.0],
-                flags: [0.0, 1.0, 1.0, 0.0],
+                flags: [0.0, 1.0, 1.0, opaque_flag],
             },
         );
         self.ping_pong_filters(encoder, active_filters)
@@ -1384,7 +1435,10 @@ impl SceneCompositor {
         encoder: &mut wgpu::CommandEncoder,
         scale_type: ScaleType,
     ) {
-        if self.base_size == self.output_size && scale_type == ScaleType::Disable {
+        // When canvas and output dimensions match 1:1 (e.g. 1920x1080 -> 1920x1080), always
+        // perform a bit-exact GPU copy just like OBS Studio instead of running a resampling
+        // filter pass (eliminates unnecessary bicubic/lanczos softening and GPU overhead).
+        if self.base_size == self.output_size {
             encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: self.program_target.texture(),

@@ -178,6 +178,16 @@ pub struct CapturedVideoFrame {
 }
 
 impl CapturedVideoFrame {
+    /// Converts this frame into packed premultiplied `Rgba8` bytes (`width * height * 4`),
+    /// moving the underlying buffer with zero copy when already `Rgba8`.
+    #[must_use]
+    pub fn into_premultiplied_rgba8(self) -> Vec<u8> {
+        match self.format {
+            CapturePixelFormat::Rgba8 => self.data,
+            _ => self.to_premultiplied_rgba8(),
+        }
+    }
+
     /// Converts this frame into packed premultiplied `Rgba8` bytes (`width * height * 4`).
     ///
     /// - [`CapturePixelFormat::Rgba8`]: returns a direct clone of [`Self::data`].
@@ -407,6 +417,22 @@ pub trait VideoCaptureSession: Send {
     ///
     /// Returns `Ok(None)` if no new frame is ready yet.
     fn try_next_frame(&mut self) -> CaptureResult<Option<CapturedVideoFrame>>;
+
+    /// Non-blocking poll for the next captured video frame that may reuse `reuse` as the
+    /// backing pixel allocation to eliminate per-frame heap/VM allocation overhead at high FPS.
+    fn try_next_frame_with_buf(&mut self, _reuse: Vec<u8>) -> CaptureResult<Option<CapturedVideoFrame>> {
+        self.try_next_frame()
+    }
+
+    /// Blocks up to `timeout` waiting for the backend to signal that a new frame is available.
+    ///
+    /// Event-driven backends (such as Windows Graphics Capture `FrameArrived`) wake immediately
+    /// when a frame arrives and return `true`; polling backends sleep for `timeout` and return
+    /// `false`.
+    fn wait_for_frame(&self, timeout: std::time::Duration) -> bool {
+        std::thread::sleep(timeout);
+        false
+    }
 }
 
 /// An active audio capture stream for a microphone, desktop loopback, or process loopback.

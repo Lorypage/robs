@@ -47,9 +47,10 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use robs_core::types::{ColorRange, ColorSpace, SpeakerLayout};
 use tracing::{debug, warn};
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -65,7 +66,7 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
 };
@@ -470,6 +471,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 /// Converts packed 32-bit `BGRA8` pixels into packed opaque `RGBA8` (`alpha = 255`).
+#[cfg(test)]
 fn bgra_to_opaque_rgba8(bgra: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(bgra.len());
     for px in bgra.chunks_exact(4) {
@@ -495,9 +497,52 @@ fn bgra_pitched_to_opaque_rgba8(
     bgra_pitched_subrect_to_opaque_rgba8(src, 0, 0, width, height, row_pitch)
 }
 
+/// Copies tightly packed 32-bit `BGRA8` rows out of a row-pitched mapped D3D11 staging
+/// texture into `dst` (reusing its existing allocation to avoid per-frame `VirtualAlloc`
+/// overhead at 240+ FPS, and avoiding CPU BGRA->RGBA channel swizzling because `wgpu`
+/// samples `Bgra8UnormSrgb` natively on the GPU).
+fn copy_pitched_bgra_into(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch: usize,
+    dst: &mut Vec<u8>,
+) -> bool {
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.saturating_mul(4);
+    if w == 0 || h == 0 || row_pitch < row_bytes {
+        dst.clear();
+        return false;
+    }
+    let total_bytes = row_bytes.saturating_mul(h);
+    dst.resize(total_bytes, 0);
+
+    if row_pitch == row_bytes {
+        if src.len() < total_bytes {
+            dst.clear();
+            return false;
+        }
+        dst.copy_from_slice(&src[..total_bytes]);
+        return true;
+    }
+
+    for y in 0..h {
+        let src_start = y.saturating_mul(row_pitch);
+        let Some(src_row) = src.get(src_start..src_start + row_bytes) else {
+            dst.clear();
+            return false;
+        };
+        let dst_start = y * row_bytes;
+        dst[dst_start..dst_start + row_bytes].copy_from_slice(src_row);
+    }
+    true
+}
+
 /// Converts a sub-rectangle `(crop_x, crop_y, width, height)` inside a row-pitched BGRA8
 /// buffer into tightly packed opaque `RGBA8` (`alpha = 255`), avoiding extra copies when
 /// cropping WGC window frames to their client area.
+#[cfg(test)]
 fn bgra_pitched_subrect_to_opaque_rgba8(
     src: &[u8],
     crop_x: u32,
@@ -1500,6 +1545,13 @@ impl VideoCaptureSession for WinGdiDisplaySession {
     }
 
     fn try_next_frame(&mut self) -> CaptureResult<Option<CapturedVideoFrame>> {
+        self.try_next_frame_with_buf(Vec::new())
+    }
+
+    fn try_next_frame_with_buf(
+        &mut self,
+        mut reuse: Vec<u8>,
+    ) -> CaptureResult<Option<CapturedVideoFrame>> {
         let (width, height) = self.surface.dimensions();
 
         // SAFETY: `surface.mem_dc()` and `screen_dc.hdc` are valid, exclusively owned DCs.
@@ -1540,7 +1592,9 @@ impl VideoCaptureSession for WinGdiDisplaySession {
             None
         };
 
-        let data = bgra_to_opaque_rgba8(self.surface.as_bgra_slice());
+        let bgra_slice = self.surface.as_bgra_slice();
+        reuse.clear();
+        reuse.extend_from_slice(bgra_slice);
         let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
         self.status = CaptureStatus::Active;
 
@@ -1548,10 +1602,10 @@ impl VideoCaptureSession for WinGdiDisplaySession {
             timestamp_ns,
             width,
             height,
-            format: CapturePixelFormat::Rgba8,
+            format: CapturePixelFormat::Bgra8,
             color_space: ColorSpace::Srgb,
             color_range: ColorRange::Full,
-            data,
+            data: reuse,
             cursor,
         }))
     }
@@ -1576,11 +1630,15 @@ impl Drop for MappedStagingGuard<'_> {
     }
 }
 
+/// Number of D3D11 capture buffers in WGC's frame pool (`3` prevents DWM backpressure at 240+ Hz).
+const WGC_FRAME_POOL_BUFFERS: i32 = 3;
+
 /// Native Windows 10 1903+ Windows Graphics Capture (WGC) session targeting a single `HWND`.
 ///
 /// Captures frames asynchronously from the Desktop Window Manager (DWM) compositor using a
-/// free-threaded `Direct3D11CaptureFramePool`, avoiding synchronous `WM_PRINT` / OpenGL /
-/// DirectX swapchain stalls on captured games and hardware-accelerated applications.
+/// free-threaded `Direct3D11CaptureFramePool` with event-driven `FrameArrived` signaling,
+/// client-area `CopySubresourceRegion`, and zero-swizzle `BGRA8` readback into recycled
+/// frame buffers to sustain 240+ FPS game capture with sub-millisecond CPU overhead.
 struct WgcWindowCapture {
     hwnd: HWND,
     d3d_device: ID3D11Device,
@@ -1588,6 +1646,8 @@ struct WgcWindowCapture {
     winrt_device: IDirect3DDevice,
     _item: GraphicsCaptureItem,
     frame_pool: Direct3D11CaptureFramePool,
+    frame_arrived_token: Option<i64>,
+    frame_signal: Arc<(Mutex<bool>, Condvar)>,
     session: GraphicsCaptureSession,
     pool_size: SizeInt32,
     staging_tex: Option<ID3D11Texture2D>,
@@ -1643,10 +1703,22 @@ impl WgcWindowCapture {
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            WGC_FRAME_POOL_BUFFERS,
             pool_size,
         )
         .map_err(|err| format!("Direct3D11CaptureFramePool::CreateFreeThreaded failed: {err}"))?;
+
+        let frame_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal_cb = Arc::clone(&frame_signal);
+        let handler = TypedEventHandler::<Direct3D11CaptureFramePool, windows::core::IInspectable>::new(
+            move |_, _| {
+                let mut ready = signal_cb.0.lock();
+                *ready = true;
+                signal_cb.1.notify_one();
+                Ok(())
+            },
+        );
+        let frame_arrived_token = frame_pool.FrameArrived(&handler).ok();
 
         let session = frame_pool
             .CreateCaptureSession(&item)
@@ -1657,6 +1729,9 @@ impl WgcWindowCapture {
         let _ = session.SetIsBorderRequired(false);
 
         if let Err(err) = session.StartCapture() {
+            if let Some(tok) = frame_arrived_token {
+                let _ = frame_pool.RemoveFrameArrived(tok);
+            }
             let _ = session.Close();
             let _ = frame_pool.Close();
             return Err(format!("GraphicsCaptureSession::StartCapture failed: {err}"));
@@ -1669,12 +1744,27 @@ impl WgcWindowCapture {
             winrt_device,
             _item: item,
             frame_pool,
+            frame_arrived_token,
+            frame_signal,
             session,
             pool_size,
             staging_tex: None,
             staging_size: (0, 0),
             device_lost: false,
         })
+    }
+
+    /// Blocks up to `timeout` waiting for WGC's `FrameArrived` event callback to signal a new frame.
+    fn wait_for_frame(&self, timeout: Duration) -> bool {
+        let mut ready = self.frame_signal.0.lock();
+        if *ready {
+            *ready = false;
+            return true;
+        }
+        let res = self.frame_signal.1.wait_for(&mut ready, timeout);
+        let got = *ready;
+        *ready = false;
+        got || !res.timed_out()
     }
 
     /// Updates whether the live system cursor is captured into WGC frames (best-effort).
@@ -1688,17 +1778,22 @@ impl WgcWindowCapture {
         self.device_lost
     }
 
-    /// Non-blocking poll for the newest captured frame, returning `(width, height, rgba8)`
+    /// Non-blocking poll for the newest captured frame, returning `(width, height, bgra8)`
     /// when a fresh frame has been presented, or `None` immediately if no new frame is ready.
     ///
-    /// When `crop_client_area` is `true`, crops out the Windows title bar and frame border
-    /// so game/client captures match OBS 1:1.
-    fn try_grab_rgba(&mut self, crop_client_area: bool) -> Option<(u32, u32, Vec<u8>)> {
+    /// When `crop_client_area` is `true`, copies ONLY the client-area sub-rectangle via
+    /// `CopySubresourceRegion` so Windows title bars and frame borders are excluded with
+    /// minimal PCIe bandwidth and zero CPU BGRA->RGBA swizzle.
+    fn try_grab_bgra(
+        &mut self,
+        crop_client_area: bool,
+        reuse: Vec<u8>,
+    ) -> Option<(u32, u32, Vec<u8>)> {
         ensure_thread_com_mta();
 
         let mut latest_frame = self.frame_pool.TryGetNextFrame().ok()?;
-        // Drain up to a bounded count so when 2 frames are queued we always present the newest
-        // frame for minimal capture latency and return stale buffer slots immediately.
+        // Drain up to a bounded count so when multiple frames are queued we always present the
+        // newest frame for minimal capture latency and return stale buffer slots immediately.
         for _ in 0..4 {
             match self.frame_pool.TryGetNextFrame() {
                 Ok(newer) => {
@@ -1709,16 +1804,18 @@ impl WgcWindowCapture {
             }
         }
 
-        let result = self.readback_frame(&latest_frame, crop_client_area);
+        let result = self.readback_frame(&latest_frame, crop_client_area, reuse);
         let _ = latest_frame.Close();
         result
     }
 
-    /// Reads back `frame` through a cached CPU-readable D3D11 staging texture into opaque `RGBA8`.
+    /// Reads back `frame` through a cached client-area-sized CPU-readable D3D11 staging
+    /// texture directly into tightly packed `BGRA8` inside `reuse` (zero CPU channel swap).
     fn readback_frame(
         &mut self,
         frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
         crop_client_area: bool,
+        mut reuse: Vec<u8>,
     ) -> Option<(u32, u32, Vec<u8>)> {
         let content_size = frame.ContentSize().ok()?;
         if content_size.Width <= 0 || content_size.Height <= 0 {
@@ -1745,7 +1842,7 @@ impl WgcWindowCapture {
                 .Recreate(
                     &self.winrt_device,
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
+                    WGC_FRAME_POOL_BUFFERS,
                     content_size,
                 )
                 .is_ok()
@@ -1763,11 +1860,20 @@ impl WgcWindowCapture {
             return None;
         }
 
-        // Reallocate staging texture only when source texture dimensions change.
-        if self.staging_tex.is_none() || self.staging_size != (src_desc.Width, src_desc.Height) {
+        let (crop_x, crop_y, final_w, final_h) = if crop_client_area {
+            wgc_client_area_subrect(self.hwnd, out_w, out_h).unwrap_or((0, 0, out_w, out_h))
+        } else {
+            (0, 0, out_w, out_h)
+        };
+        if final_w == 0 || final_h == 0 {
+            return None;
+        }
+
+        // Reallocate staging texture only when final cropped dimensions change.
+        if self.staging_tex.is_none() || self.staging_size != (final_w, final_h) {
             let staging_desc = D3D11_TEXTURE2D_DESC {
-                Width: src_desc.Width,
-                Height: src_desc.Height,
+                Width: final_w,
+                Height: final_h,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: src_desc.Format,
@@ -1781,7 +1887,7 @@ impl WgcWindowCapture {
                 MiscFlags: 0,
             };
             let mut new_staging: Option<ID3D11Texture2D> = None;
-            // SAFETY: `staging_desc` describes a valid single-mip staging texture matching `src_tex`.
+            // SAFETY: `staging_desc` describes a valid single-mip staging texture matching `src_tex` format.
             if unsafe {
                 self.d3d_device
                     .CreateTexture2D(&staging_desc, None, Some(&mut new_staging))
@@ -1794,16 +1900,46 @@ impl WgcWindowCapture {
                 return None;
             }
             self.staging_tex = new_staging;
-            self.staging_size = (src_desc.Width, src_desc.Height);
+            self.staging_size = (final_w, final_h);
         }
 
         let staging_tex = self.staging_tex.as_ref()?;
         let staging_res: ID3D11Resource = staging_tex.cast().ok()?;
         let src_res: ID3D11Resource = src_tex.cast().ok()?;
 
-        // SAFETY: Both textures are valid and have identical dimensions, format, and sample count.
-        unsafe {
-            self.d3d_context.CopyResource(&staging_res, &src_res);
+        // Copy only the target client-area sub-rectangle (or full texture when 1:1).
+        if crop_x == 0
+            && crop_y == 0
+            && final_w == src_desc.Width
+            && final_h == src_desc.Height
+        {
+            // SAFETY: Both textures are valid and have identical dimensions, format, and sample count.
+            unsafe {
+                self.d3d_context.CopyResource(&staging_res, &src_res);
+            }
+        } else {
+            let src_box = D3D11_BOX {
+                left: crop_x,
+                top: crop_y,
+                front: 0,
+                right: crop_x + final_w,
+                bottom: crop_y + final_h,
+                back: 1,
+            };
+            // SAFETY: `src_box` lies strictly within `src_desc.Width x src_desc.Height` and
+            // matches `staging_tex`'s `final_w x final_h` dimensions.
+            unsafe {
+                self.d3d_context.CopySubresourceRegion(
+                    &staging_res,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &src_res,
+                    0,
+                    Some(&src_box),
+                );
+            }
         }
 
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -1825,40 +1961,32 @@ impl WgcWindowCapture {
         };
 
         let row_pitch = mapped.RowPitch as usize;
-        let row_bytes = (out_w as usize).saturating_mul(4);
+        let row_bytes = (final_w as usize).saturating_mul(4);
         if mapped.pData.is_null() || row_pitch < row_bytes {
             return None;
         }
 
-        // Exact valid span covering rows `0..out_h` without over-reading trailing pitch padding
-        // on the final scanline.
-        let slice_len = (out_h as usize - 1)
+        let slice_len = (final_h as usize - 1)
             .saturating_mul(row_pitch)
             .saturating_add(row_bytes);
         // SAFETY: `mapped.pData` remains mapped and readable for `slice_len` bytes while
         // `_unmap_guard` is alive.
         let src_bytes = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), slice_len) };
 
-        let (crop_x, crop_y, final_w, final_h) = if crop_client_area {
-            wgc_client_area_subrect(self.hwnd, out_w, out_h).unwrap_or((0, 0, out_w, out_h))
-        } else {
-            (0, 0, out_w, out_h)
-        };
-
-        let rgba = bgra_pitched_subrect_to_opaque_rgba8(
-            src_bytes, crop_x, crop_y, final_w, final_h, row_pitch,
-        );
-        if rgba.len() != (final_w as usize) * (final_h as usize) * 4 {
+        if !copy_pitched_bgra_into(src_bytes, final_w, final_h, row_pitch, &mut reuse) {
             return None;
         }
 
-        Some((final_w, final_h, rgba))
+        Some((final_w, final_h, reuse))
     }
 }
 
 impl Drop for WgcWindowCapture {
     fn drop(&mut self) {
         ensure_thread_com_mta();
+        if let Some(tok) = self.frame_arrived_token.take() {
+            let _ = self.frame_pool.RemoveFrameArrived(tok);
+        }
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
     }
@@ -2106,6 +2234,22 @@ impl VideoCaptureSession for WinWindowSession {
     }
 
     fn try_next_frame(&mut self) -> CaptureResult<Option<CapturedVideoFrame>> {
+        self.try_next_frame_with_buf(Vec::new())
+    }
+
+    fn wait_for_frame(&self, timeout: Duration) -> bool {
+        if let Some(wgc) = &self.wgc {
+            wgc.wait_for_frame(timeout)
+        } else {
+            std::thread::sleep(timeout);
+            false
+        }
+    }
+
+    fn try_next_frame_with_buf(
+        &mut self,
+        mut reuse: Vec<u8>,
+    ) -> CaptureResult<Option<CapturedVideoFrame>> {
         let Some(hwnd) = self.ensure_target_hwnd() else {
             self.wgc = None;
             self.wgc_failed_hwnd = None;
@@ -2155,13 +2299,13 @@ impl VideoCaptureSession for WinWindowSession {
 
         if let Some(wgc) = self.wgc.as_mut() {
             self.status = CaptureStatus::Active;
-            if let Some((width, height, data)) = wgc.try_grab_rgba(self.client_area) {
+            if let Some((width, height, data)) = wgc.try_grab_bgra(self.client_area, reuse) {
                 let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
                 return Ok(Some(CapturedVideoFrame {
                     timestamp_ns,
                     width,
                     height,
-                    format: CapturePixelFormat::Rgba8,
+                    format: CapturePixelFormat::Bgra8,
                     color_space: ColorSpace::Srgb,
                     color_range: ColorRange::Full,
                     data,
@@ -2266,7 +2410,9 @@ impl VideoCaptureSession for WinWindowSession {
             None
         };
 
-        let data = bgra_to_opaque_rgba8(surface.as_bgra_slice());
+        let bgra_slice = surface.as_bgra_slice();
+        reuse.clear();
+        reuse.extend_from_slice(bgra_slice);
         let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
         self.status = CaptureStatus::Active;
 
@@ -2274,10 +2420,10 @@ impl VideoCaptureSession for WinWindowSession {
             timestamp_ns,
             width,
             height,
-            format: CapturePixelFormat::Rgba8,
+            format: CapturePixelFormat::Bgra8,
             color_space: ColorSpace::Srgb,
             color_range: ColorRange::Full,
-            data,
+            data: reuse,
             cursor,
         }))
     }
@@ -3271,15 +3417,14 @@ mod tests {
         wgc.set_cursor_visible(false);
         wgc.set_cursor_visible(true);
 
-        // Poll a few times without blocking; if a frame arrives validate RGBA8 invariants.
+        // Poll a few times without blocking; if a frame arrives validate BGRA8 invariants.
         for _ in 0..5 {
-            if let Some((w, h, rgba)) = wgc.try_grab_rgba(true) {
+            if let Some((w, h, bgra)) = wgc.try_grab_bgra(true, Vec::new()) {
                 assert!(w > 0 && h > 0);
-                assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
-                assert_eq!(rgba[3], 255);
+                assert_eq!(bgra.len(), (w as usize) * (h as usize) * 4);
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            let _ = wgc.wait_for_frame(Duration::from_millis(10));
         }
     }
 
@@ -3483,14 +3628,18 @@ mod tests {
             return;
         };
 
-        assert_eq!(frame.format, CapturePixelFormat::Rgba8);
+        assert!(matches!(
+            frame.format,
+            CapturePixelFormat::Rgba8 | CapturePixelFormat::Bgra8
+        ));
         assert!(frame.width > 0 && frame.height > 0);
         assert_eq!(
             frame.data.len(),
             (frame.width as usize) * (frame.height as usize) * 4
         );
-        // Alpha channel is forced opaque (255) for all pixels.
-        assert_eq!(frame.data[3], 255);
+        // Converted RGBA8 alpha channel is forced opaque (255) for all pixels.
+        let rgba = frame.to_premultiplied_rgba8();
+        assert_eq!(rgba[3], 255);
 
         session.set_cursor_visible(false).expect("disable cursor");
         let frame2 = session

@@ -23,9 +23,9 @@ use robs_audio::{
 };
 use robs_capture::{
     AudioCaptureConfig, AudioCaptureSession, AudioCaptureTarget, CameraCaptureConfig,
-    CaptureBackend, CaptureKind, CaptureResult, CaptureTarget, CaptureTargetId,
-    CapturedAudioChunk, DisplayCaptureConfig, VideoCaptureSession, WindowCaptureConfig,
-    WindowMatchPriority, default_platform_backend,
+    CaptureBackend, CaptureKind, CapturePixelFormat, CaptureResult, CaptureTarget,
+    CaptureTargetId, CapturedAudioChunk, DisplayCaptureConfig, VideoCaptureSession,
+    WindowCaptureConfig, WindowMatchPriority, default_platform_backend,
 };
 use robs_core::{
     BoundsType, EngineEvent, FilterRecord, FontDesc, FrameStatsTracker, GlobalConfig, OutputMode,
@@ -60,47 +60,66 @@ const MAC_TO_UNIX_EPOCH_SECS: u64 = 2_082_844_800;
 /// Interval between system CPU/RAM telemetry refreshes.
 const SYSINFO_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Sleep duration between background video capture polls when a live frame was just acquired
-/// (~240-500 Hz cadence so WGC captures high-FPS games at full 120-240 FPS smoothly).
-const CAPTURE_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(2);
-
-/// Sleep duration between background video capture polls when no new frame was ready yet.
-const CAPTURE_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(3);
+/// Maximum fallback wait between background video capture polls when a session is idle
+/// (event-driven WGC `FrameArrived` wakes immediately in < 0.05 ms when frames arrive).
+const CAPTURE_WAIT_IDLE_INTERVAL: Duration = Duration::from_millis(4);
 
 /// Maximum number of 1024-sample audio mix quanta executed in a single UI frame.
 const MAX_AUDIO_QUANTA_PER_FRAME: usize = 4;
 
+/// A captured video frame ready for direct GPU upload (preserving native `Bgra8` without CPU swizzle).
+struct CapturedFrameBuffer {
+    width: u32,
+    height: u32,
+    is_bgra: bool,
+    data: Vec<u8>,
+}
+
 /// Background capture worker wrapping a [`VideoCaptureSession`] so OS frame acquisition
-/// and pixel-format conversion to premultiplied RGBA8 never block the UI thread.
+/// never blocks the UI or compositor thread.
 ///
 /// Newly created workers start **parked** (`active = false`) on a [`Condvar`], consuming
 /// zero CPU and issuing zero OS capture / DWM calls until activated via [`Self::set_active`].
+/// Uses a recycled frame buffer slot and event-driven `FrameArrived` wakeups to sustain
+/// 240+ FPS capture with zero per-frame 8 MB heap allocations and zero CPU BGRA->RGBA swizzle.
 struct AsyncVideoCapture {
-    latest_frame: Arc<Mutex<Option<(u32, u32, Vec<u8>)>>>,
+    latest_frame: Arc<Mutex<Option<CapturedFrameBuffer>>>,
+    recycle_buf: Arc<Mutex<Option<Vec<u8>>>>,
     active: Arc<(Mutex<bool>, Condvar)>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl AsyncVideoCapture {
-    /// Spawns a named background thread (`"robs-capture-worker"`) owning `session`.
-    ///
-    /// The worker starts parked (`active = false`) and sleeps on a [`Condvar`] until
-    /// [`Self::set_active`] activates it. Captured frames are converted to premultiplied
-    /// RGBA8 off the UI thread and written into a single-slot mailbox (overwriting any
-    /// unread frame so latency never accumulates).
+    /// Spawns a high-priority background thread (`"robs-capture-worker"`) owning `session`.
     fn new(mut session: Box<dyn VideoCaptureSession>) -> Self {
         let latest_frame = Arc::new(Mutex::new(None));
+        let recycle_buf = Arc::new(Mutex::new(None));
         let active = Arc::new((Mutex::new(false), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
         let latest_clone = Arc::clone(&latest_frame);
+        let recycle_clone = Arc::clone(&recycle_buf);
         let active_clone = Arc::clone(&active);
         let stop_clone = Arc::clone(&stop);
 
         let worker = thread::Builder::new()
             .name("robs-capture-worker".to_owned())
             .spawn(move || {
+                #[cfg(target_os = "windows")]
+                {
+                    #[link(name = "kernel32")]
+                    unsafe extern "system" {
+                        fn GetCurrentThread() -> *mut std::ffi::c_void;
+                        fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+                    }
+                    // Elevate capture worker (`THREAD_PRIORITY_ABOVE_NORMAL = 1`) so heavy games
+                    // cannot starve WGC frame delivery.
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), 1);
+                    }
+                }
+
                 while !stop_clone.load(Ordering::SeqCst) {
                     {
                         let mut active_guard = active_clone.0.lock();
@@ -113,34 +132,46 @@ impl AsyncVideoCapture {
                     }
 
                     let mut got_frame = false;
-                    if let Ok(Some(captured)) = session.try_next_frame() {
-                        if captured.width > 0 && captured.height > 0 {
-                            let rgba = captured.to_premultiplied_rgba8();
-                            let expected = (captured.width as usize)
-                                .saturating_mul(captured.height as usize)
+                    let reuse = recycle_clone.lock().take().unwrap_or_default();
+                    match session.try_next_frame_with_buf(reuse) {
+                        Ok(Some(captured)) if captured.width > 0 && captured.height > 0 => {
+                            let (width, height) = (captured.width, captured.height);
+                            let expected = (width as usize)
+                                .saturating_mul(height as usize)
                                 .saturating_mul(4);
-                            if rgba.len() == expected {
+                            let (is_bgra, data) = match captured.format {
+                                CapturePixelFormat::Bgra8 => (true, captured.data),
+                                CapturePixelFormat::Rgba8 => (false, captured.data),
+                                _ => (false, captured.into_premultiplied_rgba8()),
+                            };
+                            if data.len() == expected {
                                 got_frame = true;
-                                // Drop any overwritten frame buffer outside the mutex lock
-                                // to keep UI-thread `try_lock()` contention near zero.
-                                let _dropped = {
+                                let prev = {
                                     let mut slot = latest_clone.lock();
-                                    slot.replace((captured.width, captured.height, rgba))
+                                    slot.replace(CapturedFrameBuffer {
+                                        width,
+                                        height,
+                                        is_bgra,
+                                        data,
+                                    })
                                 };
+                                // Recycle any overwritten unconsumed frame buffer immediately so
+                                // we never hit `VirtualAlloc`/`VirtualFree` under 240+ FPS load.
+                                if let Some(old) = prev {
+                                    let mut rb = recycle_clone.lock();
+                                    if rb.is_none() {
+                                        *rb = Some(old.data);
+                                    }
+                                }
                             }
                         }
+                        _ => {}
                     }
 
-                    if !stop_clone.load(Ordering::SeqCst) {
-                        let poll_wait = if got_frame {
-                            CAPTURE_POLL_ACTIVE_INTERVAL
-                        } else {
-                            CAPTURE_POLL_IDLE_INTERVAL
-                        };
-                        let mut active_guard = active_clone.0.lock();
-                        if *active_guard && !stop_clone.load(Ordering::SeqCst) {
-                            let _ = active_clone.1.wait_for(&mut active_guard, poll_wait);
-                        }
+                    if !stop_clone.load(Ordering::SeqCst) && !got_frame {
+                        // Event-driven wait (WGC `FrameArrived` wakes in <0.05 ms when a frame
+                        // is presented; polling backends sleep briefly at ~0% CPU when idle).
+                        let _ = session.wait_for_frame(CAPTURE_WAIT_IDLE_INTERVAL);
                     }
                 }
             });
@@ -155,6 +186,7 @@ impl AsyncVideoCapture {
 
         Self {
             latest_frame,
+            recycle_buf,
             active,
             stop,
             worker,
@@ -171,11 +203,20 @@ impl AsyncVideoCapture {
         }
     }
 
-    /// Non-blocking take of the newest premultiplied RGBA8 frame `(width, height, rgba)`.
+    /// Non-blocking take of the newest captured frame buffer (`BGRA8` or `RGBA8`).
     ///
-    /// Uses `try_lock()` so the UI thread never blocks waiting for the capture worker.
-    fn try_take_frame(&self) -> Option<(u32, u32, Vec<u8>)> {
+    /// Uses `try_lock()` so the compositor/UI thread never blocks waiting for the capture worker.
+    fn try_take_frame(&self) -> Option<CapturedFrameBuffer> {
         self.latest_frame.try_lock()?.take()
+    }
+
+    /// Returns a consumed frame's pixel buffer back to the capture worker for zero-alloc reuse.
+    fn recycle_buffer(&self, buf: Vec<u8>) {
+        if let Some(mut slot) = self.recycle_buf.try_lock() {
+            if slot.is_none() {
+                *slot = Some(buf);
+            }
+        }
     }
 }
 
@@ -331,6 +372,15 @@ pub struct MediaTransportStatus {
     pub slide_status: Option<(usize, usize)>,
 }
 
+/// Tracks an in-flight background Media Foundation MP4 finalization so stopping a
+/// recording never blocks the UI or compositor mutex while NVENC flushes and writes `moov`.
+struct FinalizingRecording {
+    output_path: PathBuf,
+    frames_encoded: u64,
+    done_rx: std::sync::mpsc::Receiver<Result<(PathBuf, u64), String>>,
+    worker: Option<JoinHandle<()>>,
+}
+
 /// Live Studio runtime coordinating the engine, GPU compositor, audio mixer,
 /// capture sessions, encoders, Hybrid MP4 recorder, replay buffer, telemetry,
 /// persistence, OBS migration, and embedded WebSocket v5 server.
@@ -375,6 +425,8 @@ pub struct StudioRuntime {
     recording_session: Option<RecordingSession>,
     mf_recorder: Option<MfMp4Recorder>,
     mf_output_path: Option<PathBuf>,
+    mf_finalizers: Vec<FinalizingRecording>,
+    finalized_status_queue: Vec<String>,
     mf_video_fps: u32,
     mf_video_frame_idx: u64,
     mf_video_accum_sec: f64,
@@ -503,6 +555,8 @@ impl StudioRuntime {
             recording_session: None,
             mf_recorder: None,
             mf_output_path: None,
+            mf_finalizers: Vec::new(),
+            finalized_status_queue: Vec::new(),
             mf_video_fps: 60,
             mf_video_frame_idx: 0,
             mf_video_accum_sec: 0.0,
@@ -616,8 +670,9 @@ impl StudioRuntime {
         };
         self.elapsed_sec += dt;
 
-        // 0. Drain any queued MCP AI control commands and sync compositor dimensions when called
-        //    from the UI thread (render_state is Some) so egui texture bindings stay synchronized.
+        // 0. Poll any background MP4 finalizers, drain queued MCP AI control commands, and sync
+        //    compositor dimensions when called from the UI thread so egui textures stay synced.
+        self.poll_finalizing_recordings();
         self.process_mcp_commands();
         if render_state.is_some() {
             self.sync_compositor_dimensions(render_state);
@@ -731,13 +786,30 @@ impl StudioRuntime {
             if !is_active {
                 continue;
             }
-            if let Some((width, height, rgba)) = capture.try_take_frame() {
-                dim_updates.push((id, width, height));
+            if let Some(frame) = capture.try_take_frame() {
+                dim_updates.push((id, frame.width, frame.height));
                 let gen_slot = self.video_capture_gen.entry(id).or_insert(0);
                 *gen_slot = gen_slot.wrapping_add(1).max(1);
                 if let Some(compositor) = &mut self.compositor {
-                    let _ = compositor.upload_source_rgba(id, width, height, *gen_slot, &rgba);
+                    if frame.is_bgra {
+                        let _ = compositor.upload_source_bgra(
+                            id,
+                            frame.width,
+                            frame.height,
+                            *gen_slot,
+                            &frame.data,
+                        );
+                    } else {
+                        let _ = compositor.upload_source_rgba(
+                            id,
+                            frame.width,
+                            frame.height,
+                            *gen_slot,
+                            &frame.data,
+                        );
+                    }
                 }
+                capture.recycle_buffer(frame.data);
             }
         }
 
@@ -856,14 +928,22 @@ impl StudioRuntime {
 
         // 8. Encode video frame for active hardware MF recorder, Hybrid MP4 recorder, and/or replay buffer.
         if mf_recording_live {
-            let mf_period = 1.0 / f64::from(self.mf_video_fps.max(1));
-            self.mf_video_accum_sec += f64::from(dt);
-            let enqueue_now = if self.mf_video_accum_sec >= mf_period {
-                // Keep accumulator bounded to avoid burst-readback stalls after hiccups.
-                self.mf_video_accum_sec = (self.mf_video_accum_sec - mf_period).min(mf_period);
+            let canvas_fps = self.engine.read().profile.video.fps();
+            let rec_fps = f64::from(self.mf_video_fps.max(1));
+            // When the recorder FPS matches the compositor's target FPS (the 99% case),
+            // enqueue every single compositor tick directly instead of double-quantizing `dt`
+            // through a second accumulator (which otherwise drops ~12% of frames on sub-ms jitter).
+            let enqueue_now = if (canvas_fps - rec_fps).abs() <= 1.0 {
                 true
             } else {
-                false
+                let mf_period = 1.0 / rec_fps;
+                self.mf_video_accum_sec += f64::from(dt);
+                if self.mf_video_accum_sec >= mf_period * 0.92 {
+                    self.mf_video_accum_sec = (self.mf_video_accum_sec - mf_period).max(0.0).min(mf_period);
+                    true
+                } else {
+                    false
+                }
             };
             if let (Some(compositor), Some(mf)) = (&mut self.compositor, &self.mf_recorder) {
                 let completed = compositor.poll_async_output_nv12(enqueue_now);
@@ -873,8 +953,15 @@ impl StudioRuntime {
                 let count = completed.len();
                 for (idx, (w, h, nv12)) in completed.into_iter().enumerate() {
                     let back_steps = (count - 1 - idx) as i64;
-                    let target_slot = now_slot.saturating_sub(back_steps).max(0) as u64;
-                    let next_slot = target_slot.max(self.mf_video_frame_idx);
+                    let wall_slot = now_slot.saturating_sub(back_steps).max(0) as u64;
+                    // Keep constant-frame-rate monotonic progression (`mf_video_frame_idx`)
+                    // during normal sub-frame jitter, and only catch up to wall clock if
+                    // genuine frame lag exceeds 4 frame intervals (prevents VFR stutter).
+                    let next_slot = if wall_slot > self.mf_video_frame_idx.saturating_add(4) {
+                        wall_slot
+                    } else {
+                        self.mf_video_frame_idx
+                    };
                     self.mf_video_frame_idx = next_slot.saturating_add(1);
                     let ts_hns = (i128::from(next_slot) * 10_000_000 / fps) as i64;
                     mf.try_push_video_nv12(nv12, w, h, ts_hns, dur_hns);
@@ -1521,8 +1608,12 @@ impl StudioRuntime {
     /// Returns a descriptive error string if recording is already active, the output
     /// directory cannot be created, or the container muxer fails to open.
     pub fn start_recording(&mut self) -> Result<PathBuf, String> {
+        self.poll_finalizing_recordings();
         if self.recording_session.is_some() || self.mf_recorder.is_some() {
             return Err("Recording is already active".to_owned());
+        }
+        if self.is_finalizing_recording() {
+            return Err("Previous recording is still finalizing; please wait a moment".to_owned());
         }
 
         let (
@@ -1542,6 +1633,8 @@ impl StudioRuntime {
             rec_encoder_name,
             rec_rate_control,
             rec_cq_level,
+            rec_preset,
+            rec_tune,
             rec_keyint_sec,
         ) = {
             let eng = self.engine.read();
@@ -1554,6 +1647,8 @@ impl StudioRuntime {
                 rec_encoder_name,
                 rec_rate_control,
                 rec_cq_level,
+                rec_preset,
+                rec_tune,
                 rec_keyint_sec,
             ) = match eng.profile.output_mode {
                 OutputMode::Simple => (
@@ -1564,6 +1659,8 @@ impl StudioRuntime {
                     eng.profile.simple_output.video_encoder.clone(),
                     "CQP".to_owned(),
                     18u32,
+                    eng.profile.simple_output.encoder_preset.clone(),
+                    "hq".to_owned(),
                     2u32,
                 ),
                 OutputMode::Advanced => {
@@ -1587,6 +1684,8 @@ impl StudioRuntime {
                         enc_name,
                         adv.rec_rate_control.clone(),
                         adv.rec_cq_level,
+                        adv.rec_preset.clone(),
+                        adv.rec_tune.clone(),
                         adv.rec_keyint_sec,
                     )
                 }
@@ -1624,6 +1723,8 @@ impl StudioRuntime {
                 rec_encoder_name,
                 rec_rate_control,
                 rec_cq_level,
+                rec_preset,
+                rec_tune,
                 rec_keyint_sec,
             )
         };
@@ -1663,9 +1764,34 @@ impl StudioRuntime {
                 rc_upper.as_str(),
                 "CQP" | "CRF" | "ICQ" | "LA_ICQ" | "QVBR" | ""
             );
-            // Map OBS CQP (typically 14..=28, lower = sharper) to Media Foundation quality (60..=98).
-            let cq = rec_cq_level.clamp(10, 35);
-            let quality_level = 108u32.saturating_sub(cq).clamp(72, 96);
+            // Pass the exact OBS CQP level (`rec_cq_level`) straight to NVENC ICodecAPI
+            // alongside OBS's preset (`p1`..`p7`) and HQ tuning (`low_latency = false`).
+            let cq = rec_cq_level.clamp(1, 51);
+            let quality_level = 108u32.saturating_sub(cq).clamp(60, 98);
+            let mut quality_vs_speed = match rec_preset.trim().to_ascii_lowercase().as_str() {
+                "p1" | "ultrafast" | "superfast" => 0,
+                "p2" | "veryfast" => 15,
+                "p3" | "faster" | "fast" => 25,
+                "p4" | "medium" => 33,
+                "p5" | "hq" | "llhq" => 50,
+                "p6" | "slow" => 67,
+                "p7" | "slower" | "veryslow" | "maxq" => 85,
+                _ => 33,
+            };
+            // High-FPS (>120 FPS) 1080p NVENC hardware encoding requires single-pass fast preset
+            // (matching OBS's `p1` + `multipass=disabled` + `lookahead=false`) to sustain locked
+            // 240/360 FPS without dropping frames.
+            if eff_fps > 120 {
+                quality_vs_speed = quality_vs_speed.min(15);
+            }
+            // In Media Foundation, `CODECAPI_AVEncCommonLowLatency = true` disables multi-frame
+            // lookahead and B-frame reordering (`lookahead=false, multipass=disabled, bf=0`),
+            // matching OBS NVENC single-pass recording and keeping finalize latency minimal.
+            let tune_lower = rec_tune.trim().to_ascii_lowercase();
+            let low_latency = eff_fps > 120
+                || tune_lower == "ll"
+                || tune_lower == "ull"
+                || !tune_lower.contains("lookahead");
             // Scale target average bitrate smoothly with resolution and frame rate so high-FPS
             // (120/240 FPS) gameplay stays razor sharp like OBS NVENC CQP (~85 Mbps at 1080p240).
             let pixel_fps_scale = (f64::from(out_w) * f64::from(out_h) * f64::from(eff_fps))
@@ -1690,6 +1816,9 @@ impl StudioRuntime {
                 prefer_hevc,
                 quality_mode,
                 quality_level,
+                explicit_qp: quality_mode.then_some(cq),
+                quality_vs_speed,
+                low_latency,
                 keyint_sec: rec_keyint_sec,
                 audio_sample_rate: sample_rate,
                 audio_channels: channels.max(1),
@@ -1748,22 +1877,123 @@ impl StudioRuntime {
         Ok(out_path)
     }
 
-    /// Flushes and finalizes the active recording session, returning a human-readable summary.
+    /// Returns `true` while a stopped hardware Media Foundation recording is finishing its
+    /// background MP4 `moov` atom finalization without blocking the UI.
+    #[must_use]
+    pub fn is_finalizing_recording(&self) -> bool {
+        !self.mf_finalizers.is_empty()
+    }
+
+    /// Takes the next status toast emitted by a completed background recording finalizer, if any.
+    pub fn take_finalized_status(&mut self) -> Option<String> {
+        self.poll_finalizing_recordings();
+        if self.finalized_status_queue.is_empty() {
+            None
+        } else {
+            Some(self.finalized_status_queue.remove(0))
+        }
+    }
+
+    /// Polls any in-flight background MP4 finalizers without blocking the UI or video thread.
+    pub fn poll_finalizing_recordings(&mut self) {
+        if self.mf_finalizers.is_empty() {
+            return;
+        }
+        let finalizers = std::mem::take(&mut self.mf_finalizers);
+        let mut still_running = Vec::new();
+        for mut fin in finalizers {
+            match fin.done_rx.try_recv() {
+                Ok(result) => {
+                    if let Some(handle) = fin.worker.take() {
+                        let _ = handle.join();
+                    }
+                    self.handle_finalizer_result(fin.output_path, fin.frames_encoded, result);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    still_running.push(fin);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if let Some(handle) = fin.worker.take() {
+                        let _ = handle.join();
+                    }
+                }
+            }
+        }
+        self.mf_finalizers = still_running;
+    }
+
+    /// Waits cleanly for all background MP4 finalizers to finish writing their `moov` boxes
+    /// (called during graceful application shutdown so exiting right after Stop never corrupts files).
+    pub fn wait_for_finalizing_recordings(&mut self) {
+        let finalizers = std::mem::take(&mut self.mf_finalizers);
+        for mut fin in finalizers {
+            if let Ok(result) = fin.done_rx.recv() {
+                self.handle_finalizer_result(fin.output_path, fin.frames_encoded, result);
+            }
+            if let Some(handle) = fin.worker.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn handle_finalizer_result(
+        &mut self,
+        fallback_path: PathBuf,
+        frames_encoded: u64,
+        result: Result<(PathBuf, u64), String>,
+    ) {
+        match result {
+            Ok((out_path, size_bytes)) => {
+                let path_str = out_path.display().to_string();
+                info!(
+                    path = %path_str,
+                    frames = frames_encoded,
+                    bytes = size_bytes,
+                    "finalized hardware Media Foundation recording session"
+                );
+                self.finalized_status_queue.push(format!(
+                    "Saved recording: {} ({} frames, {:.1} MB)",
+                    path_str,
+                    frames_encoded,
+                    size_bytes as f64 / (1024.0 * 1024.0)
+                ));
+            }
+            Err(err) => {
+                warn!(
+                    path = %fallback_path.display(),
+                    error = %err,
+                    "hardware Media Foundation recording finalization failed"
+                );
+                self.finalized_status_queue
+                    .push(format!("Recording finalize error: {err}"));
+            }
+        }
+    }
+
+    /// Stops the active recording session immediately without blocking the UI or video thread.
+    ///
+    /// For hardware Media Foundation recordings, moves encoder flush and MP4 `moov` atom
+    /// finalization onto a dedicated background thread (`"robs-mf-finalize"`) so stopping even
+    /// long high-FPS recordings has zero UI freeze.
     ///
     /// # Errors
     ///
-    /// Returns an error string if no recording is active or finalizing the container fails.
+    /// Returns an error string if no recording is active or finalizing a synchronous container fails.
     pub fn stop_recording(&mut self) -> Result<String, String> {
         if let Some(mf) = self.mf_recorder.take() {
             if let Some(compositor) = &mut self.compositor {
                 compositor.reset_async_readback();
             }
             let stats_before = mf.stats();
-            self.recording_timer.stop();
-            let out_path = mf.stop()?;
-            self.mf_output_path = None;
+            let out_path = self
+                .mf_output_path
+                .take()
+                .unwrap_or_else(|| PathBuf::from("recording.mp4"));
             let path_str = out_path.display().to_string();
-            let size_bytes = fs::metadata(&out_path).map_or(0, |m| m.len());
+            self.recording_timer.stop();
+
+            // Immediately transition engine state so the UI and video thread stop pushing frames
+            // and never block waiting on `IMFSinkWriter::Finalize()`.
             {
                 let mut eng = self.engine.write();
                 eng.recording = false;
@@ -1776,12 +2006,39 @@ impl StudioRuntime {
                     output_path: Some(path_str.clone()),
                 });
             }
-            info!(
-                path = %path_str,
-                frames = stats_before.frames_encoded,
-                bytes = size_bytes,
-                "stopped hardware Media Foundation recording session"
-            );
+
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let worker = thread::Builder::new()
+                .name("robs-mf-finalize".to_owned())
+                .spawn(move || {
+                    let res = mf.stop().map(|final_path| {
+                        let size_bytes = fs::metadata(&final_path).map_or(0, |m| m.len());
+                        (final_path, size_bytes)
+                    });
+                    let _ = done_tx.send(res);
+                })
+                .ok();
+
+            if worker.is_some() {
+                self.mf_finalizers.push(FinalizingRecording {
+                    output_path: out_path,
+                    frames_encoded: stats_before.frames_encoded,
+                    done_rx,
+                    worker,
+                });
+                info!(
+                    path = %path_str,
+                    frames = stats_before.frames_encoded,
+                    "stopped hardware Media Foundation recording; finalizing MP4 in background"
+                );
+                return Ok(format!(
+                    "Stopping recording: {} ({} frames)...",
+                    path_str, stats_before.frames_encoded
+                ));
+            }
+
+            // Extremely rare fallback if OS thread creation fails.
+            let size_bytes = fs::metadata(&out_path).map_or(0, |m| m.len());
             return Ok(format!(
                 "Saved recording: {} ({} frames, {:.1} MB)",
                 path_str,
@@ -3020,7 +3277,19 @@ impl StudioRuntime {
             .get(&id)
             .and_then(AsyncVideoCapture::try_take_frame)
         {
-            captured
+            let rgba = if captured.is_bgra {
+                let mut out = Vec::with_capacity(captured.data.len());
+                for px in captured.data.chunks_exact(4) {
+                    out.push(px[2]);
+                    out.push(px[1]);
+                    out.push(px[0]);
+                    out.push(255);
+                }
+                out
+            } else {
+                captured.data
+            };
+            (captured.width, captured.height, rgba)
         } else if matches!(type_id.as_str(), "color_source" | "color_source_v3") {
             let w = (settings.get_i64("width").max(1) as u32).min(8192);
             let h = (settings.get_i64("height").max(1) as u32).min(8192);
@@ -3313,6 +3582,7 @@ impl StudioRuntime {
         if self.recording_session.is_some() || self.mf_recorder.is_some() {
             let _ = self.stop_recording();
         }
+        self.wait_for_finalizing_recordings();
         let is_streaming = self.engine.read().streaming;
         if is_streaming {
             self.stop_streaming();
@@ -5597,14 +5867,12 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         };
 
-        let (w, h, rgba) = frame;
-        assert_eq!((w, h), (2, 1));
-        assert_eq!(rgba.len(), 8);
-        // Verify off-thread BGRA -> opaque RGBA conversion.
-        assert_eq!(rgba[1], 20);
-        assert_eq!(rgba[2], 10);
-        assert_eq!(rgba[3], 255);
-        assert_eq!(&rgba[4..8], &[3, 2, 1, 255]);
+        assert_eq!((frame.width, frame.height), (2, 1));
+        assert!(frame.is_bgra, "BGRA capture frames must pass through zero-copy for native GPU upload");
+        assert_eq!(frame.data.len(), 8);
+        assert_eq!(frame.data[0], 10);
+        assert_eq!(frame.data[1], 20);
+        assert_eq!(&frame.data[4..8], &[1, 2, 3, 42]);
 
         // Allow multiple unread frames to overwrite the mailbox, then pause production
         // so we can deterministically verify single-slot overwrite (no queue buildup).

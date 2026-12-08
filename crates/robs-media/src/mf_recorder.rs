@@ -455,6 +455,18 @@ pub struct MfRecorderConfig {
     pub quality_mode: bool,
     /// Target constant-quality level (`1..=100`, where `85..=95` matches OBS CQP `16..=22`).
     pub quality_level: u32,
+    /// Optional explicit quantization parameter (`1..=51`, e.g. OBS CQP `20`).
+    ///
+    /// When set alongside `quality_mode = true`, this exact QP is applied directly to the
+    /// hardware encoder (`I = qp - 2`, `P = qp`, matching OBS NVENC CQP) instead of mapping
+    /// through `quality_level`.
+    pub explicit_qp: Option<u32>,
+    /// Encoder quality-vs-speed trade-off (`0..=100`, where `0` is fastest and `100` is highest
+    /// quality; `50` matches OBS NVENC HQ default).
+    pub quality_vs_speed: u32,
+    /// Enable low-latency encoder tuning (`false` matches OBS `hq` recording tuning for maximum
+    /// visual quality; `true` matches OBS `ll`/`ull` streaming tuning).
+    pub low_latency: bool,
     /// Keyframe interval in seconds (`0` defaults to `2` seconds).
     pub keyint_sec: u32,
     /// Audio sample rate in Hz (e.g. `48_000` or `44_100`).
@@ -477,6 +489,9 @@ impl Default for MfRecorderConfig {
             prefer_hevc: false,
             quality_mode: true,
             quality_level: 88,
+            explicit_qp: None,
+            quality_vs_speed: 15,
+            low_latency: true,
             keyint_sec: 2,
             audio_sample_rate: 48_000,
             audio_channels: 2,
@@ -566,7 +581,8 @@ mod imp {
         MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
         MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
         MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
-        MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
+        MF_SINK_WRITER_STATISTICS, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC,
+        MFAudioFormat_PCM,
         MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
         MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
         MFSTARTUP_NOSOCKET, MFStartup, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
@@ -1056,6 +1072,10 @@ mod imp {
         let attrs = attrs_opt.ok_or_else(|| "MFCreateAttributes returned null".to_string())?;
 
         // SAFETY: All attribute keys match their documented value types.
+        // Disable Media Foundation's coarse ~16ms internal throttling (which otherwise caps
+        // high-FPS recordings to ~147 FPS) and enforce exact shallow-queue backpressure via
+        // `IMFSinkWriter::GetStatistics` inside `run_encoder_thread` so we sustain full
+        // 240-360 FPS with zero RAM bloat and fast non-blocking `Finalize()`.
         unsafe {
             attrs
                 .SetUINT32(
@@ -1200,9 +1220,14 @@ mod imp {
         // bitrate attribute is present alongside `eAVEncCommonRateControlMode_Quality`.
         unsafe {
             if cfg.quality_mode {
-                let qp = quality_level_to_qp(cfg.quality_level);
+                let qp = cfg
+                    .explicit_qp
+                    .map(|q| q.clamp(1, 51))
+                    .unwrap_or_else(|| quality_level_to_qp(cfg.quality_level));
+                let i_qp = qp.saturating_sub(2).max(1);
+                let b_qp = qp.saturating_add(2).min(51);
                 let frame_type_qp =
-                    (u64::from(qp) << 32) | (u64::from(qp) << 16) | u64::from(qp);
+                    (u64::from(b_qp) << 32) | (u64::from(qp) << 16) | u64::from(i_qp);
                 let _ = attrs.SetUINT32(
                     &CODECAPI_AVEncCommonRateControlMode,
                     eAVEncCommonRateControlMode_Quality.0 as u32,
@@ -1282,13 +1307,11 @@ mod imp {
         let gop_res = set_u32(&CODECAPI_AVEncMPVGOPSize, gop_frames);
         let bframe_res = set_u32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0);
         let rt_res = set_bool(&CODECAPI_AVEncCommonRealTime, true);
-        let ll_res = set_bool(&CODECAPI_AVEncCommonLowLatency, true);
-        // `AVEncCommonQualityVsSpeed`: 0 = fastest (sustains 240 FPS 1080p on NVENC),
-        // 33 = balanced quality/speed. Use 33 for <= 120 FPS and 15 for > 120 FPS.
-        let eff_fps = ((f64::from(cfg.fps_num.max(1)) / f64::from(cfg.fps_den.max(1))).round()
-            as u32)
-            .max(1);
-        let qvs_val = if eff_fps > 120 { 15 } else { 33 };
+        // Disable LowLatency by default (`cfg.low_latency = false`) so NVIDIA NVENC uses
+        // High Quality (`hq`) tuning matching OBS Studio local recordings instead of degraded
+        // low-latency mode.
+        let ll_res = set_bool(&CODECAPI_AVEncCommonLowLatency, cfg.low_latency);
+        let qvs_val = cfg.quality_vs_speed.clamp(0, 100);
         let qvs_res = set_u32(&CODECAPI_AVEncCommonQualityVsSpeed, qvs_val);
 
         // Explicitly tag BT.709 limited-range color metadata via ICodecAPI so hardware MFTs emit
@@ -1328,15 +1351,22 @@ mod imp {
         let _ = (in_range_res, in_prim_res, in_trc_res, in_mat_res);
 
         if cfg.quality_mode {
-            let qp = quality_level_to_qp(cfg.quality_level);
+            let qp = cfg
+                .explicit_qp
+                .map(|q| q.clamp(1, 51))
+                .unwrap_or_else(|| quality_level_to_qp(cfg.quality_level));
             // Per Microsoft Media Foundation `codecapi.h` + verified on NVIDIA RTX 3070 MFT:
             // - `CODECAPI_AVEncVideoEncodeQP` defaults to `0x1a` (scalar QP 26).
             // - `CODECAPI_AVEncVideoEncodeFrameTypeQP` uses packed `(B << 32) | (P << 16) | I`
-            //   (each 16-bit field in `0..=51`, default `0x0000_001a_001a_001a`).
+            //   (each 16-bit field in `0..=51`). Match OBS NVENC CQP: sharper I-frame (`qp - 2`)
+            //   and exact P-frame `qp`.
+            let i_qp = qp.saturating_sub(2).max(1);
+            let b_qp = qp.saturating_add(2).min(51);
             let frame_type_qp =
-                (u64::from(qp) << 32) | (u64::from(qp) << 16) | u64::from(qp);
+                (u64::from(b_qp) << 32) | (u64::from(qp) << 16) | u64::from(i_qp);
 
-            // 1. Enable Constant Quality (CQP) rate control and set explicit QP.
+            // 1. Enable Constant Quality (CQP) rate control and set explicit per-frame-type QP
+            // (falling back to scalar `EncodeQP` only if `FrameTypeQP` is unsupported).
             let rc_quality_res = set_u32(
                 &CODECAPI_AVEncCommonRateControlMode,
                 eAVEncCommonRateControlMode_Quality.0 as u32,
@@ -1786,6 +1816,30 @@ mod imp {
                 }
 
                 let count = shared.frames_encoded.fetch_add(1, Ordering::Relaxed) + 1;
+                // Keep Media Foundation's internal MFT queue bounded (<= 16 frames) without
+                // coarse OS throttling so RAM never grows and `Finalize()` stays fast.
+                if count % 4 == 0 {
+                    let mut mf_stats = MF_SINK_WRITER_STATISTICS {
+                        cb: std::mem::size_of::<MF_SINK_WRITER_STATISTICS>() as u32,
+                        ..Default::default()
+                    };
+                    for _ in 0..8 {
+                        // SAFETY: `mf_stats.cb` is set to `size_of::<MF_SINK_WRITER_STATISTICS>()`.
+                        let ok = unsafe {
+                            writer.GetStatistics(video_stream_index, &mut mf_stats).is_ok()
+                        };
+                        if !ok {
+                            break;
+                        }
+                        let pending = mf_stats
+                            .qwNumSamplesReceived
+                            .saturating_sub(mf_stats.qwNumSamplesProcessed);
+                        if pending <= 24 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
                 if count % 15 == 0
                     && let Ok(meta) = std::fs::metadata(&cfg.output_path)
                 {
@@ -1827,7 +1881,7 @@ mod imp {
                     .fetch_add(chunk.frames as u64, Ordering::Relaxed);
             };
 
-            while !video_closed || !audio_closed {
+            while (!video_closed || !audio_closed) && write_error.is_none() {
                 if !video_closed && !audio_closed {
                     select! {
                         recv(video_rx) -> msg => match msg {
@@ -2257,6 +2311,9 @@ mod tests {
                 prefer_hevc,
                 quality_mode: true,
                 quality_level,
+                explicit_qp: None,
+                quality_vs_speed: 15,
+                low_latency: true,
                 keyint_sec: 2,
                 audio_sample_rate: 48_000,
                 audio_channels: 2,

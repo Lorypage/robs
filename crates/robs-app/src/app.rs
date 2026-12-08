@@ -1129,6 +1129,11 @@ impl eframe::App for RobsApp {
             runtime.tick_and_render(dt_sec, frame.wgpu_render_state());
         }
 
+        // Surface any completed background MP4 finalization status toasts without blocking.
+        while let Some(msg) = runtime.take_finalized_status() {
+            self.ui_state.set_status(msg);
+        }
+
         // Poll background GitHub Releases auto-updater without blocking the UI thread.
         let update_poll = self.ui_state.updater.poll();
         if update_poll.open_dialog {
