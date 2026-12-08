@@ -2475,6 +2475,11 @@ fn import_encoder_json(
                 profile.advanced_output.rec_bitrate_kbps = br as u32;
             }
         }
+        if let Some(max_br) = value.get("max_bitrate").and_then(serde_json::Value::as_u64) {
+            if max_br > 0 && max_br <= u64::from(u32::MAX) {
+                profile.advanced_output.rec_max_bitrate_kbps = max_br as u32;
+            }
+        }
         if let Some(preset) = value
             .get("preset2")
             .or_else(|| value.get("preset"))
@@ -2498,6 +2503,25 @@ fn import_encoder_json(
         {
             profile.advanced_output.rec_tune = tune.to_owned();
         }
+        if let Some(mp) = value
+            .get("multipass")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            profile.advanced_output.rec_multipass = mp.to_owned();
+        }
+        if let Some(la) = value.get("lookahead").and_then(serde_json::Value::as_bool) {
+            profile.advanced_output.rec_lookahead = la;
+        }
+        if let Some(aq) = value.get("psycho_aq").and_then(serde_json::Value::as_bool) {
+            profile.advanced_output.rec_psycho_aq = aq;
+        }
+        if let Some(gpu) = value.get("gpu").and_then(serde_json::Value::as_u64) {
+            profile.advanced_output.rec_gpu_index = gpu.min(7) as u32;
+        }
+        if let Some(bf) = value.get("bf").and_then(serde_json::Value::as_u64) {
+            profile.advanced_output.rec_max_b_frames = bf.min(4) as u32;
+        }
         if let Some(keyint) = value.get("keyint_sec").and_then(serde_json::Value::as_u64) {
             if keyint <= 60 {
                 profile.advanced_output.rec_keyint_sec = keyint as u32;
@@ -2514,12 +2538,26 @@ fn import_encoder_json(
         {
             profile.advanced_output.rate_control = rc.to_owned();
         }
+        if let Some(cq) = value
+            .get("cqp")
+            .or_else(|| value.get("crf"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            if cq > 0 && cq <= 51 {
+                profile.advanced_output.cq_level = cq as u32;
+            }
+        }
         if let Some(br) = value.get("bitrate").and_then(serde_json::Value::as_u64) {
             if br > 0 && br <= u64::from(u32::MAX) {
                 profile.advanced_output.bitrate_kbps = br as u32;
                 if backfill_simple_bitrate {
                     profile.simple_output.video_bitrate_kbps = br as u32;
                 }
+            }
+        }
+        if let Some(max_br) = value.get("max_bitrate").and_then(serde_json::Value::as_u64) {
+            if max_br > 0 && max_br <= u64::from(u32::MAX) {
+                profile.advanced_output.max_bitrate_kbps = max_br as u32;
             }
         }
         if let Some(use_buf) = value
@@ -2567,6 +2605,25 @@ fn import_encoder_json(
             .filter(|s| !s.is_empty())
         {
             profile.advanced_output.tune = tune.to_owned();
+        }
+        if let Some(mp) = value
+            .get("multipass")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            profile.advanced_output.multipass = mp.to_owned();
+        }
+        if let Some(la) = value.get("lookahead").and_then(serde_json::Value::as_bool) {
+            profile.advanced_output.lookahead = la;
+        }
+        if let Some(aq) = value.get("psycho_aq").and_then(serde_json::Value::as_bool) {
+            profile.advanced_output.psycho_aq = aq;
+        }
+        if let Some(gpu) = value.get("gpu").and_then(serde_json::Value::as_u64) {
+            profile.advanced_output.gpu_index = gpu.min(7) as u32;
+        }
+        if let Some(bf) = value.get("bf").and_then(serde_json::Value::as_u64) {
+            profile.advanced_output.max_b_frames = bf.min(4) as u32;
         }
         if let Some(extra) = format_extra_encoder_opts(&value) {
             profile.advanced_output.custom_x264_opts = extra;

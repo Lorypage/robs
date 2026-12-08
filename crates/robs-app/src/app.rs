@@ -55,11 +55,14 @@ const MIN_WAKEUP_PERIOD_NS: u64 = 2_083_333;
 /// Maximum wakeup period in nanoseconds enforced on the background video thread (`1.0 FPS`).
 const MAX_WAKEUP_PERIOD_NS: u64 = 1_000_000_000;
 
-/// UI repaint cadence when the ROBS Studio window has focus (`~60 Hz`, silky UI with low GPU cost).
-const UI_FOCUSED_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
+/// UI repaint cadence when ROBS Studio has focus (up to 240+ Hz, paced cleanly by swapchain VSync).
+const UI_FOCUSED_REPAINT_INTERVAL: Duration = Duration::from_millis(4);
 
-/// UI repaint cadence when ROBS is unfocused/background (`~15 Hz`, minimal CPU/GPU while gaming).
-const UI_UNFOCUSED_REPAINT_INTERVAL: Duration = Duration::from_millis(66);
+/// UI repaint cadence when ROBS is unfocused but visible (e.g. second monitor — smooth 60 FPS preview!).
+const UI_UNFOCUSED_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
+
+/// UI repaint cadence when ROBS is minimized to taskbar/tray (near-0% GPU/CPU overhead).
+const UI_MINIMIZED_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Background global hotkey poll interval when ROBS is unfocused or minimized (`~60 Hz`).
 const BACKGROUND_HOTKEY_POLL_INTERVAL: Duration = Duration::from_millis(16);
@@ -331,7 +334,14 @@ impl FrameWakeupThread {
     #[cfg(test)]
     #[must_use]
     fn spawn(ctx: egui::Context, initial_period: Duration) -> Self {
-        Self::spawn_internal(ctx, initial_period, None, None, Arc::new(AtomicBool::new(true)))
+        Self::spawn_internal(
+            ctx,
+            initial_period,
+            None,
+            None,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 
     /// Spawns the dedicated `"robs-video-thread"` driving [`StudioRuntime::tick_and_render`]
@@ -343,8 +353,16 @@ impl FrameWakeupThread {
         runtime: Arc<Mutex<StudioRuntime>>,
         hotkeys: Arc<Mutex<HotkeyDispatcher>>,
         ui_focused: Arc<AtomicBool>,
+        ui_minimized: Arc<AtomicBool>,
     ) -> Self {
-        Self::spawn_internal(ctx, initial_period, Some(runtime), Some(hotkeys), ui_focused)
+        Self::spawn_internal(
+            ctx,
+            initial_period,
+            Some(runtime),
+            Some(hotkeys),
+            ui_focused,
+            ui_minimized,
+        )
     }
 
     #[must_use]
@@ -354,6 +372,7 @@ impl FrameWakeupThread {
         runtime: Option<Arc<Mutex<StudioRuntime>>>,
         hotkeys: Option<Arc<Mutex<HotkeyDispatcher>>>,
         ui_focused: Arc<AtomicBool>,
+        ui_minimized: Arc<AtomicBool>,
     ) -> Self {
         let epoch = Instant::now();
         let target_period_ns = Arc::new(AtomicU64::new(clamp_wakeup_period_ns(initial_period)));
@@ -472,7 +491,7 @@ impl FrameWakeupThread {
                             tick_now.saturating_duration_since(last_tick).as_secs_f32(),
                         );
                         last_tick = tick_now;
-                        if let Some(mut rt) = rt_arc.try_lock_for(Duration::from_millis(4)) {
+                        if let Some(mut rt) = rt_arc.try_lock_for(Duration::from_millis(12)) {
                             // Keep video thread target FPS synchronized with profile even while unfocused/minimized.
                             let desired_fps = rt.engine.read().profile.video.fps();
                             let desired_period = FramePacer::target_period(desired_fps);
@@ -497,8 +516,11 @@ impl FrameWakeupThread {
                         }
 
                         // Decouple egui UI repaint cadence from video/recording FPS:
-                        // 60 Hz when focused, 15 Hz when unfocused so games keep max GPU/CPU.
-                        let ui_interval = if ui_focused.load(Ordering::Relaxed) {
+                        // full monitor VSync when focused, smooth 60 Hz when unfocused on a
+                        // second monitor, and lean 4 Hz when minimized so games keep max headroom.
+                        let ui_interval = if ui_minimized.load(Ordering::Relaxed) {
+                            UI_MINIMIZED_REPAINT_INTERVAL
+                        } else if ui_focused.load(Ordering::Relaxed) {
                             UI_FOCUSED_REPAINT_INTERVAL
                         } else {
                             UI_UNFOCUSED_REPAINT_INTERVAL
@@ -733,6 +755,8 @@ pub struct RobsApp {
     hotkey_dispatcher: Arc<Mutex<HotkeyDispatcher>>,
     /// Tracks whether the ROBS Studio window currently has OS focus (controls UI repaint cadence).
     ui_focused: Arc<AtomicBool>,
+    /// Tracks whether the ROBS Studio window is currently minimized (throttles UI repaints to 4 Hz).
+    ui_minimized: Arc<AtomicBool>,
     /// Timestamp of the previous fallback runtime frame tick (only used if video thread unavailable).
     last_frame: Instant,
     /// Non-blocking FPS pacer enforcing the configured `profile.video.fps()` ceiling.
@@ -837,12 +861,14 @@ impl RobsApp {
         let runtime = Arc::new(Mutex::new(runtime));
         let hotkey_dispatcher = Arc::new(Mutex::new(HotkeyDispatcher::new()));
         let ui_focused = Arc::new(AtomicBool::new(true));
+        let ui_minimized = Arc::new(AtomicBool::new(false));
         let wakeup_thread = FrameWakeupThread::spawn_video_loop(
             cc.egui_ctx.clone(),
             initial_target_period,
             Arc::clone(&runtime),
             Arc::clone(&hotkey_dispatcher),
             Arc::clone(&ui_focused),
+            Arc::clone(&ui_minimized),
         );
 
         Self {
@@ -850,6 +876,7 @@ impl RobsApp {
             ui_state,
             hotkey_dispatcher,
             ui_focused,
+            ui_minimized,
             last_frame: Instant::now(),
             frame_pacer: FramePacer::new(),
             wakeup_thread,
@@ -1030,8 +1057,12 @@ impl RobsApp {
 impl eframe::App for RobsApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let (focused, minimized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.focused.unwrap_or(true), vp.minimized.unwrap_or(false))
+        });
         self.ui_focused.store(focused, Ordering::Relaxed);
+        self.ui_minimized.store(minimized, Ordering::Relaxed);
 
         let mut runtime = self.runtime.lock();
 

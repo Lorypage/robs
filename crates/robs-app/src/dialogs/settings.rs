@@ -82,6 +82,7 @@ pub const COMMON_FPS_VALUES: &[(&str, u32, u32)] = &[
     ("120", 120, 1),
     ("144", 144, 1),
     ("240", 240, 1),
+    ("360", 360, 1),
 ];
 
 /// All 9 OBS Studio Simple-mode recording container formats `(setting_value, display_label)`.
@@ -222,10 +223,41 @@ const ENCODER_PRESETS: &[&str] = &[
 ];
 
 /// Video encoder rate control modes.
-const RATE_CONTROL_MODES: &[&str] = &["CBR", "VBR", "CRF", "CQP"];
+const RATE_CONTROL_MODES: &[&str] = &["CBR", "VBR", "CQP", "CRF", "Lossless"];
+
+/// Hardware NVENC speed/quality preset choices `(value, OBS Studio 32 display_label)`.
+const NVENC_PRESETS: &[(&str, &str)] = &[
+    ("p1", "P1: Fastest (Lowest Quality)"),
+    ("p2", "P2: Faster (Lower Quality)"),
+    ("p3", "P3: Fast (Low Quality)"),
+    ("p4", "P4: Medium (Medium Quality)"),
+    ("p5", "P5: Slow (Good Quality)"),
+    ("p6", "P6: Slower (Better Quality)"),
+    ("p7", "P7: Slowest (Best Quality)"),
+];
+
+/// Hardware NVENC tuning choices `(value, OBS Studio 32 display_label)`.
+const NVENC_TUNINGS: &[(&str, &str)] = &[
+    ("hq", "High Quality"),
+    ("ll", "Low Latency"),
+    ("ull", "Ultra Low Latency"),
+];
+
+/// Hardware NVENC multipass mode choices `(value, OBS Studio 32 display_label)`.
+const NVENC_MULTIPASS_MODES: &[(&str, &str)] = &[
+    ("disabled", "Single Pass"),
+    ("qres", "Two Passes (Quarter Resolution)"),
+    ("fullres", "Two Passes (Full Resolution)"),
+];
 
 /// Video codec profile choices.
-const VIDEO_PROFILES: &[&str] = &["(None)", "baseline", "main", "high"];
+const VIDEO_PROFILES: &[&str] = &["(None)", "baseline", "main", "high", "main10"];
+
+/// Returns `true` if `encoder_id` refers to an NVIDIA NVENC hardware video encoder.
+fn is_nvenc_encoder_id(encoder_id: &str) -> bool {
+    let lower = encoder_id.to_ascii_lowercase();
+    lower.contains("nvenc")
+}
 
 /// Video encoder tune choices.
 const VIDEO_TUNES: &[&str] = &[
@@ -1876,11 +1908,18 @@ fn render_advanced_streaming_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
                     });
                 });
                 ui.end_row();
+                ui.checkbox(
+                    &mut adv.apply_service_settings,
+                    "Enforce streaming service encoder settings",
+                );
+                ui.label("");
+                ui.end_row();
             });
     });
 
     ui.add_space(8.0);
 
+    let is_nvenc = is_nvenc_encoder_id(&adv.video_encoder);
     section_card(ui, "Encoder Settings", |ui| {
         egui::Grid::new("settings_adv_stream_enc_grid")
             .num_columns(2)
@@ -1889,7 +1928,7 @@ fn render_advanced_streaming_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
                 ui.label("Rate Control:");
                 egui::ComboBox::from_id_salt("settings_adv_stream_rc")
                     .selected_text(&adv.rate_control)
-                    .width(180.0)
+                    .width(200.0)
                     .show_ui(ui, |ui| {
                         for &rc in RATE_CONTROL_MODES {
                             ui.selectable_value(&mut adv.rate_control, rc.to_owned(), rc);
@@ -1897,24 +1936,47 @@ fn render_advanced_streaming_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
                     });
                 ui.end_row();
 
-                ui.label("Bitrate:");
-                ui.add(
-                    egui::DragValue::new(&mut adv.bitrate_kbps)
-                        .speed(50)
-                        .range(500..=100_000)
-                        .suffix(" Kbps"),
-                );
-                ui.end_row();
+                if adv.rate_control == "CQP" || adv.rate_control == "CRF" {
+                    ui.label("CQ / CRF Level:");
+                    ui.add(
+                        egui::DragValue::new(&mut adv.cq_level)
+                            .speed(1)
+                            .range(0..=51),
+                    );
+                    ui.end_row();
+                } else if adv.rate_control != "Lossless" {
+                    ui.label("Bitrate:");
+                    ui.add(
+                        egui::DragValue::new(&mut adv.bitrate_kbps)
+                            .speed(50)
+                            .range(500..=200_000)
+                            .suffix(" Kbps"),
+                    );
+                    ui.end_row();
 
-                ui.checkbox(&mut adv.use_custom_bufsize, "Use Custom Buffer Size:");
-                ui.add_enabled(
-                    adv.use_custom_bufsize,
-                    egui::DragValue::new(&mut adv.bufsize_kbps)
-                        .speed(50)
-                        .range(500..=100_000)
-                        .suffix(" Kbps"),
-                );
-                ui.end_row();
+                    if adv.rate_control == "VBR" {
+                        ui.label("Max Bitrate:");
+                        ui.add(
+                            egui::DragValue::new(&mut adv.max_bitrate_kbps)
+                                .speed(50)
+                                .range(500..=300_000)
+                                .suffix(" Kbps"),
+                        );
+                        ui.end_row();
+                    }
+                }
+
+                if !is_nvenc {
+                    ui.checkbox(&mut adv.use_custom_bufsize, "Use Custom Buffer Size:");
+                    ui.add_enabled(
+                        adv.use_custom_bufsize,
+                        egui::DragValue::new(&mut adv.bufsize_kbps)
+                            .speed(50)
+                            .range(500..=100_000)
+                            .suffix(" Kbps"),
+                    );
+                    ui.end_row();
+                }
 
                 ui.label("Keyframe Interval (0=auto):");
                 ui.add(
@@ -1925,40 +1987,114 @@ fn render_advanced_streaming_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
                 );
                 ui.end_row();
 
-                ui.label("CPU Usage Preset:");
-                egui::ComboBox::from_id_salt("settings_adv_stream_preset")
-                    .selected_text(&adv.preset)
-                    .width(180.0)
-                    .show_ui(ui, |ui| {
-                        for &preset in ENCODER_PRESETS {
-                            ui.selectable_value(&mut adv.preset, preset.to_owned(), preset);
-                        }
-                    });
-                ui.end_row();
+                if is_nvenc {
+                    ui.label("Preset:");
+                    let preset_lbl = NVENC_PRESETS
+                        .iter()
+                        .find(|(id, _)| id.eq_ignore_ascii_case(&adv.preset))
+                        .map_or(adv.preset.as_str(), |(_, l)| *l);
+                    egui::ComboBox::from_id_salt("settings_adv_stream_nvenc_preset")
+                        .selected_text(preset_lbl)
+                        .width(240.0)
+                        .show_ui(ui, |ui| {
+                            for &(id, label) in NVENC_PRESETS {
+                                ui.selectable_value(&mut adv.preset, id.to_owned(), label);
+                            }
+                        });
+                    ui.end_row();
 
-                ui.label("Profile:");
-                egui::ComboBox::from_id_salt("settings_adv_stream_profile")
-                    .selected_text(&adv.profile)
-                    .width(180.0)
-                    .show_ui(ui, |ui| {
-                        for &prof in VIDEO_PROFILES {
-                            ui.selectable_value(&mut adv.profile, prof.to_owned(), prof);
-                        }
-                    });
-                ui.end_row();
+                    ui.label("Tuning:");
+                    let tune_lbl = NVENC_TUNINGS
+                        .iter()
+                        .find(|(id, _)| id.eq_ignore_ascii_case(&adv.tune))
+                        .map_or("High Quality", |(_, l)| *l);
+                    egui::ComboBox::from_id_salt("settings_adv_stream_nvenc_tune")
+                        .selected_text(tune_lbl)
+                        .width(240.0)
+                        .show_ui(ui, |ui| {
+                            for &(id, label) in NVENC_TUNINGS {
+                                ui.selectable_value(&mut adv.tune, id.to_owned(), label);
+                            }
+                        });
+                    ui.end_row();
 
-                ui.label("Tune:");
-                egui::ComboBox::from_id_salt("settings_adv_stream_tune")
-                    .selected_text(&adv.tune)
-                    .width(180.0)
-                    .show_ui(ui, |ui| {
-                        for &tune in VIDEO_TUNES {
-                            ui.selectable_value(&mut adv.tune, tune.to_owned(), tune);
-                        }
-                    });
-                ui.end_row();
+                    ui.label("Multipass Mode:");
+                    let mp_lbl = NVENC_MULTIPASS_MODES
+                        .iter()
+                        .find(|(id, _)| id.eq_ignore_ascii_case(&adv.multipass))
+                        .map_or("Two Passes (Quarter Resolution)", |(_, l)| *l);
+                    egui::ComboBox::from_id_salt("settings_adv_stream_nvenc_multipass")
+                        .selected_text(mp_lbl)
+                        .width(240.0)
+                        .show_ui(ui, |ui| {
+                            for &(id, label) in NVENC_MULTIPASS_MODES {
+                                ui.selectable_value(&mut adv.multipass, id.to_owned(), label);
+                            }
+                        });
+                    ui.end_row();
 
-                ui.label("x264 Options (separated by space):");
+                    ui.label("Profile:");
+                    egui::ComboBox::from_id_salt("settings_adv_stream_profile")
+                        .selected_text(&adv.profile)
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for &prof in VIDEO_PROFILES {
+                                ui.selectable_value(&mut adv.profile, prof.to_owned(), prof);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("");
+                    ui.checkbox(&mut adv.lookahead, "Look-ahead");
+                    ui.end_row();
+
+                    ui.label("");
+                    ui.checkbox(&mut adv.psycho_aq, "Adaptive Quantization");
+                    ui.end_row();
+
+                    ui.label("GPU:");
+                    ui.add(egui::DragValue::new(&mut adv.gpu_index).speed(1).range(0..=7));
+                    ui.end_row();
+
+                    ui.label("Max B-frames:");
+                    ui.add(egui::DragValue::new(&mut adv.max_b_frames).speed(1).range(0..=4));
+                    ui.end_row();
+                } else {
+                    ui.label("CPU Usage Preset:");
+                    egui::ComboBox::from_id_salt("settings_adv_stream_preset")
+                        .selected_text(&adv.preset)
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for &preset in ENCODER_PRESETS {
+                                ui.selectable_value(&mut adv.preset, preset.to_owned(), preset);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Profile:");
+                    egui::ComboBox::from_id_salt("settings_adv_stream_profile")
+                        .selected_text(&adv.profile)
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for &prof in VIDEO_PROFILES {
+                                ui.selectable_value(&mut adv.profile, prof.to_owned(), prof);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Tune:");
+                    egui::ComboBox::from_id_salt("settings_adv_stream_tune")
+                        .selected_text(&adv.tune)
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for &tune in VIDEO_TUNES {
+                                ui.selectable_value(&mut adv.tune, tune.to_owned(), tune);
+                            }
+                        });
+                    ui.end_row();
+                }
+
+                ui.label("Custom Encoder Options:");
                 ui.add(
                     egui::TextEdit::singleline(&mut adv.custom_x264_opts)
                         .desired_width(280.0)
@@ -2091,6 +2227,28 @@ fn render_advanced_recording_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
                         ui.checkbox(&mut adv.rec_rescale_enabled, "Rescale Output:");
                         ui.add_enabled_ui(adv.rec_rescale_enabled, |ui| {
                             ui.horizontal(|ui| {
+                                let filters = [
+                                    (ScaleType::Bilinear, "Bilinear"),
+                                    (ScaleType::Bicubic, "Bicubic"),
+                                    (ScaleType::Lanczos, "Lanczos"),
+                                    (ScaleType::Area, "Area"),
+                                ];
+                                let flt_lbl = filters
+                                    .iter()
+                                    .find(|(st, _)| *st == adv.rec_rescale_filter)
+                                    .map_or("Bicubic", |(_, l)| *l);
+                                egui::ComboBox::from_id_salt("settings_adv_rec_rescale_filter")
+                                    .selected_text(flt_lbl)
+                                    .width(100.0)
+                                    .show_ui(ui, |ui| {
+                                        for (st, lbl) in filters {
+                                            ui.selectable_value(
+                                                &mut adv.rec_rescale_filter,
+                                                st,
+                                                lbl,
+                                            );
+                                        }
+                                    });
                                 ui.label("W:");
                                 ui.add(
                                     egui::DragValue::new(&mut adv.rec_rescale_width)
@@ -2174,6 +2332,7 @@ fn render_advanced_recording_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
             ui.add_space(8.0);
 
             let uses_own_encoder = adv.rec_video_encoder != "Use stream encoder";
+            let rec_is_nvenc = is_nvenc_encoder_id(&adv.rec_video_encoder);
             section_card(ui, "Encoder Settings", |ui| {
                 if !uses_own_encoder {
                     ui.label(
@@ -2190,7 +2349,7 @@ fn render_advanced_recording_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
                             ui.label("Rate Control:");
                             egui::ComboBox::from_id_salt("settings_adv_rec_rc")
                                 .selected_text(&adv.rec_rate_control)
-                                .width(180.0)
+                                .width(200.0)
                                 .show_ui(ui, |ui| {
                                     for &rc in RATE_CONTROL_MODES {
                                         ui.selectable_value(
@@ -2209,7 +2368,8 @@ fn render_advanced_recording_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
                                         .speed(1)
                                         .range(0..=51),
                                 );
-                            } else {
+                                ui.end_row();
+                            } else if adv.rec_rate_control != "Lossless" {
                                 ui.label("Bitrate:");
                                 ui.add(
                                     egui::DragValue::new(&mut adv.rec_bitrate_kbps)
@@ -2217,8 +2377,19 @@ fn render_advanced_recording_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
                                         .range(500..=200_000)
                                         .suffix(" Kbps"),
                                 );
+                                ui.end_row();
+
+                                if adv.rec_rate_control == "VBR" {
+                                    ui.label("Max Bitrate:");
+                                    ui.add(
+                                        egui::DragValue::new(&mut adv.rec_max_bitrate_kbps)
+                                            .speed(100)
+                                            .range(500..=300_000)
+                                            .suffix(" Kbps"),
+                                    );
+                                    ui.end_row();
+                                }
                             }
-                            ui.end_row();
 
                             ui.label("Keyframe Interval (0=auto):");
                             ui.add(
@@ -2229,50 +2400,148 @@ fn render_advanced_recording_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
                             );
                             ui.end_row();
 
-                            ui.label("Preset:");
-                            egui::ComboBox::from_id_salt("settings_adv_rec_preset")
-                                .selected_text(&adv.rec_preset)
-                                .width(180.0)
-                                .show_ui(ui, |ui| {
-                                    for &preset in ENCODER_PRESETS {
-                                        ui.selectable_value(
-                                            &mut adv.rec_preset,
-                                            preset.to_owned(),
-                                            preset,
-                                        );
-                                    }
-                                });
-                            ui.end_row();
+                            if rec_is_nvenc {
+                                ui.label("Preset:");
+                                let preset_lbl = NVENC_PRESETS
+                                    .iter()
+                                    .find(|(id, _)| id.eq_ignore_ascii_case(&adv.rec_preset))
+                                    .map_or(adv.rec_preset.as_str(), |(_, l)| *l);
+                                egui::ComboBox::from_id_salt("settings_adv_rec_nvenc_preset")
+                                    .selected_text(preset_lbl)
+                                    .width(240.0)
+                                    .show_ui(ui, |ui| {
+                                        for &(id, label) in NVENC_PRESETS {
+                                            ui.selectable_value(
+                                                &mut adv.rec_preset,
+                                                id.to_owned(),
+                                                label,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
 
-                            ui.label("Profile:");
-                            egui::ComboBox::from_id_salt("settings_adv_rec_profile")
-                                .selected_text(&adv.rec_profile)
-                                .width(180.0)
-                                .show_ui(ui, |ui| {
-                                    for &prof in VIDEO_PROFILES {
-                                        ui.selectable_value(
-                                            &mut adv.rec_profile,
-                                            prof.to_owned(),
-                                            prof,
-                                        );
-                                    }
-                                });
-                            ui.end_row();
+                                ui.label("Tuning:");
+                                let tune_lbl = NVENC_TUNINGS
+                                    .iter()
+                                    .find(|(id, _)| id.eq_ignore_ascii_case(&adv.rec_tune))
+                                    .map_or("High Quality", |(_, l)| *l);
+                                egui::ComboBox::from_id_salt("settings_adv_rec_nvenc_tune")
+                                    .selected_text(tune_lbl)
+                                    .width(240.0)
+                                    .show_ui(ui, |ui| {
+                                        for &(id, label) in NVENC_TUNINGS {
+                                            ui.selectable_value(
+                                                &mut adv.rec_tune,
+                                                id.to_owned(),
+                                                label,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
 
-                            ui.label("Tune:");
-                            egui::ComboBox::from_id_salt("settings_adv_rec_tune")
-                                .selected_text(&adv.rec_tune)
-                                .width(180.0)
-                                .show_ui(ui, |ui| {
-                                    for &tune in VIDEO_TUNES {
-                                        ui.selectable_value(
-                                            &mut adv.rec_tune,
-                                            tune.to_owned(),
-                                            tune,
-                                        );
-                                    }
-                                });
-                            ui.end_row();
+                                ui.label("Multipass Mode:");
+                                let mp_lbl = NVENC_MULTIPASS_MODES
+                                    .iter()
+                                    .find(|(id, _)| id.eq_ignore_ascii_case(&adv.rec_multipass))
+                                    .map_or("Two Passes (Quarter Resolution)", |(_, l)| *l);
+                                egui::ComboBox::from_id_salt("settings_adv_rec_nvenc_multipass")
+                                    .selected_text(mp_lbl)
+                                    .width(240.0)
+                                    .show_ui(ui, |ui| {
+                                        for &(id, label) in NVENC_MULTIPASS_MODES {
+                                            ui.selectable_value(
+                                                &mut adv.rec_multipass,
+                                                id.to_owned(),
+                                                label,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Profile:");
+                                egui::ComboBox::from_id_salt("settings_adv_rec_profile")
+                                    .selected_text(&adv.rec_profile)
+                                    .width(180.0)
+                                    .show_ui(ui, |ui| {
+                                        for &prof in VIDEO_PROFILES {
+                                            ui.selectable_value(
+                                                &mut adv.rec_profile,
+                                                prof.to_owned(),
+                                                prof,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("");
+                                ui.checkbox(&mut adv.rec_lookahead, "Look-ahead");
+                                ui.end_row();
+
+                                ui.label("");
+                                ui.checkbox(&mut adv.rec_psycho_aq, "Adaptive Quantization");
+                                ui.end_row();
+
+                                ui.label("GPU:");
+                                ui.add(
+                                    egui::DragValue::new(&mut adv.rec_gpu_index)
+                                        .speed(1)
+                                        .range(0..=7),
+                                );
+                                ui.end_row();
+
+                                ui.label("Max B-frames:");
+                                ui.add(
+                                    egui::DragValue::new(&mut adv.rec_max_b_frames)
+                                        .speed(1)
+                                        .range(0..=4),
+                                );
+                                ui.end_row();
+                            } else {
+                                ui.label("Preset:");
+                                egui::ComboBox::from_id_salt("settings_adv_rec_preset")
+                                    .selected_text(&adv.rec_preset)
+                                    .width(180.0)
+                                    .show_ui(ui, |ui| {
+                                        for &preset in ENCODER_PRESETS {
+                                            ui.selectable_value(
+                                                &mut adv.rec_preset,
+                                                preset.to_owned(),
+                                                preset,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Profile:");
+                                egui::ComboBox::from_id_salt("settings_adv_rec_profile")
+                                    .selected_text(&adv.rec_profile)
+                                    .width(180.0)
+                                    .show_ui(ui, |ui| {
+                                        for &prof in VIDEO_PROFILES {
+                                            ui.selectable_value(
+                                                &mut adv.rec_profile,
+                                                prof.to_owned(),
+                                                prof,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+
+                                ui.label("Tune:");
+                                egui::ComboBox::from_id_salt("settings_adv_rec_tune")
+                                    .selected_text(&adv.rec_tune)
+                                    .width(180.0)
+                                    .show_ui(ui, |ui| {
+                                        for &tune in VIDEO_TUNES {
+                                            ui.selectable_value(
+                                                &mut adv.rec_tune,
+                                                tune.to_owned(),
+                                                tune,
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                            }
 
                             ui.label("Custom Encoder Options:");
                             ui.add(
@@ -2290,7 +2559,33 @@ fn render_advanced_recording_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
                     .num_columns(2)
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
-                        ui.label("File Path or URL:");
+                        ui.label("FFmpeg Output Type:");
+                        egui::ComboBox::from_id_salt("settings_adv_ffmpeg_type")
+                            .selected_text(if adv.ffmpeg_output_to_file {
+                                "Output to File"
+                            } else {
+                                "Output to URL"
+                            })
+                            .width(200.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut adv.ffmpeg_output_to_file,
+                                    true,
+                                    "Output to File",
+                                );
+                                ui.selectable_value(
+                                    &mut adv.ffmpeg_output_to_file,
+                                    false,
+                                    "Output to URL",
+                                );
+                            });
+                        ui.end_row();
+
+                        ui.label(if adv.ffmpeg_output_to_file {
+                            "File Path:"
+                        } else {
+                            "File Path or URL:"
+                        });
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut adv.ffmpeg_url)
@@ -2331,8 +2626,50 @@ fn render_advanced_recording_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
                         ui.add(
                             egui::DragValue::new(&mut adv.ffmpeg_video_bitrate_kbps)
                                 .speed(100)
-                                .range(500..=200_000)
+                                .range(500..=300_000)
                                 .suffix(" Kbps"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Keyframe interval (frames):");
+                        ui.add(
+                            egui::DragValue::new(&mut adv.ffmpeg_gop_size)
+                                .speed(10)
+                                .range(0..=10_000),
+                        );
+                        ui.end_row();
+
+                        ui.checkbox(&mut adv.ffmpeg_rescale_enabled, "Rescale Output:");
+                        ui.add_enabled_ui(adv.ffmpeg_rescale_enabled, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("W:");
+                                ui.add(
+                                    egui::DragValue::new(&mut adv.ffmpeg_rescale_width)
+                                        .speed(8)
+                                        .range(64..=7680),
+                                );
+                                ui.label("H:");
+                                ui.add(
+                                    egui::DragValue::new(&mut adv.ffmpeg_rescale_height)
+                                        .speed(8)
+                                        .range(64..=4320),
+                                );
+                            });
+                        });
+                        ui.end_row();
+
+                        ui.label("Video Encoder:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut adv.ffmpeg_video_encoder)
+                                .desired_width(260.0)
+                                .hint_text("Default (e.g. hevc_nvenc, h264_nvenc, libx264)"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Video Encoder Settings:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut adv.ffmpeg_video_encoder_settings)
+                                .desired_width(260.0),
                         );
                         ui.end_row();
 
@@ -2347,6 +2684,21 @@ fn render_advanced_recording_subtab(ui: &mut egui::Ui, profile: &mut ProfileConf
 
                         ui.label("Audio Tracks:");
                         render_track_bitmask_checkboxes(ui, &mut adv.record_tracks_mask);
+                        ui.end_row();
+
+                        ui.label("Audio Encoder:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut adv.ffmpeg_audio_encoder)
+                                .desired_width(260.0)
+                                .hint_text("Default (e.g. aac, libopus, pcm_s16le)"),
+                        );
+                        ui.end_row();
+
+                        ui.label("Audio Encoder Settings:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut adv.ffmpeg_audio_encoder_settings)
+                                .desired_width(260.0),
+                        );
                         ui.end_row();
                     });
             });
@@ -2863,7 +3215,7 @@ fn render_video_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                                 .changed()
                                 && ft == FpsType::Integer
                             {
-                                let rounded = profile.video.fps().round().clamp(1.0, 240.0) as u32;
+                                let rounded = profile.video.fps().round().clamp(1.0, 1000.0) as u32;
                                 profile.video.fps_num = rounded;
                                 profile.video.fps_den = 1;
                             }
@@ -2892,13 +3244,13 @@ fn render_video_tab(ui: &mut egui::Ui, profile: &mut ProfileConfig) {
                         let mut int_fps = if profile.video.fps_den == 0 {
                             60
                         } else {
-                            (profile.video.fps_num / profile.video.fps_den).clamp(1, 240)
+                            (profile.video.fps_num / profile.video.fps_den).clamp(1, 1000)
                         };
                         if ui
                             .add(
                                 egui::DragValue::new(&mut int_fps)
                                     .speed(1)
-                                    .range(1..=240)
+                                    .range(1..=1000)
                                     .suffix(" FPS"),
                             )
                             .changed()

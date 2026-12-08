@@ -254,6 +254,8 @@ pub struct AdvancedOutputConfig {
     pub video_encoder: String,
     /// Audio encoder identifier for Advanced streaming (e.g. `"ffmpeg_aac"`).
     pub audio_encoder: String,
+    /// Enforce streaming service encoder settings (bitrate / keyframe limits).
+    pub apply_service_settings: bool,
     /// 6-bit bitmask of audio tracks enabled for multi-track streaming.
     pub stream_multi_tracks_mask: u8,
     /// Enable separate VOD audio track for Advanced streaming.
@@ -268,10 +270,14 @@ pub struct AdvancedOutputConfig {
     pub rescale_width: u32,
     /// Target height in pixels when streaming rescale is enabled.
     pub rescale_height: u32,
-    /// Streaming video encoder rate control mode (e.g. `"CBR"`, `"VBR"`, `"CRF"`).
+    /// Streaming video encoder rate control mode (e.g. `"CBR"`, `"VBR"`, `"CQP"`, `"CRF"`, `"Lossless"`).
     pub rate_control: String,
     /// Streaming video target bitrate in kilobits per second.
     pub bitrate_kbps: u32,
+    /// Streaming VBR maximum bitrate in kilobits per second.
+    pub max_bitrate_kbps: u32,
+    /// Streaming constant quantization parameter (CQP / CRF) level (`0..=51`).
+    pub cq_level: u32,
     /// Override the encoder VBV buffer size with [`Self::bufsize_kbps`].
     pub use_custom_bufsize: bool,
     /// Custom VBV buffer size in kilobits per second.
@@ -282,8 +288,18 @@ pub struct AdvancedOutputConfig {
     pub preset: String,
     /// Streaming video codec profile (e.g. `"high"`, `"main"`, `"baseline"`).
     pub profile: String,
-    /// Streaming video encoder tuning option (e.g. `"(None)"`, `"zerolatency"`).
+    /// Streaming video encoder tuning option (e.g. `"(None)"`, `"hq"`, `"ll"`, `"ull"`).
     pub tune: String,
+    /// Streaming hardware encoder multipass mode (`"disabled"`, `"qres"`, `"fullres"`).
+    pub multipass: String,
+    /// Enable hardware encoder look-ahead for streaming.
+    pub lookahead: bool,
+    /// Enable Adaptive Quantization / Psycho Visual Tuning for streaming.
+    pub psycho_aq: bool,
+    /// Target GPU adapter index (`0..=7`) for hardware streaming encoding.
+    pub gpu_index: u32,
+    /// Maximum consecutive B-frames (`0..=4`) for streaming encoding.
+    pub max_b_frames: u32,
     /// Custom x264 / video encoder options string for streaming.
     pub custom_x264_opts: String,
 
@@ -292,30 +308,44 @@ pub struct AdvancedOutputConfig {
     pub rec_type: AdvancedRecType,
     /// Replace spaces with underscores in automatically generated recording filenames.
     pub filename_without_space: bool,
-    /// Recording video encoder identifier (e.g. `"Use stream encoder"`, `"obs_x264"`).
+    /// Recording video encoder identifier (e.g. `"Use stream encoder"`, `"jim_hevc_nvenc"`).
     pub rec_video_encoder: String,
     /// Recording audio encoder identifier (e.g. `"ffmpeg_aac"`).
     pub rec_audio_encoder: String,
     /// Enable encoder-level rescaling for Advanced recordings.
     pub rec_rescale_enabled: bool,
+    /// Scaling filter used when [`Self::rec_rescale_enabled`] is active.
+    pub rec_rescale_filter: ScaleType,
     /// Target width in pixels when recording rescale is enabled.
     pub rec_rescale_width: u32,
     /// Target height in pixels when recording rescale is enabled.
     pub rec_rescale_height: u32,
-    /// Recording video encoder rate control mode (e.g. `"CQP"`, `"CBR"`, `"VBR"`).
+    /// Recording video encoder rate control mode (e.g. `"CQP"`, `"CBR"`, `"VBR"`, `"Lossless"`).
     pub rec_rate_control: String,
     /// Recording target bitrate in kilobits per second.
     pub rec_bitrate_kbps: u32,
+    /// Recording VBR maximum bitrate in kilobits per second.
+    pub rec_max_bitrate_kbps: u32,
     /// Constant quantization parameter (CQP / CRF) level for recordings.
     pub rec_cq_level: u32,
     /// Recording keyframe interval in seconds (`0` = auto).
     pub rec_keyint_sec: u32,
-    /// Recording video encoder preset (e.g. `"p5"`, `"veryfast"`).
+    /// Recording video encoder preset (e.g. `"p1"`, `"p5"`, `"veryfast"`).
     pub rec_preset: String,
-    /// Recording video codec profile (e.g. `"high"`, `"main"`).
+    /// Recording video codec profile (e.g. `"high"`, `"main"`, `"main10"`).
     pub rec_profile: String,
-    /// Recording video encoder tuning mode (e.g. `"hq"`, `"ll"`).
+    /// Recording video encoder tuning mode (e.g. `"hq"`, `"ll"`, `"ull"`).
     pub rec_tune: String,
+    /// Recording hardware encoder multipass mode (`"disabled"`, `"qres"`, `"fullres"`).
+    pub rec_multipass: String,
+    /// Enable hardware encoder look-ahead for recordings.
+    pub rec_lookahead: bool,
+    /// Enable Adaptive Quantization / Psycho Visual Tuning for recordings.
+    pub rec_psycho_aq: bool,
+    /// Target GPU adapter index (`0..=7`) for hardware recording encoding.
+    pub rec_gpu_index: u32,
+    /// Maximum consecutive B-frames (`0..=4`) for recording encoding.
+    pub rec_max_b_frames: u32,
     /// Custom video encoder options string for Advanced recordings.
     pub rec_custom_opts: String,
     /// Custom muxer settings passed to the recording container muxer.
@@ -330,14 +360,32 @@ pub struct AdvancedOutputConfig {
     pub overwrite_if_exists: bool,
     /// Automatically remux recordings (e.g. MKV/FLV) to MP4 upon stopping.
     pub auto_remux_mp4: bool,
+    /// Whether Custom FFmpeg mode outputs to a local file (`true`) or network URL (`false`).
+    pub ffmpeg_output_to_file: bool,
     /// Destination path or URL for Custom FFmpeg output mode.
     pub ffmpeg_url: String,
     /// Container format name for Custom FFmpeg output mode (e.g. `"mp4"`).
     pub ffmpeg_format: String,
+    /// Video encoder name for Custom FFmpeg output mode (empty = container default).
+    pub ffmpeg_video_encoder: String,
+    /// Audio encoder name for Custom FFmpeg output mode (empty = container default).
+    pub ffmpeg_audio_encoder: String,
+    /// Keyframe interval in frames for Custom FFmpeg output mode.
+    pub ffmpeg_gop_size: u32,
     /// Video bitrate in kbps for Custom FFmpeg output mode.
     pub ffmpeg_video_bitrate_kbps: u32,
     /// Audio bitrate in kbps for Custom FFmpeg output mode.
     pub ffmpeg_audio_bitrate_kbps: u32,
+    /// Custom video encoder settings string for Custom FFmpeg output mode.
+    pub ffmpeg_video_encoder_settings: String,
+    /// Custom audio encoder settings string for Custom FFmpeg output mode.
+    pub ffmpeg_audio_encoder_settings: String,
+    /// Enable output rescaling in Custom FFmpeg mode.
+    pub ffmpeg_rescale_enabled: bool,
+    /// Target width in pixels when Custom FFmpeg rescaling is enabled.
+    pub ffmpeg_rescale_width: u32,
+    /// Target height in pixels when Custom FFmpeg rescaling is enabled.
+    pub ffmpeg_rescale_height: u32,
 
     // --- Replay Buffer sub-tab ---
     /// Enable the replay buffer in Advanced output mode.
@@ -372,6 +420,7 @@ impl Default for AdvancedOutputConfig {
             split_size_mb: None,
             video_encoder: "obs_x264".to_owned(),
             audio_encoder: "ffmpeg_aac".to_owned(),
+            apply_service_settings: true,
             stream_multi_tracks_mask: 1,
             vod_track_enabled: false,
             vod_track: 2,
@@ -381,27 +430,41 @@ impl Default for AdvancedOutputConfig {
             rescale_height: 1080,
             rate_control: "CBR".to_owned(),
             bitrate_kbps: 6_000,
+            max_bitrate_kbps: 9_000,
+            cq_level: 20,
             use_custom_bufsize: false,
             bufsize_kbps: 6_000,
             keyint_sec: 2,
             preset: "veryfast".to_owned(),
             profile: "high".to_owned(),
             tune: "(None)".to_owned(),
+            multipass: "qres".to_owned(),
+            lookahead: false,
+            psycho_aq: true,
+            gpu_index: 0,
+            max_b_frames: 2,
             custom_x264_opts: String::new(),
             rec_type: AdvancedRecType::Standard,
             filename_without_space: false,
             rec_video_encoder: "Use stream encoder".to_owned(),
             rec_audio_encoder: "ffmpeg_aac".to_owned(),
             rec_rescale_enabled: false,
+            rec_rescale_filter: ScaleType::Bicubic,
             rec_rescale_width: 1920,
             rec_rescale_height: 1080,
             rec_rate_control: "CQP".to_owned(),
             rec_bitrate_kbps: 16_000,
+            rec_max_bitrate_kbps: 24_000,
             rec_cq_level: 20,
             rec_keyint_sec: 0,
             rec_preset: "p5".to_owned(),
             rec_profile: "high".to_owned(),
             rec_tune: "hq".to_owned(),
+            rec_multipass: "qres".to_owned(),
+            rec_lookahead: false,
+            rec_psycho_aq: true,
+            rec_gpu_index: 0,
+            rec_max_b_frames: 2,
             rec_custom_opts: String::new(),
             custom_muxer_settings: String::new(),
             split_enabled: false,
@@ -409,10 +472,19 @@ impl Default for AdvancedOutputConfig {
             filename_formatting: "%CCYY-%MM-%DD %hh-%mm-%ss".to_owned(),
             overwrite_if_exists: false,
             auto_remux_mp4: false,
+            ffmpeg_output_to_file: true,
             ffmpeg_url: String::new(),
             ffmpeg_format: "mp4".to_owned(),
+            ffmpeg_video_encoder: String::new(),
+            ffmpeg_audio_encoder: String::new(),
+            ffmpeg_gop_size: 250,
             ffmpeg_video_bitrate_kbps: 2_500,
             ffmpeg_audio_bitrate_kbps: 160,
+            ffmpeg_video_encoder_settings: String::new(),
+            ffmpeg_audio_encoder_settings: String::new(),
+            ffmpeg_rescale_enabled: false,
+            ffmpeg_rescale_width: 1920,
+            ffmpeg_rescale_height: 1080,
             replay_buffer_enabled: false,
             replay_buffer_secs: 20,
             replay_buffer_max_mb: 512,

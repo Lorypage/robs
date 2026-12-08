@@ -50,7 +50,7 @@ use cpal::{SampleFormat, Stream, StreamConfig};
 use parking_lot::{Condvar, Mutex};
 use robs_core::types::{ColorRange, ColorSpace, SpeakerLayout};
 use tracing::{debug, warn};
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -62,8 +62,8 @@ use windows::Win32::Foundation::{
     CloseHandle, HANDLE, HMODULE, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, WAIT_OBJECT_0,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
+    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -71,7 +71,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIAdapter,
+    IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, ClientToScreen, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_STATE_FLAGS,
@@ -759,6 +762,7 @@ where
 /// Internal record describing an enumerated physical display monitor.
 #[derive(Clone, Debug)]
 struct EnumeratedDisplay {
+    hmonitor: HMONITOR,
     id: String,
     device_name: String,
     /// Windows PnP device interface paths (e.g. `\\?\DISPLAY#TMX1561#...`) returned by
@@ -956,6 +960,7 @@ fn enumerate_displays() -> Vec<EnumeratedDisplay> {
         };
 
         displays.push(EnumeratedDisplay {
+            hmonitor,
             id,
             device_name: if device_name.is_empty() {
                 format!("Display {}", idx + 1)
@@ -1491,15 +1496,308 @@ impl CaptureBackend for WindowsCaptureBackend {
 }
 
 // ---------------------------------------------------------------------------
-// Live Display Capture Session (Win32 GDI BitBlt)
+// Hardware DXGI Desktop Duplication (Full Monitor Refresh Rate: 144/240/300+ Hz)
 // ---------------------------------------------------------------------------
 
-/// Live Windows monitor capture session backed by Win32 GDI `BitBlt`.
+/// RAII guard that guarantees `IDXGIOutputDuplication::ReleaseFrame` is called on exit.
+struct DuplFrameGuard<'a> {
+    dupl: &'a IDXGIOutputDuplication,
+}
+
+impl Drop for DuplFrameGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Pairs with a preceding successful `AcquireNextFrame`.
+        unsafe {
+            let _ = self.dupl.ReleaseFrame();
+        }
+    }
+}
+
+/// Hardware DXGI Desktop Duplication session bound directly to the GPU adapter owning
+/// a specific physical monitor (`HMONITOR`).
 ///
-/// Captures the configured monitor rectangle into a 32-bit top-down DIB section,
-/// optionally composites the live system cursor via `GetCursorInfo` + `DrawIconEx`,
-/// and converts the resulting pixels to opaque `RGBA8`.
+/// Captures display and foreground fullscreen/borderless game flips at the monitor's full
+/// native refresh rate (e.g. 240/300 Hz) with zero DWM 60 Hz WGC throttling, copying only
+/// the target sub-rectangle via `CopySubresourceRegion` into a recycled `BGRA8` buffer.
+struct DxgiOutputDuplicator {
+    hmonitor: HMONITOR,
+    monitor_rect: RECT,
+    d3d_device: ID3D11Device,
+    d3d_context: ID3D11DeviceContext,
+    dupl: IDXGIOutputDuplication,
+    staging_tex: Option<ID3D11Texture2D>,
+    staging_size: (u32, u32),
+    lost: bool,
+}
+
+// SAFETY: All held COM/D3D11/DXGI interfaces (`ID3D11Device`, `ID3D11DeviceContext`,
+// `IDXGIOutputDuplication`, `ID3D11Texture2D`) are exclusively owned by this struct and
+// accessed only via `&mut self` on the capture worker thread.
+unsafe impl Send for DxgiOutputDuplicator {}
+
+impl DxgiOutputDuplicator {
+    /// Opens a DXGI Desktop Duplication session on the exact GPU adapter driving `hmonitor`.
+    fn open_for_monitor(hmonitor: HMONITOR) -> Result<Self, String> {
+        if hmonitor.is_invalid() {
+            return Err("invalid HMONITOR".into());
+        }
+        // SAFETY: Standard DXGI factory creation.
+        let factory: IDXGIFactory1 =
+            unsafe { CreateDXGIFactory1() }.map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
+
+        let feature_levels = [
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        ];
+
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter1) = unsafe { factory.EnumAdapters1(adapter_idx) } {
+            adapter_idx += 1;
+            let mut output_idx = 0u32;
+            while let Ok(output) = unsafe { adapter1.EnumOutputs(output_idx) } {
+                output_idx += 1;
+                let Ok(desc) = (unsafe { output.GetDesc() }) else {
+                    continue;
+                };
+                if desc.Monitor != hmonitor {
+                    continue;
+                }
+
+                let output1: IDXGIOutput1 = output
+                    .cast()
+                    .map_err(|e| format!("cast IDXGIOutput1 failed: {e}"))?;
+                let adapter: IDXGIAdapter = adapter1
+                    .cast()
+                    .map_err(|e| format!("cast IDXGIAdapter failed: {e}"))?;
+
+                let mut device: Option<ID3D11Device> = None;
+                let mut context: Option<ID3D11DeviceContext> = None;
+                // SAFETY: Creating a D3D11 device on an explicit `IDXGIAdapter` requires
+                // `D3D_DRIVER_TYPE_UNKNOWN`.
+                let hr = unsafe {
+                    D3D11CreateDevice(
+                        Some(&adapter),
+                        D3D_DRIVER_TYPE_UNKNOWN,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        Some(&feature_levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut device),
+                        None,
+                        Some(&mut context),
+                    )
+                };
+                if hr.is_err() {
+                    device = None;
+                    context = None;
+                    unsafe {
+                        D3D11CreateDevice(
+                            Some(&adapter),
+                            D3D_DRIVER_TYPE_UNKNOWN,
+                            HMODULE::default(),
+                            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                            None,
+                            D3D11_SDK_VERSION,
+                            Some(&mut device),
+                            None,
+                            Some(&mut context),
+                        )
+                    }
+                    .map_err(|e| format!("D3D11CreateDevice(adapter) failed: {e}"))?;
+                }
+
+                let d3d_device =
+                    device.ok_or_else(|| "D3D11CreateDevice returned null device".to_owned())?;
+                let d3d_context =
+                    context.ok_or_else(|| "D3D11CreateDevice returned null context".to_owned())?;
+
+                // SAFETY: `d3d_device` was created on the adapter owning `output1`.
+                let dupl = unsafe { output1.DuplicateOutput(&d3d_device) }
+                    .map_err(|e| format!("IDXGIOutput1::DuplicateOutput failed: {e}"))?;
+
+                return Ok(Self {
+                    hmonitor,
+                    monitor_rect: desc.DesktopCoordinates,
+                    d3d_device,
+                    d3d_context,
+                    dupl,
+                    staging_tex: None,
+                    staging_size: (0, 0),
+                    lost: false,
+                });
+            }
+        }
+
+        Err("no DXGI output matched target HMONITOR".into())
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost
+    }
+
+    /// Acquires the next presented desktop frame (blocking up to `timeout_ms` in the kernel for
+    /// an exact VSync/flip wakeup) and copies the sub-rectangle `(crop_x, crop_y, width, height)`
+    /// into `reuse` as tightly packed `BGRA8`.
+    fn try_grab_subrect_bgra(
+        &mut self,
+        crop_x: u32,
+        crop_y: u32,
+        width: u32,
+        height: u32,
+        timeout_ms: u32,
+        mut reuse: Vec<u8>,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut desktop_res: Option<IDXGIResource> = None;
+
+        // SAFETY: Valid output pointers for `AcquireNextFrame`.
+        let res = unsafe {
+            self.dupl
+                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_res)
+        };
+        if let Err(err) = res {
+            if err.code() != DXGI_ERROR_WAIT_TIMEOUT {
+                self.lost = true;
+            }
+            return None;
+        }
+        let _frame_guard = DuplFrameGuard { dupl: &self.dupl };
+
+        // Skip cursor-only / metadata-only ticks where no desktop pixels were updated.
+        if frame_info.LastPresentTime == 0 {
+            return None;
+        }
+
+        let desktop_res = desktop_res?;
+        let src_tex: ID3D11Texture2D = desktop_res.cast().ok()?;
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `src_desc` is valid stack storage.
+        unsafe {
+            src_tex.GetDesc(&mut src_desc);
+        }
+        if src_desc.Width == 0 || src_desc.Height == 0 || crop_x >= src_desc.Width || crop_y >= src_desc.Height {
+            return None;
+        }
+        let final_w = width.min(src_desc.Width - crop_x);
+        let final_h = height.min(src_desc.Height - crop_y);
+        if final_w == 0 || final_h == 0 {
+            return None;
+        }
+
+        if self.staging_tex.is_none() || self.staging_size != (final_w, final_h) {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: final_w,
+                Height: final_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: src_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut new_staging: Option<ID3D11Texture2D> = None;
+            if unsafe {
+                self.d3d_device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut new_staging))
+            }
+            .is_err()
+            {
+                self.lost = true;
+                return None;
+            }
+            self.staging_tex = new_staging;
+            self.staging_size = (final_w, final_h);
+        }
+
+        let staging_tex = self.staging_tex.as_ref()?;
+        let staging_res: ID3D11Resource = staging_tex.cast().ok()?;
+        let src_res: ID3D11Resource = src_tex.cast().ok()?;
+
+        if crop_x == 0
+            && crop_y == 0
+            && final_w == src_desc.Width
+            && final_h == src_desc.Height
+        {
+            unsafe {
+                self.d3d_context.CopyResource(&staging_res, &src_res);
+            }
+        } else {
+            let src_box = D3D11_BOX {
+                left: crop_x,
+                top: crop_y,
+                front: 0,
+                right: crop_x + final_w,
+                bottom: crop_y + final_h,
+                back: 1,
+            };
+            unsafe {
+                self.d3d_context.CopySubresourceRegion(
+                    &staging_res,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &src_res,
+                    0,
+                    Some(&src_box),
+                );
+            }
+        }
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        if unsafe {
+            self.d3d_context
+                .Map(&staging_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .is_err()
+        {
+            self.lost = true;
+            return None;
+        }
+        let _unmap_guard = MappedStagingGuard {
+            context: &self.d3d_context,
+            resource: &staging_res,
+        };
+
+        let row_pitch = mapped.RowPitch as usize;
+        let row_bytes = (final_w as usize).saturating_mul(4);
+        if mapped.pData.is_null() || row_pitch < row_bytes {
+            return None;
+        }
+        let slice_len = (final_h as usize - 1)
+            .saturating_mul(row_pitch)
+            .saturating_add(row_bytes);
+        // SAFETY: `mapped.pData` remains mapped and readable for `slice_len` bytes while
+        // `_unmap_guard` is alive.
+        let src_bytes = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), slice_len) };
+
+        if !copy_pitched_bgra_into(src_bytes, final_w, final_h, row_pitch, &mut reuse) {
+            return None;
+        }
+
+        Some((final_w, final_h, reuse))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Display Capture Session (300 Hz DXGI Desktop Duplication + GDI fallback)
+// ---------------------------------------------------------------------------
+
+/// Live Windows monitor capture session backed by hardware DXGI Desktop Duplication
+/// (`IDXGIOutputDuplication` at full monitor refresh rate up to 240/300+ Hz) with automatic
+/// Win32 GDI `BitBlt` fallback.
 pub struct WinGdiDisplaySession {
+    hmonitor: HMONITOR,
+    dxgi: Option<DxgiOutputDuplicator>,
+    dxgi_failed: bool,
+    emitted_first_frame: bool,
     screen_dc: OwnedScreenDc,
     surface: OwnedDibSurface,
     monitor_x: i32,
@@ -1509,20 +1807,36 @@ pub struct WinGdiDisplaySession {
     status: CaptureStatus,
 }
 
+// SAFETY: `HMONITOR` is a process-wide handle and `DxgiOutputDuplicator` / `OwnedScreenDc` /
+// `OwnedDibSurface` are exclusively owned and `Send`.
+unsafe impl Send for WinGdiDisplaySession {}
+
 impl WinGdiDisplaySession {
-    /// Opens a GDI capture session covering `mon`.
+    /// Opens a display capture session covering `mon`, preferring hardware DXGI Desktop Duplication.
     fn open(mon: EnumeratedDisplay, capture_cursor: bool) -> CaptureResult<Self> {
         let screen_dc = OwnedScreenDc::desktop()?;
         let surface = OwnedDibSurface::new(screen_dc.hdc, mon.width, mon.height)?;
+        let (dxgi, dxgi_failed) = match DxgiOutputDuplicator::open_for_monitor(mon.hmonitor) {
+            Ok(d) => (Some(d), false),
+            Err(err) => {
+                debug!(target = %mon.id, error = %err, "DXGI display duplication unavailable; using GDI BitBlt");
+                (None, true)
+            }
+        };
         debug!(
             target = %mon.id,
             x = mon.x,
             y = mon.y,
             width = mon.width,
             height = mon.height,
+            dxgi = dxgi.is_some(),
             "opened WinGdiDisplaySession"
         );
         Ok(Self {
+            hmonitor: mon.hmonitor,
+            dxgi,
+            dxgi_failed,
+            emitted_first_frame: false,
             screen_dc,
             surface,
             monitor_x: mon.x,
@@ -1544,6 +1858,15 @@ impl VideoCaptureSession for WinGdiDisplaySession {
         Ok(())
     }
 
+    fn wait_for_frame(&self, timeout: Duration) -> bool {
+        if self.dxgi.is_some() {
+            // `AcquireNextFrame(4, ...)` already performed a kernel-level wait on VSync/flip.
+            return true;
+        }
+        std::thread::sleep(timeout);
+        false
+    }
+
     fn try_next_frame(&mut self) -> CaptureResult<Option<CapturedVideoFrame>> {
         self.try_next_frame_with_buf(Vec::new())
     }
@@ -1553,6 +1876,41 @@ impl VideoCaptureSession for WinGdiDisplaySession {
         mut reuse: Vec<u8>,
     ) -> CaptureResult<Option<CapturedVideoFrame>> {
         let (width, height) = self.surface.dimensions();
+
+        if self.dxgi.as_ref().is_some_and(DxgiOutputDuplicator::is_lost) {
+            self.dxgi = None;
+        }
+        if self.dxgi.is_none() && !self.dxgi_failed {
+            match DxgiOutputDuplicator::open_for_monitor(self.hmonitor) {
+                Ok(d) => self.dxgi = Some(d),
+                Err(_) => self.dxgi_failed = true,
+            }
+        }
+
+        if let Some(dxgi) = self.dxgi.as_mut() {
+            let timeout_ms = if self.emitted_first_frame { 4 } else { 12 };
+            if let Some((fw, fh, data)) =
+                dxgi.try_grab_subrect_bgra(0, 0, width, height, timeout_ms, reuse)
+            {
+                self.emitted_first_frame = true;
+                self.status = CaptureStatus::Active;
+                let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
+                return Ok(Some(CapturedVideoFrame {
+                    timestamp_ns,
+                    width: fw,
+                    height: fh,
+                    format: CapturePixelFormat::Bgra8,
+                    color_space: ColorSpace::Srgb,
+                    color_range: ColorRange::Full,
+                    data,
+                    cursor: None,
+                }));
+            }
+            if self.emitted_first_frame && !dxgi.is_lost() {
+                return Ok(None);
+            }
+            reuse = Vec::new();
+        }
 
         // SAFETY: `surface.mem_dc()` and `screen_dc.hdc` are valid, exclusively owned DCs.
         let blit_result = unsafe {
@@ -1596,6 +1954,7 @@ impl VideoCaptureSession for WinGdiDisplaySession {
         reuse.clear();
         reuse.extend_from_slice(bgra_slice);
         let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
+        self.emitted_first_frame = true;
         self.status = CaptureStatus::Active;
 
         Ok(Some(CapturedVideoFrame {
@@ -1724,9 +2083,11 @@ impl WgcWindowCapture {
             .CreateCaptureSession(&item)
             .map_err(|err| format!("CreateCaptureSession failed: {err}"))?;
 
-        // Best-effort optional Win10 2004+ / Win11 properties (ignore on older builds).
+        // Best-effort optional Win10 2004+ / Win11 24H2 properties (ignore on older builds).
+        // `SetMinUpdateInterval(0)` unlocks Windows 11 WGC above the default 60 Hz DWM cap!
         let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
         let _ = session.SetIsBorderRequired(false);
+        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 0 });
 
         if let Err(err) = session.StartCapture() {
             if let Some(tok) = frame_arrived_token {
@@ -2070,6 +2431,9 @@ pub struct WinWindowSession {
     capture_cursor: bool,
     client_area: bool,
     hwnd: Option<HWND>,
+    dxgi: Option<DxgiOutputDuplicator>,
+    dxgi_failed_monitor: Option<HMONITOR>,
+    using_dxgi_now: bool,
     wgc: Option<WgcWindowCapture>,
     wgc_failed_hwnd: Option<HWND>,
     surface: Option<OwnedDibSurface>,
@@ -2105,6 +2469,9 @@ impl WinWindowSession {
                 capture_cursor: cfg.capture_cursor,
                 client_area: cfg.client_area,
                 hwnd,
+                dxgi: None,
+                dxgi_failed_monitor: None,
+                using_dxgi_now: false,
                 wgc: None,
                 wgc_failed_hwnd: None,
                 surface: None,
@@ -2145,6 +2512,9 @@ impl WinWindowSession {
             capture_cursor: cfg.capture_cursor,
             client_area: cfg.client_area,
             hwnd,
+            dxgi: None,
+            dxgi_failed_monitor: None,
+            using_dxgi_now: false,
             wgc: None,
             wgc_failed_hwnd: None,
             surface: None,
@@ -2238,6 +2608,10 @@ impl VideoCaptureSession for WinWindowSession {
     }
 
     fn wait_for_frame(&self, timeout: Duration) -> bool {
+        if self.using_dxgi_now {
+            // DXGI `AcquireNextFrame(4, ...)` already waited in the kernel for the next flip.
+            return true;
+        }
         if let Some(wgc) = &self.wgc {
             wgc.wait_for_frame(timeout)
         } else {
@@ -2251,6 +2625,8 @@ impl VideoCaptureSession for WinWindowSession {
         mut reuse: Vec<u8>,
     ) -> CaptureResult<Option<CapturedVideoFrame>> {
         let Some(hwnd) = self.ensure_target_hwnd() else {
+            self.dxgi = None;
+            self.using_dxgi_now = false;
             self.wgc = None;
             self.wgc_failed_hwnd = None;
             self.status = CaptureStatus::WaitingForTarget;
@@ -2259,8 +2635,85 @@ impl VideoCaptureSession for WinWindowSession {
 
         // SAFETY: `hwnd` was validated by `IsWindow`.
         if unsafe { IsIconic(hwnd) }.as_bool() {
+            self.using_dxgi_now = false;
             self.status = CaptureStatus::WaitingForTarget;
             return Ok(None);
+        }
+
+        // Ultra-fast 240/300+ Hz path: when the target game/app window is in the foreground
+        // (unoccluded on its monitor), capture directly from the monitor's hardware DXGI
+        // Desktop Duplication flip chain cropped to the exact client area. This bypasses
+        // Windows 11's 60 Hz DWM WGC window-thumbnail throttle on OpenGL/Vulkan/DX games,
+        // and seamlessly falls back to WGC whenever the user switches to another window.
+        let is_foreground = unsafe { GetForegroundWindow() } == hwnd;
+        if is_foreground {
+            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if !hmon.is_invalid()
+                && self.dxgi_failed_monitor != Some(hmon)
+                && let Some((origin_x, origin_y, win_w, win_h)) = self.query_window_geometry(hwnd)
+            {
+                if self
+                    .dxgi
+                    .as_ref()
+                    .is_some_and(|d| d.hmonitor != hmon || d.is_lost())
+                {
+                    self.dxgi = None;
+                }
+                if self.dxgi.is_none() {
+                    match DxgiOutputDuplicator::open_for_monitor(hmon) {
+                        Ok(d) => {
+                            debug!(hwnd = ?hwnd, "engaged 240/300Hz DXGI fast-path for foreground window");
+                            self.dxgi = Some(d);
+                        }
+                        Err(err) => {
+                            debug!(error = %err, "DXGI foreground fast-path unavailable; using WGC");
+                            self.dxgi_failed_monitor = Some(hmon);
+                        }
+                    }
+                }
+                if let Some(dxgi) = self.dxgi.as_mut() {
+                    let mon = dxgi.monitor_rect;
+                    let mon_w = (mon.right - mon.left).max(0) as u32;
+                    let mon_h = (mon.bottom - mon.top).max(0) as u32;
+                    let rel_x = origin_x - mon.left;
+                    let rel_y = origin_y - mon.top;
+                    if rel_x >= -8 && rel_y >= -8 && mon_w > 0 && mon_h > 0 {
+                        let crop_x = rel_x.max(0) as u32;
+                        let crop_y = rel_y.max(0) as u32;
+                        let avail_w = mon_w.saturating_sub(crop_x);
+                        let avail_h = mon_h.saturating_sub(crop_y);
+                        let cw = win_w.min(avail_w);
+                        let ch = win_h.min(avail_h);
+                        if cw > 0 && ch > 0 {
+                            self.using_dxgi_now = true;
+                            self.status = CaptureStatus::Active;
+                            if let Some((fw, fh, data)) =
+                                dxgi.try_grab_subrect_bgra(crop_x, crop_y, cw, ch, 4, reuse)
+                            {
+                                let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
+                                return Ok(Some(CapturedVideoFrame {
+                                    timestamp_ns,
+                                    width: fw,
+                                    height: fh,
+                                    format: CapturePixelFormat::Bgra8,
+                                    color_space: ColorSpace::Srgb,
+                                    color_range: ColorRange::Full,
+                                    data,
+                                    cursor: None,
+                                }));
+                            }
+                            if !dxgi.is_lost() {
+                                return Ok(None);
+                            }
+                            self.dxgi = None;
+                            self.using_dxgi_now = false;
+                            reuse = Vec::new();
+                        }
+                    }
+                }
+            }
+        } else {
+            self.using_dxgi_now = false;
         }
 
         // Re-initialize WGC whenever the hooked window handle changes or the D3D11 device resets.
@@ -3673,6 +4126,7 @@ mod tests {
     fn select_display_matches_pnp_monitor_id_index_gdi_name_and_falls_back_cleanly() {
         let displays = vec![
             EnumeratedDisplay {
+                hmonitor: HMONITOR::default(),
                 id: r"\\.\DISPLAY1".to_owned(),
                 device_name: r"\\.\DISPLAY1".to_owned(),
                 monitor_ids: vec![
@@ -3686,6 +4140,7 @@ mod tests {
                 is_primary: true,
             },
             EnumeratedDisplay {
+                hmonitor: HMONITOR::default(),
                 id: r"\\.\DISPLAY2".to_owned(),
                 device_name: r"\\.\DISPLAY2".to_owned(),
                 monitor_ids: vec![
