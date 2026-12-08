@@ -98,6 +98,38 @@ pub fn open_name_prompt(ctx: &egui::Context, kind: NamePromptKind, initial_name:
     });
 }
 
+/// Normalizes a filesystem path for Windows Explorer (`/` -> `\`, collapsing accidental
+/// INI-escaped double backslashes while preserving UNC `\\server\share` prefixes, and
+/// stripping `\\?\` verbatim prefixes returned by `std::fs::canonicalize`).
+#[cfg(target_os = "windows")]
+fn normalize_windows_explorer_path(path: &Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    let is_unc = raw.starts_with(r"\\") && !raw.starts_with(r"\\?\");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut normalized = String::with_capacity(stripped.len());
+    let mut prev_sep = false;
+    for ch in stripped.chars() {
+        let is_sep = ch == '/' || ch == '\\';
+        if is_sep {
+            if !prev_sep {
+                normalized.push('\\');
+            }
+            prev_sep = true;
+        } else {
+            normalized.push(ch);
+            prev_sep = false;
+        }
+    }
+    if is_unc {
+        normalized.insert(0, '\\');
+    }
+    // Strip trailing backslash unless it is a drive root like `D:\`.
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    std::path::PathBuf::from(normalized)
+}
+
 /// Opens `path` in the host operating system's native file manager without spawning a console window.
 ///
 /// Creates the directory first if it does not yet exist.
@@ -106,37 +138,52 @@ pub fn open_name_prompt(ctx: &egui::Context, kind: NamePromptKind, initial_name:
 ///
 /// Returns a human-readable error message if the OS file manager could not be launched.
 pub fn open_folder_in_os(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        let _ = std::fs::create_dir_all(path);
-    }
+    #[cfg(target_os = "windows")]
+    let target = {
+        let cleaned = normalize_windows_explorer_path(path);
+        if !cleaned.exists() {
+            let _ = std::fs::create_dir_all(&cleaned);
+        }
+        cleaned
+            .canonicalize()
+            .map(|p| normalize_windows_explorer_path(&p))
+            .unwrap_or(cleaned)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let target = {
+        if !path.exists() {
+            let _ = std::fs::create_dir_all(path);
+        }
+        path.to_path_buf()
+    };
 
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        Command::new("explorer")
-            .arg(path)
+        Command::new("explorer.exe")
+            .arg(&target)
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|err| format!("Failed to open folder {}: {err}", path.display()))?;
+            .map_err(|err| format!("Failed to open folder {}: {err}", target.display()))?;
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     {
         Command::new("open")
-            .arg(path)
+            .arg(&target)
             .spawn()
-            .map_err(|err| format!("Failed to open folder {}: {err}", path.display()))?;
+            .map_err(|err| format!("Failed to open folder {}: {err}", target.display()))?;
         Ok(())
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         Command::new("xdg-open")
-            .arg(path)
+            .arg(&target)
             .spawn()
-            .map_err(|err| format!("Failed to open folder {}: {err}", path.display()))?;
+            .map_err(|err| format!("Failed to open folder {}: {err}", target.display()))?;
         Ok(())
     }
 }

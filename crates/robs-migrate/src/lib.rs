@@ -24,8 +24,9 @@ pub use crate::error::{MigrateError, MigrateResult};
 pub use crate::ini::ObsIni;
 pub use crate::migrator::{MigrationOptions, MigrationReport, ObsMigrator};
 pub use crate::profile::{
-    ProfileImportResult, import_global_config, import_profile_dir,
-    load_obs_ui_layout_from_default, parse_obs_dock_state_base64,
+    ProfileImportResult, apply_obs_global_overrides_to_profile, import_global_config,
+    import_profile_dir, load_obs_ui_layout_from_default, parse_obs_dock_state_base64,
+    unescape_obs_ini_path,
 };
 pub use crate::scene_collection::{
     CollectionImportResult, CollectionImportStats, import_scene_collection_file,

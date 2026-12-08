@@ -27,7 +27,8 @@ pub use crate::lut::{
     Lut3D, identity_lut, load_cube_file, parse_cube_str, unpack_hald_png_512,
 };
 pub use crate::target::{
-    DEFAULT_TARGET_FORMAT, ReadbackRing, RenderTarget, align_bytes_per_row, readback_texture_rgba8,
+    AsyncReadbackRing, DEFAULT_TARGET_FORMAT, ReadbackRing, RenderTarget, align_bytes_per_row,
+    readback_texture_rgba8,
 };
 pub use crate::transitions::{
     BuiltinLumaMask, TransitionParams, TransitionPipeline, WipeDirection, generate_luma_mask_rgba8,

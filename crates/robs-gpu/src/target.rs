@@ -470,17 +470,24 @@ impl ReadbackRing {
 
 /// Non-blocking multi-buffered GPU-to-CPU staging ring for high-FPS recording readbacks.
 ///
-/// Reuses 3 persistent `MAP_READ | COPY_DST` buffers and uses `wgpu::PollType::Poll` so the
+/// Reuses 4 persistent `MAP_READ | COPY_DST` buffers and uses `wgpu::PollType::Poll` so the
 /// UI and compositor thread never block waiting for PCIe transfers, sustaining up to 240 FPS
 /// recording without stalling game capture or Studio preview rendering.
+///
+/// Supports arbitrary texel byte widths via [`Self::new_with_bpp`] (e.g. `bytes_per_pixel = 4`
+/// for `RGBA8` textures or `bytes_per_pixel = 1` for packed `R8Unorm` `NV12` textures).
 pub struct AsyncReadbackRing {
     slots: Vec<AsyncReadbackSlot>,
     in_flight: VecDeque<usize>,
     width: u32,
     height: u32,
+    bytes_per_pixel: u32,
     unpadded_bytes_per_row: u32,
     padded_bytes_per_row: u32,
 }
+
+/// Number of persistent staging slots maintained inside [`AsyncReadbackRing`].
+const ASYNC_READBACK_SLOTS: usize = 4;
 
 struct AsyncReadbackSlot {
     buffer: wgpu::Buffer,
@@ -497,6 +504,7 @@ impl fmt::Debug for AsyncReadbackRing {
         f.debug_struct("AsyncReadbackRing")
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("bytes_per_pixel", &self.bytes_per_pixel)
             .field("slots", &self.slots.len())
             .field("in_flight", &self.in_flight.len())
             .finish_non_exhaustive()
@@ -504,25 +512,45 @@ impl fmt::Debug for AsyncReadbackRing {
 }
 
 impl AsyncReadbackRing {
-    /// Allocates a 3-slot persistent non-blocking readback ring for `width`x`height` RGBA8 textures.
+    /// Allocates a 4-slot persistent non-blocking readback ring for `width`x`height` RGBA8 textures.
     ///
     /// # Errors
     ///
     /// Returns [`GpuError::InvalidDimensions`] if `width == 0`, `height == 0`, or stride overflows.
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> GpuResult<Self> {
+        Self::new_with_bpp(device, width, height, 4)
+    }
+
+    /// Allocates a 4-slot persistent non-blocking readback ring for `width`x`height` textures
+    /// with `bytes_per_pixel` bytes per texel (e.g. `4` for `RGBA8` or `1` for `R8Unorm` NV12).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GpuError::InvalidDimensions`] if `width == 0`, `height == 0`, or stride overflows,
+    /// or [`GpuError::ReadbackFailed`] if `bytes_per_pixel == 0`.
+    pub fn new_with_bpp(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        bytes_per_pixel: u32,
+    ) -> GpuResult<Self> {
         if width == 0 || height == 0 {
             return Err(GpuError::InvalidDimensions(width, height));
         }
+        if bytes_per_pixel == 0 {
+            return Err(GpuError::ReadbackFailed(
+                "bytes_per_pixel must be greater than zero".to_owned(),
+            ));
+        }
         let unpadded_bytes_per_row = width
-            .checked_mul(4)
+            .checked_mul(bytes_per_pixel)
             .ok_or(GpuError::InvalidDimensions(width, height))?;
         let padded_bytes_per_row = align_bytes_per_row(unpadded_bytes_per_row)
             .ok_or(GpuError::InvalidDimensions(width, height))?;
         let buffer_size = u64::from(padded_bytes_per_row) * u64::from(height);
 
-        const NUM_SLOTS: usize = 3;
-        let mut slots = Vec::with_capacity(NUM_SLOTS);
-        for i in 0..NUM_SLOTS {
+        let mut slots = Vec::with_capacity(ASYNC_READBACK_SLOTS);
+        for i in 0..ASYNC_READBACK_SLOTS {
             let label = format!("robs-gpu-async-readback-{i}");
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&label),
@@ -538,9 +566,10 @@ impl AsyncReadbackRing {
 
         Ok(Self {
             slots,
-            in_flight: VecDeque::with_capacity(NUM_SLOTS),
+            in_flight: VecDeque::with_capacity(ASYNC_READBACK_SLOTS),
             width,
             height,
+            bytes_per_pixel,
             unpadded_bytes_per_row,
             padded_bytes_per_row,
         })
@@ -550,6 +579,24 @@ impl AsyncReadbackRing {
     #[must_use]
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Returns the configured bytes per texel (e.g. `4` for RGBA8, `1` for `R8Unorm`).
+    #[must_use]
+    pub fn bytes_per_pixel(&self) -> u32 {
+        self.bytes_per_pixel
+    }
+
+    /// Returns the unpadded row stride in bytes (`width * bytes_per_pixel`).
+    #[must_use]
+    pub fn unpadded_bytes_per_row(&self) -> u32 {
+        self.unpadded_bytes_per_row
+    }
+
+    /// Returns the 256-byte-aligned row stride in bytes used by the staging buffers.
+    #[must_use]
+    pub fn padded_bytes_per_row(&self) -> u32 {
+        self.padded_bytes_per_row
     }
 
     /// Drains all completed frames in FIFO submission order without blocking the GPU.
@@ -596,6 +643,25 @@ impl AsyncReadbackRing {
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
     ) -> bool {
+        self.try_enqueue_after(device, queue, texture, |_| {})
+    }
+
+    /// Enqueues caller-provided GPU work (`before_copy`, e.g. a render pass populating `texture`)
+    /// followed by a `copy_texture_to_buffer` into an idle staging slot in a single command
+    /// submission without waiting.
+    ///
+    /// If all staging slots are currently in flight, `before_copy` is NOT invoked and `false`
+    /// is returned so no unnecessary GPU work is scheduled.
+    pub fn try_enqueue_after<F>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        before_copy: F,
+    ) -> bool
+    where
+        F: FnOnce(&mut wgpu::CommandEncoder),
+    {
         let Some(slot_idx) = self
             .slots
             .iter()
@@ -610,6 +676,7 @@ impl AsyncReadbackRing {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("robs-gpu-async-readback-copy"),
         });
+        before_copy(&mut encoder);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture,
@@ -821,6 +888,78 @@ mod tests {
             ring.read_slot_sync(ctx.device(), 2),
             Err(GpuError::ReadbackFailed(_))
         ));
+    }
+
+    #[test]
+    fn async_readback_ring_r8unorm_bpp1_and_validation() {
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+
+        assert!(matches!(
+            AsyncReadbackRing::new_with_bpp(ctx.device(), 0, 16, 1),
+            Err(GpuError::InvalidDimensions(0, 16))
+        ));
+        assert!(matches!(
+            AsyncReadbackRing::new_with_bpp(ctx.device(), 16, 0, 1),
+            Err(GpuError::InvalidDimensions(16, 0))
+        ));
+        assert!(matches!(
+            AsyncReadbackRing::new_with_bpp(ctx.device(), 16, 16, 0),
+            Err(GpuError::ReadbackFailed(_))
+        ));
+
+        // 1920x1620 R8Unorm NV12 dimensions: unpadded = 1920, padded = 2048 (8 * 256).
+        let ring_1080 = AsyncReadbackRing::new_with_bpp(ctx.device(), 1920, 1620, 1)
+            .expect("create 1080p NV12 ring");
+        assert_eq!(ring_1080.size(), (1920, 1620));
+        assert_eq!(ring_1080.bytes_per_pixel(), 1);
+        assert_eq!(ring_1080.unpadded_bytes_per_row(), 1920);
+        assert_eq!(ring_1080.padded_bytes_per_row(), 2048);
+
+        // Non-256-aligned R8Unorm texture round-trip through AsyncReadbackRing.
+        let w = 20u32;
+        let h = 12u32;
+        let tex = RenderTarget::new(
+            ctx.device(),
+            w,
+            h,
+            wgpu::TextureFormat::R8Unorm,
+            "r8-async-test",
+        )
+        .expect("create r8 target");
+        let expected: Vec<u8> = (0..(w * h)).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+        ctx.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex.texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &expected,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let mut ring = AsyncReadbackRing::new_with_bpp(ctx.device(), w, h, 1).expect("r8 ring");
+        assert!(ring.try_enqueue(ctx.device(), ctx.queue(), tex.texture()));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut drained = Vec::new();
+        while drained.is_empty() && std::time::Instant::now() < deadline {
+            drained = ring.try_drain_ready(ctx.device());
+            if drained.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0], expected);
     }
 
     #[test]

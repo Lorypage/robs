@@ -967,6 +967,24 @@ fn mcp_tools_list() -> Value {
             }
         },
         {
+            "name": "update_appearance_settings",
+            "description": "Update live ROBS Studio UI theme, theme variant/style, UI density, and/or font scale.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "theme": { "type": "string", "description": "Theme family (e.g. 'Yami', 'Acri', 'Dark', 'Light', 'System')." },
+                    "theme_variant": { "type": "string", "description": "Theme variant/style (e.g. 'Default', 'Grey', 'Light', 'Classic', 'Rachni')." },
+                    "density": {
+                        "type": "string",
+                        "enum": ["Compact", "Classic", "Normal", "Comfortable"],
+                        "description": "UI spacing density."
+                    },
+                    "font_scale": { "type": "number", "minimum": 0.5, "maximum": 2.5, "description": "UI font scale multiplier (1.0 = default)." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "control_output",
             "description": "Control live recording, streaming, replay buffer, screenshots, or trigger an immediate configuration save.",
             "inputSchema": {
@@ -1049,6 +1067,7 @@ fn handle_tools_call(
         "get_profile_settings" => tool_get_profile_settings(engine),
         "update_video_settings" => tool_update_video_settings(engine, args),
         "update_output_settings" => tool_update_output_settings(engine, args),
+        "update_appearance_settings" => tool_update_appearance_settings(engine, args),
         "control_output" => tool_control_output(cmd_tx, args),
         other => Err(format!("Unknown tool: '{other}'")),
     };
@@ -1415,6 +1434,43 @@ fn build_studio_status(engine: &StudioEngine) -> Value {
 // -----------------------------------------------------------------------------
 // Tool Implementations (1..=26)
 // -----------------------------------------------------------------------------
+
+fn tool_update_appearance_settings(
+    engine: &Arc<RwLock<StudioEngine>>,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let mut eng = engine.write();
+    let ui = &mut eng.global.ui;
+    if let Some(theme) = args.get("theme").and_then(Value::as_str) {
+        if !theme.trim().is_empty() {
+            ui.theme = theme.trim().to_owned();
+        }
+    }
+    if let Some(variant) = args.get("theme_variant").and_then(Value::as_str) {
+        if !variant.trim().is_empty() {
+            ui.theme_variant = variant.trim().to_owned();
+        }
+    }
+    if let Some(density_str) = args.get("density").and_then(Value::as_str) {
+        ui.density = match density_str.trim().to_ascii_lowercase().as_str() {
+            "compact" => robs_core::UiDensity::Compact,
+            "classic" => robs_core::UiDensity::Classic,
+            "comfortable" => robs_core::UiDensity::Comfortable,
+            _ => robs_core::UiDensity::Normal,
+        };
+    }
+    if let Some(scale) = args.get("font_scale").and_then(Value::as_f64) {
+        if scale.is_finite() {
+            ui.font_scale = (scale as f32).clamp(0.5, 2.5);
+        }
+    }
+    Ok(json!({
+        "theme": ui.theme,
+        "theme_variant": ui.theme_variant,
+        "density": format!("{:?}", ui.density),
+        "font_scale": ui.font_scale,
+    }))
+}
 
 fn tool_get_studio_status(engine: &Arc<RwLock<StudioEngine>>) -> Result<Value, String> {
     let guard = engine.read();
@@ -2579,7 +2635,7 @@ mod tests {
         let tools = tools_resp["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
 
         let expected_tools = [
             "get_studio_status",
@@ -3122,7 +3178,7 @@ mod tests {
         .await;
         assert_eq!(status, 200);
         let tools_val: Value = serde_json::from_str(&body).expect("tools JSON");
-        assert_eq!(tools_val["result"]["tools"].as_array().unwrap().len(), 26);
+        assert_eq!(tools_val["result"]["tools"].as_array().unwrap().len(), 27);
 
         // 4. POST /mcp batch creating scene + audio source + updating audio
         let (status, _, body) = post_mcp(

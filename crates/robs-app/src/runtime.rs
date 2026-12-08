@@ -60,9 +60,12 @@ const MAC_TO_UNIX_EPOCH_SECS: u64 = 2_082_844_800;
 /// Interval between system CPU/RAM telemetry refreshes.
 const SYSINFO_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Sleep duration between background video capture polls (~60 Hz max capture cadence)
-/// so active capture stays smooth without starving Windows DWM cursor compositing.
-const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(16);
+/// Sleep duration between background video capture polls when a live frame was just acquired
+/// (~240-500 Hz cadence so WGC captures high-FPS games at full 120-240 FPS smoothly).
+const CAPTURE_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(2);
+
+/// Sleep duration between background video capture polls when no new frame was ready yet.
+const CAPTURE_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(3);
 
 /// Maximum number of 1024-sample audio mix quanta executed in a single UI frame.
 const MAX_AUDIO_QUANTA_PER_FRAME: usize = 4;
@@ -109,6 +112,7 @@ impl AsyncVideoCapture {
                         break;
                     }
 
+                    let mut got_frame = false;
                     if let Ok(Some(captured)) = session.try_next_frame() {
                         if captured.width > 0 && captured.height > 0 {
                             let rgba = captured.to_premultiplied_rgba8();
@@ -116,6 +120,7 @@ impl AsyncVideoCapture {
                                 .saturating_mul(captured.height as usize)
                                 .saturating_mul(4);
                             if rgba.len() == expected {
+                                got_frame = true;
                                 // Drop any overwritten frame buffer outside the mutex lock
                                 // to keep UI-thread `try_lock()` contention near zero.
                                 let _dropped = {
@@ -127,11 +132,14 @@ impl AsyncVideoCapture {
                     }
 
                     if !stop_clone.load(Ordering::SeqCst) {
+                        let poll_wait = if got_frame {
+                            CAPTURE_POLL_ACTIVE_INTERVAL
+                        } else {
+                            CAPTURE_POLL_IDLE_INTERVAL
+                        };
                         let mut active_guard = active_clone.0.lock();
                         if *active_guard && !stop_clone.load(Ordering::SeqCst) {
-                            let _ = active_clone
-                                .1
-                                .wait_for(&mut active_guard, CAPTURE_POLL_INTERVAL);
+                            let _ = active_clone.1.wait_for(&mut active_guard, poll_wait);
                         }
                     }
                 }
@@ -446,6 +454,9 @@ impl StudioRuntime {
             seed_starter_scene(&mut engine);
         }
 
+        let priority = engine.global.process_priority;
+        apply_os_process_priority(priority);
+
         let audio_info = engine.profile.audio;
         let base_size = (
             engine.profile.video.base_width.max(1),
@@ -605,9 +616,12 @@ impl StudioRuntime {
         };
         self.elapsed_sec += dt;
 
-        // 0. Drain any queued MCP AI control commands and sync compositor dimensions.
+        // 0. Drain any queued MCP AI control commands and sync compositor dimensions when called
+        //    from the UI thread (render_state is Some) so egui texture bindings stay synchronized.
         self.process_mcp_commands();
-        self.sync_compositor_dimensions(render_state);
+        if render_state.is_some() {
+            self.sync_compositor_dimensions(render_state);
+        }
 
         // 1. Collect sources referenced by visible items in the active Program scene,
         //    Preview scene (when Studio Mode is enabled), and active Transition scenes,
@@ -852,18 +866,18 @@ impl StudioRuntime {
                 false
             };
             if let (Some(compositor), Some(mf)) = (&mut self.compositor, &self.mf_recorder) {
-                let completed = compositor.poll_async_output_readback(enqueue_now);
+                let completed = compositor.poll_async_output_nv12(enqueue_now);
                 let fps = i128::from(self.mf_video_fps.max(1));
                 let dur_hns = (10_000_000 / fps).max(1) as i64;
                 let now_slot = ((self.recording_timer.elapsed().as_nanos() / 100) as i64) / dur_hns;
                 let count = completed.len();
-                for (idx, (w, h, rgba)) in completed.into_iter().enumerate() {
+                for (idx, (w, h, nv12)) in completed.into_iter().enumerate() {
                     let back_steps = (count - 1 - idx) as i64;
                     let target_slot = now_slot.saturating_sub(back_steps).max(0) as u64;
                     let next_slot = target_slot.max(self.mf_video_frame_idx);
                     self.mf_video_frame_idx = next_slot.saturating_add(1);
                     let ts_hns = (i128::from(next_slot) * 10_000_000 / fps) as i64;
-                    mf.try_push_video_rgba(rgba, w, h, ts_hns, dur_hns);
+                    mf.try_push_video_nv12(nv12, w, h, ts_hns, dur_hns);
                 }
             }
         }
@@ -1066,7 +1080,7 @@ impl StudioRuntime {
                     s.set_default_i64("method", 0);
                     s.set_default_bool("cursor", true);
                     s.set_default_bool("capture_cursor", true);
-                    s.set_default_bool("client_area", false);
+                    s.set_default_bool("client_area", true);
                     s.set_default_bool("force_sdr", false);
                     s.set_default_i64("priority", 0);
                     if let Some(first) = self.list_capture_targets(CaptureKind::Window).first() {
@@ -1641,7 +1655,7 @@ impl StudioRuntime {
 
         let mut started_mf = false;
         if use_mf {
-            let eff_fps = ((f64::from(fps_num) / f64::from(fps_den)).round() as u32).clamp(1, 240);
+            let eff_fps = ((f64::from(fps_num) / f64::from(fps_den)).round() as u32).clamp(1, 480);
             let enc_lower = rec_encoder_name.to_ascii_lowercase();
             let prefer_hevc = enc_lower.contains("hevc") || enc_lower.contains("h265");
             let rc_upper = rec_rate_control.trim().to_ascii_uppercase();
@@ -2452,6 +2466,13 @@ impl StudioRuntime {
     // -------------------------------------------------------------------------
     // Multi-Profile & Multi-Scene-Collection Management
     // -------------------------------------------------------------------------
+
+    /// Applies the active OS process priority and disables Windows 11 EcoQoS background
+    /// throttling so unfocused video compositing and recording never drop to 30 FPS.
+    pub fn apply_process_priority(&self) {
+        let priority = self.engine.read().global.process_priority;
+        apply_os_process_priority(priority);
+    }
 
     /// Returns the resolved directory where recorded videos and screenshots are saved.
     #[must_use]
@@ -3500,11 +3521,16 @@ impl StudioRuntime {
                     return;
                 };
                 let priority = resolve_window_priority(&settings);
+                let client_area = if settings.contains_key("client_area") {
+                    settings.get_bool("client_area")
+                } else {
+                    true
+                };
                 let cfg = WindowCaptureConfig {
                     target_id,
                     priority,
                     capture_cursor: resolve_cursor_bool(&settings, true),
-                    client_area: settings.get_bool("client_area"),
+                    client_area,
                 };
                 match self.capture_backend.open_window(cfg) {
                     Ok(session) => {
@@ -3541,7 +3567,7 @@ impl StudioRuntime {
                     target_id: target_id.clone(),
                     priority,
                     capture_cursor: resolve_cursor_bool(&settings, true),
-                    client_area: false,
+                    client_area: true,
                 };
                 match self.capture_backend.open_window(cfg) {
                     Ok(session) => {
@@ -3857,7 +3883,7 @@ impl StudioRuntime {
 
     /// Resizes offscreen compositor targets and updates `egui` texture bindings if
     /// `profile.video` canvas or output dimensions changed.
-    fn sync_compositor_dimensions(
+    pub fn sync_compositor_dimensions(
         &mut self,
         render_state: Option<&eframe::egui_wgpu::RenderState>,
     ) {
@@ -5106,16 +5132,123 @@ fn build_audio_filter_from_record(rec: &FilterRecord) -> Option<Box<dyn AudioFil
     Some(filter)
 }
 
+/// Disables Windows 11 EcoQoS / background timer throttling (`ProcessPowerThrottling`)
+/// and applies the configured [`robs_core::ProcessPriority`] class so unfocused ROBS
+/// compositing and recording keep full frame rate even while gaming in another window.
+#[cfg(target_os = "windows")]
+fn apply_os_process_priority(priority: robs_core::ProcessPriority) {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    const PROCESS_POWER_THROTTLING: i32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+    const IDLE_PRIORITY_CLASS: u32 = 0x0000_0040;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
+        fn SetProcessInformation(
+            h_process: *mut c_void,
+            process_information_class: i32,
+            process_information: *const c_void,
+            process_information_size: u32,
+        ) -> i32;
+    }
+
+    // SAFETY: Standard Win32 process priority & power throttling APIs on current process handle.
+    unsafe {
+        let proc = GetCurrentProcess();
+        // Opt out of Windows 11 Efficiency Mode / EcoQoS and unfocused timer coarsening.
+        let mut throttling = ProcessPowerThrottlingState {
+            version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            state_mask: 0,
+        };
+        let _ = SetProcessInformation(
+            proc,
+            PROCESS_POWER_THROTTLING,
+            (&mut throttling as *mut ProcessPowerThrottlingState).cast::<c_void>(),
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        );
+
+        let class_flag = match priority {
+            robs_core::ProcessPriority::High => HIGH_PRIORITY_CLASS,
+            robs_core::ProcessPriority::AboveNormal => ABOVE_NORMAL_PRIORITY_CLASS,
+            robs_core::ProcessPriority::Normal => NORMAL_PRIORITY_CLASS,
+            robs_core::ProcessPriority::BelowNormal => BELOW_NORMAL_PRIORITY_CLASS,
+            robs_core::ProcessPriority::Idle => IDLE_PRIORITY_CLASS,
+        };
+        let _ = SetPriorityClass(proc, class_flag);
+    }
+}
+
+/// Applies the configured process priority (no-op on non-Windows targets).
+#[cfg(not(target_os = "windows"))]
+fn apply_os_process_priority(_priority: robs_core::ProcessPriority) {}
+
 /// Resolves the target recording output directory from `profile`, falling back to
-/// `<config_dir>/recordings` when unset.
+/// `<config_dir>/recordings` when unset, and normalizing path separators for the host OS.
 fn resolve_recording_dir(profile: &ProfileConfig, config_dir: &Path) -> PathBuf {
     let configured = match profile.output_mode {
         OutputMode::Simple => profile.simple_output.recording_path.trim(),
-        OutputMode::Advanced => profile.advanced_output.record_path.trim(),
+        OutputMode::Advanced => {
+            let adv = &profile.advanced_output;
+            if adv.rec_type == robs_core::AdvancedRecType::CustomFfmpeg
+                && !adv.ffmpeg_url.trim().is_empty()
+            {
+                adv.ffmpeg_url.trim()
+            } else if !adv.record_path.trim().is_empty() {
+                adv.record_path.trim()
+            } else {
+                profile.simple_output.recording_path.trim()
+            }
+        }
     };
     if configured.is_empty() {
-        config_dir.join("recordings")
-    } else {
+        return config_dir.join("recordings");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let is_unc = configured.starts_with(r"\\");
+        let mut norm = String::with_capacity(configured.len());
+        let mut prev_sep = false;
+        for ch in configured.chars() {
+            let is_sep = ch == '/' || ch == '\\';
+            if is_sep {
+                if !prev_sep {
+                    norm.push('\\');
+                }
+                prev_sep = true;
+            } else {
+                norm.push(ch);
+                prev_sep = false;
+            }
+        }
+        if is_unc {
+            norm.insert(0, '\\');
+        }
+        while norm.len() > 3 && norm.ends_with('\\') {
+            norm.pop();
+        }
+        PathBuf::from(norm)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
         PathBuf::from(configured)
     }
 }

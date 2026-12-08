@@ -7,10 +7,11 @@
 //! NVENC, Intel Quick Sync Video, or AMD AMF when available and seamlessly
 //! falling back to Microsoft's built-in software H.264 encoder when needed.
 //!
-//! Video frames are accepted as tightly packed 8-bit `RGBA` buffers and
-//! converted on the encoder thread into BT.709 limited-range `NV12` (the exact
-//! default color format expected by all Windows hardware H.264 MFTs). Planar
-//! `f32` audio is interleaved into 16-bit PCM and encoded to `AAC-LC`.
+//! Video frames are accepted as either pre-converted BT.709 limited-range `NV12`
+//! buffers (zero CPU conversion cost when produced by `robs-gpu`'s `nv12_pack.wgsl`
+//! shader) or tightly packed 8-bit `RGBA` buffers converted on the encoder thread
+//! into BT.709 limited-range `NV12`. Planar `f32` audio is interleaved into 16-bit
+//! PCM and encoded to `AAC-LC`.
 
 use std::path::PathBuf;
 #[cfg(windows)]
@@ -358,6 +359,79 @@ fn rgb_to_v_bt709(r: i32, g: i32, b: i32) -> u8 {
     (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(16, 240) as u8
 }
 
+/// Maps `MfRecorderConfig::quality_level` (`1..=100`, where `85..=95` corresponds to
+/// OBS Studio CQP `22..=16` and `88` corresponds to CQP `20`) to a hardware encoder
+/// quantization parameter (`QP` in `12..=42`).
+#[inline]
+pub(crate) fn quality_level_to_qp(quality_level: u32) -> u32 {
+    let q = quality_level.clamp(1, 100);
+    let qp = 13 + ((100 - q) * 3 + 2) / 5;
+    qp.clamp(12, 42)
+}
+
+/// Rescales an NV12 frame (`src_w × src_h`) into `dst_w × dst_h` using nearest-neighbor
+/// sampling so dynamic canvas resizes never corrupt encoder samples.
+///
+/// If `src` is too small for `src_w × src_h`, fills `out` with valid BT.709 studio black.
+#[cfg(any(windows, test))]
+fn rescale_nv12(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    out: &mut Vec<u8>,
+) {
+    let dw = (dst_w.max(2) & !1) as usize;
+    let dh = (dst_h.max(2) & !1) as usize;
+    let y_size = dw * dh;
+    let uv_size = y_size / 2;
+    out.resize(y_size + uv_size, 0);
+    let (y_dst, uv_dst) = out.split_at_mut(y_size);
+
+    let sw = (src_w & !1) as usize;
+    let sh = (src_h & !1) as usize;
+    let src_y_size = sw.saturating_mul(sh);
+    let src_total = src_y_size.saturating_add(src_y_size / 2);
+    if sw < 2 || sh < 2 || src.len() < src_total {
+        y_dst.fill(16);
+        uv_dst.fill(128);
+        return;
+    }
+
+    if sw == dw && sh == dh {
+        y_dst.copy_from_slice(&src[..y_size]);
+        uv_dst.copy_from_slice(&src[y_size..y_size + uv_size]);
+        return;
+    }
+
+    let (src_y, src_uv) = src[..src_total].split_at(src_y_size);
+    for dy in 0..dh {
+        let sy = (dy * sh) / dh;
+        let s_row = &src_y[sy * sw..(sy + 1) * sw];
+        let d_row = &mut y_dst[dy * dw..(dy + 1) * dw];
+        for (dx, slot) in d_row.iter_mut().enumerate() {
+            *slot = s_row[(dx * sw) / dw];
+        }
+    }
+
+    let d_uv_h = dh / 2;
+    let s_uv_h = sh / 2;
+    let d_uv_pairs = dw / 2;
+    let s_uv_pairs = sw / 2;
+    for dy in 0..d_uv_h {
+        let sy = (dy * s_uv_h) / d_uv_h;
+        let s_row = &src_uv[sy * sw..(sy + 1) * sw];
+        let d_row = &mut uv_dst[dy * dw..(dy + 1) * dw];
+        for px in 0..d_uv_pairs {
+            let sx = ((px * s_uv_pairs) / d_uv_pairs) * 2;
+            let dx = px * 2;
+            d_row[dx] = s_row[sx];
+            d_row[dx + 1] = s_row[sx + 1];
+        }
+    }
+}
+
 /// Configuration for [`MfMp4Recorder`].
 #[derive(Debug, Clone)]
 pub struct MfRecorderConfig {
@@ -474,37 +548,54 @@ mod imp {
     use super::*;
     use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select};
     use windows::Win32::Media::MediaFoundation::{
+        CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMaxBitRate,
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
-        CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
-        CODECAPI_AVEncMPVGOPSize, IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample,
-        IMFSinkWriter, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-        MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-        MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-        MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL,
+        CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+        CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncMPVDefaultBPictureCount,
+        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoEncodeFrameTypeQP,
+        CODECAPI_AVEncVideoEncodeQP, CODECAPI_AVEncVideoInputColorNominalRange,
+        CODECAPI_AVEncVideoInputColorPrimaries, CODECAPI_AVEncVideoInputColorTransferFunction,
+        CODECAPI_AVEncVideoInputColorTransferMatrix, CODECAPI_AVEncVideoOutputColorNominalRange,
+        CODECAPI_AVEncVideoOutputColorPrimaries, CODECAPI_AVEncVideoOutputColorTransferFunction,
+        CODECAPI_AVEncVideoOutputColorTransferMatrix, ICodecAPI, IMFAttributes, IMFMediaBuffer,
+        IMFMediaType, IMFSample, IMFSinkWriter, MF_MT_AAC_PAYLOAD_TYPE,
+        MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+        MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+        MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_LEVEL,
         MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
         MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
         MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SINK_WRITER_DISABLE_THROTTLING,
         MF_TRANSCODE_CONTAINERTYPE, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_PCM,
         MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
         MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFNominalRange_16_235,
-        MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFTranscodeContainerType_MPEG4,
-        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-        MFVideoPrimaries_BT709, MFVideoTransFunc_709, MFVideoTransferMatrix_BT709,
+        MFSTARTUP_NOSOCKET, MFStartup, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+        MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
+        MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_PeakConstrainedVBR,
         eAVEncCommonRateControlMode_Quality, eAVEncCommonRateControlMode_UnconstrainedVBR,
-        eAVEncH264VLevel5_2, eAVEncH264VProfile_High,
+        eAVEncH264VLevel5_2, eAVEncH264VProfile_High, eAVEncVideoColorNominalRange_16_235,
+        eAVEncVideoColorPrimaries_BT709, eAVEncVideoColorTransferFunction_22_709,
+        eAVEncVideoColorTransferMatrix_BT709,
     };
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::{GUID, HSTRING, Interface, PCWSTR};
 
-    /// Bounded video queue capacity (prevents UI stalls while absorbing jitter at up to 240 FPS).
-    const VIDEO_QUEUE_CAPACITY: usize = 12;
+    /// Bounded video queue capacity (24 × 3.1 MB NV12 ≈ 75 MB max, absorbing jitter at 240 FPS).
+    const VIDEO_QUEUE_CAPACITY: usize = 24;
     /// Bounded audio queue capacity.
     const AUDIO_QUEUE_CAPACITY: usize = 64;
-    /// Startup handshake timeout for the background MF thread.
-    const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Startup handshake timeout for the background MF thread (generous to handle laptop
+    /// dGPU wake-up and hardware MFT enumeration during `SetInputMediaType`).
+    const STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
+
+    enum VideoFramePayload {
+        Rgba(Vec<u8>),
+        Nv12(Vec<u8>),
+    }
 
     struct VideoFrameMsg {
-        rgba: Vec<u8>,
+        payload: VideoFramePayload,
         width: u32,
         height: u32,
         timestamp_hns: i64,
@@ -670,6 +761,50 @@ mod imp {
             timestamp_hns: i64,
             duration_hns: i64,
         ) {
+            self.enqueue_video_msg(
+                VideoFramePayload::Rgba(rgba),
+                width,
+                height,
+                timestamp_hns,
+                duration_hns,
+            );
+        }
+
+        /// Attempts to enqueue a pre-converted BT.709 limited-range `NV12` video frame
+        /// (`width * height * 3 / 2` bytes) without blocking the caller.
+        ///
+        /// When `(width, height)` matches the recorder's configured output dimensions,
+        /// the buffer is written directly to the Media Foundation encoder with zero CPU
+        /// color conversion overhead.
+        ///
+        /// If the recorder is paused or stopped, the frame is ignored. If the bounded
+        /// video queue is full, the frame is dropped and [`MfRecorderStats::frames_dropped`]
+        /// is incremented.
+        pub fn try_push_video_nv12(
+            &self,
+            nv12: Vec<u8>,
+            width: u32,
+            height: u32,
+            timestamp_hns: i64,
+            duration_hns: i64,
+        ) {
+            self.enqueue_video_msg(
+                VideoFramePayload::Nv12(nv12),
+                width,
+                height,
+                timestamp_hns,
+                duration_hns,
+            );
+        }
+
+        fn enqueue_video_msg(
+            &self,
+            payload: VideoFramePayload,
+            width: u32,
+            height: u32,
+            timestamp_hns: i64,
+            duration_hns: i64,
+        ) {
             if self.shared.paused.load(Ordering::Acquire)
                 || !self.shared.active.load(Ordering::Acquire)
             {
@@ -679,7 +814,7 @@ mod imp {
                 return;
             };
             let msg = VideoFrameMsg {
-                rgba,
+                payload,
                 width,
                 height,
                 timestamp_hns: timestamp_hns.max(0),
@@ -784,9 +919,9 @@ mod imp {
             }
         }
 
-        /// Stops recording, finalizes the MP4 container (`moov` atom), shuts
-        /// down Media Foundation on the worker thread, verifies the output file
-        /// exists and is non-empty, and returns the recorded file path.
+        /// Stops recording, finalizes the MP4 container (`moov` atom), releases
+        /// Media Foundation encoder resources on the worker thread, verifies the
+        /// output file exists and is non-empty, and returns the recorded file path.
         pub fn stop(mut self) -> Result<PathBuf, String> {
             self.finish_internal()
         }
@@ -879,22 +1014,21 @@ mod imp {
         }
     }
 
-    struct MfGuard;
-
-    impl MfGuard {
-        fn init() -> Result<Self, String> {
-            // SAFETY: Paired with `MFShutdown` in `Drop`.
-            unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
-                .map_err(|e| format!("MFStartup failed: {e}"))?;
-            Ok(Self)
-        }
-    }
-
-    impl Drop for MfGuard {
-        fn drop(&mut self) {
-            // SAFETY: All MF COM objects must be dropped before `MfGuard` drops.
-            let _ = unsafe { MFShutdown() };
-        }
+    /// Ensures Windows Media Foundation is initialized once per process.
+    ///
+    /// Rapidly cycling `MFStartup`/`MFShutdown` across back-to-back recording sessions
+    /// can stall `mfplat.dll` work-queue teardown and hardware NVENC MFT initialization,
+    /// so we initialize Media Foundation once for the lifetime of the process (matching
+    /// Microsoft / Chromium / OBS best practices).
+    fn ensure_mf_started() -> Result<(), String> {
+        static MF_INIT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        MF_INIT
+            .get_or_init(|| {
+                // SAFETY: `MFStartup` is called once per process with `MF_VERSION`.
+                unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }
+                    .map_err(|e| format!("MFStartup failed: {e}"))
+            })
+            .clone()
     }
 
     struct ConfiguredSinkWriter {
@@ -949,7 +1083,19 @@ mod imp {
             )
         })?;
 
-        let bitrate_bps = cfg.video_bitrate_bps.clamp(1_000_000, 150_000_000);
+        let eff_fps = ((f64::from(fps_num) / f64::from(fps_den.max(1))).round() as u32).max(1);
+        let keyint_sec = if cfg.keyint_sec == 0 { 2 } else { cfg.keyint_sec.min(10) };
+        let gop_frames = eff_fps.saturating_mul(keyint_sec).max(eff_fps);
+
+        // In quality (CQP) mode, advertise a generous bitrate budget on the output media type
+        // so MFTs that derive their VBV / peak bitrate ceiling from `MF_MT_AVG_BITRATE` do not
+        // throttle high-motion gameplay to low bitrates.
+        let base_bitrate = cfg.video_bitrate_bps.clamp(1_000_000, 150_000_000);
+        let bitrate_bps = if cfg.quality_mode {
+            base_bitrate.max(80_000_000).min(150_000_000)
+        } else {
+            base_bitrate
+        };
         let codec_name = if use_hevc { "HEVC" } else { "H.264" };
 
         // Configure HEVC or H.264 output video stream with full BT.709 color metadata.
@@ -959,6 +1105,7 @@ mod imp {
             fps_num,
             fps_den,
             bitrate_bps,
+            gop_frames,
             use_hevc,
             true,
         )?;
@@ -972,6 +1119,7 @@ mod imp {
                     fps_num,
                     fps_den,
                     bitrate_bps,
+                    gop_frames,
                     use_hevc,
                     false,
                 )?;
@@ -979,20 +1127,35 @@ mod imp {
                     .map_err(|e| format!("AddStream({codec_name}) failed: {e}"))
             })?;
 
-        // Configure NV12 input video type (BT.709 limited range) + optional CQP/VBR encoder params.
+        // Configure NV12 input video type (BT.709 limited range) + initial `pEncodingParameters`.
+        // NVIDIA NVENC MFTs call `nvEncInitializeEncoder()` during `SetInputMediaType`, so
+        // `CODECAPI_AVEncCommonRateControlMode = Quality` and explicit QP MUST be passed in
+        // `pEncodingParameters` here for true hardware CQP (not just VBR!).
         let video_in = create_nv12_input_type(width, height, fps_num, fps_den)?;
-        let enc_params = build_encoder_tuning_attributes(cfg, bitrate_bps, fps_num, fps_den).ok();
+        let enc_params = build_encoder_tuning_attributes(cfg, bitrate_bps, gop_frames).ok();
         // SAFETY: `video_in` is a valid `IMFMediaType` for `video_stream_index`.
         let set_input_res = unsafe {
             if let Some(ref params) = enc_params {
                 writer
                     .SetInputMediaType(video_stream_index, &video_in, Some(params))
-                    .or_else(|_| writer.SetInputMediaType(video_stream_index, &video_in, None))
+                    .or_else(|e| {
+                        tracing::debug!(
+                            codec = codec_name,
+                            error = %e,
+                            "SetInputMediaType with encoding params rejected; retrying without params and configuring via ICodecAPI"
+                        );
+                        writer.SetInputMediaType(video_stream_index, &video_in, None)
+                    })
             } else {
                 writer.SetInputMediaType(video_stream_index, &video_in, None)
             }
         };
         set_input_res.map_err(|e| format!("SetInputMediaType(NV12/{codec_name}) failed: {e}"))?;
+
+        // Also configure the encoder MFT directly via `ICodecAPI` BEFORE `BeginWriting()` so
+        // MFTs that ignore `pEncodingParameters` (or need dynamic `InputColor*` BT.709 VUI /
+        // `QualityVsSpeed` / QP tuning) still apply exact OBS-equivalent quality and colorimetry.
+        configure_encoder_codec_api(&writer, video_stream_index, cfg, bitrate_bps, gop_frames, codec_name);
 
         // Configure optional AAC audio stream (logs warning and continues video-only on failure).
         let audio_stream_index = match try_add_audio_stream(&writer, cfg) {
@@ -1009,7 +1172,7 @@ mod imp {
         // SAFETY: All streams and input media types are configured.
         unsafe { writer.BeginWriting() }.map_err(|e| format!("BeginWriting({codec_name}) failed: {e}"))?;
 
-        let negotiated_fps = ((f64::from(fps_num) / f64::from(fps_den.max(1))).round() as u32).max(1);
+        let negotiated_fps = eff_fps;
         Ok(ConfiguredSinkWriter {
             writer,
             video_stream_index,
@@ -1023,22 +1186,23 @@ mod imp {
     fn build_encoder_tuning_attributes(
         cfg: &MfRecorderConfig,
         bitrate_bps: u32,
-        fps_num: u32,
-        fps_den: u32,
+        gop_frames: u32,
     ) -> Result<IMFAttributes, String> {
         let mut attrs_opt: Option<IMFAttributes> = None;
         // SAFETY: Valid out-pointer and initial capacity.
-        unsafe { MFCreateAttributes(&mut attrs_opt, 6) }
+        unsafe { MFCreateAttributes(&mut attrs_opt, 8) }
             .map_err(|e| format!("MFCreateAttributes(enc) failed: {e}"))?;
         let attrs = attrs_opt.ok_or_else(|| "MFCreateAttributes(enc) returned null".to_string())?;
 
-        let eff_fps = ((f64::from(fps_num) / f64::from(fps_den.max(1))).round() as u32).max(1);
-        let keyint_sec = if cfg.keyint_sec == 0 { 2 } else { cfg.keyint_sec.min(10) };
-        let gop_frames = eff_fps.saturating_mul(keyint_sec).max(eff_fps);
-
-        // SAFETY: All CODECAPI keys use UINT32 values per Microsoft Media Foundation docs.
+        // SAFETY: All CODECAPI keys use documented UINT32/UINT64 values per Media Foundation docs.
+        // Note: In Quality/CQP mode we intentionally do NOT set `CODECAPI_AVEncCommonMeanBitRate`,
+        // because hardware MFTs (including NVIDIA NVENC) may clamp or override CQP when a mean
+        // bitrate attribute is present alongside `eAVEncCommonRateControlMode_Quality`.
         unsafe {
             if cfg.quality_mode {
+                let qp = quality_level_to_qp(cfg.quality_level);
+                let frame_type_qp =
+                    (u64::from(qp) << 32) | (u64::from(qp) << 16) | u64::from(qp);
                 let _ = attrs.SetUINT32(
                     &CODECAPI_AVEncCommonRateControlMode,
                     eAVEncCommonRateControlMode_Quality.0 as u32,
@@ -1047,25 +1211,219 @@ mod imp {
                     &CODECAPI_AVEncCommonQuality,
                     cfg.quality_level.clamp(60, 100),
                 );
+                let _ = attrs.SetUINT64(&CODECAPI_AVEncVideoEncodeQP, u64::from(qp));
+                let _ = attrs.SetUINT64(&CODECAPI_AVEncVideoEncodeFrameTypeQP, frame_type_qp);
             } else {
                 let _ = attrs.SetUINT32(
                     &CODECAPI_AVEncCommonRateControlMode,
                     eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
                 );
+                let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
+                let _ = attrs.SetUINT32(
+                    &CODECAPI_AVEncCommonMaxBitRate,
+                    bitrate_bps.saturating_mul(3) / 2,
+                );
             }
-            let _ = attrs.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
             let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop_frames);
             let _ = attrs.SetUINT32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0);
         }
         Ok(attrs)
     }
 
+    /// Queries `ICodecAPI` directly from the sink writer's video encoder MFT and applies
+    /// OBS-equivalent CQP / high-bitrate VBR rate control, BT.709 color signaling, GOP size,
+    /// and B-frame count.
+    fn configure_encoder_codec_api(
+        writer: &IMFSinkWriter,
+        video_stream_index: u32,
+        cfg: &MfRecorderConfig,
+        bitrate_bps: u32,
+        gop_frames: u32,
+        codec_name: &'static str,
+    ) {
+        let mut raw_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `GetServiceForStream` with `GUID::zeroed()` and `ICodecAPI::IID` writes an
+        // `AddRef`'d `ICodecAPI` interface pointer on success.
+        let service_res = unsafe {
+            writer.GetServiceForStream(
+                video_stream_index,
+                &GUID::zeroed(),
+                &ICodecAPI::IID,
+                &mut raw_ptr,
+            )
+        };
+        if service_res.is_err() || raw_ptr.is_null() {
+            tracing::debug!(
+                codec = codec_name,
+                error = ?service_res.err(),
+                "ICodecAPI not exposed by sink writer stream; relying on media type attributes"
+            );
+            return;
+        }
+        // SAFETY: `raw_ptr` is a non-null `AddRef`'d `ICodecAPI` pointer returned by COM.
+        let codec_api = unsafe { ICodecAPI::from_raw(raw_ptr) };
+
+        let set_u32 = |guid: &GUID, val: u32| -> windows::core::Result<()> {
+            let v = VARIANT::from(val);
+            // SAFETY: `guid` and `v` are valid pointers for the duration of `SetValue`.
+            unsafe { codec_api.SetValue(guid, &v) }
+        };
+        let set_u64 = |guid: &GUID, val: u64| -> windows::core::Result<()> {
+            let v = VARIANT::from(val);
+            // SAFETY: `guid` and `v` are valid pointers for the duration of `SetValue`.
+            unsafe { codec_api.SetValue(guid, &v) }
+        };
+        let set_bool = |guid: &GUID, val: bool| -> windows::core::Result<()> {
+            let v = VARIANT::from(val);
+            // SAFETY: `guid` and `v` are valid pointers for the duration of `SetValue`.
+            unsafe { codec_api.SetValue(guid, &v) }
+        };
+
+        let gop_res = set_u32(&CODECAPI_AVEncMPVGOPSize, gop_frames);
+        let bframe_res = set_u32(&CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+        let rt_res = set_bool(&CODECAPI_AVEncCommonRealTime, true);
+        let ll_res = set_bool(&CODECAPI_AVEncCommonLowLatency, true);
+        // `AVEncCommonQualityVsSpeed`: 0 = fastest (sustains 240 FPS 1080p on NVENC),
+        // 33 = balanced quality/speed. Use 33 for <= 120 FPS and 15 for > 120 FPS.
+        let eff_fps = ((f64::from(cfg.fps_num.max(1)) / f64::from(cfg.fps_den.max(1))).round()
+            as u32)
+            .max(1);
+        let qvs_val = if eff_fps > 120 { 15 } else { 33 };
+        let qvs_res = set_u32(&CODECAPI_AVEncCommonQualityVsSpeed, qvs_val);
+
+        // Explicitly tag BT.709 limited-range color metadata via ICodecAPI so hardware MFTs emit
+        // complete VUI colorimetry headers (`color_space=bt709`, `color_range=tv`, etc.).
+        let in_range_res = set_u32(
+            &CODECAPI_AVEncVideoInputColorNominalRange,
+            eAVEncVideoColorNominalRange_16_235.0 as u32,
+        );
+        let in_prim_res = set_u32(
+            &CODECAPI_AVEncVideoInputColorPrimaries,
+            eAVEncVideoColorPrimaries_BT709.0 as u32,
+        );
+        let in_trc_res = set_u32(
+            &CODECAPI_AVEncVideoInputColorTransferFunction,
+            eAVEncVideoColorTransferFunction_22_709.0 as u32,
+        );
+        let in_mat_res = set_u32(
+            &CODECAPI_AVEncVideoInputColorTransferMatrix,
+            eAVEncVideoColorTransferMatrix_BT709.0 as u32,
+        );
+        let out_range_res = set_u32(
+            &CODECAPI_AVEncVideoOutputColorNominalRange,
+            eAVEncVideoColorNominalRange_16_235.0 as u32,
+        );
+        let out_prim_res = set_u32(
+            &CODECAPI_AVEncVideoOutputColorPrimaries,
+            eAVEncVideoColorPrimaries_BT709.0 as u32,
+        );
+        let out_trc_res = set_u32(
+            &CODECAPI_AVEncVideoOutputColorTransferFunction,
+            eAVEncVideoColorTransferFunction_22_709.0 as u32,
+        );
+        let out_mat_res = set_u32(
+            &CODECAPI_AVEncVideoOutputColorTransferMatrix,
+            eAVEncVideoColorTransferMatrix_BT709.0 as u32,
+        );
+        let _ = (in_range_res, in_prim_res, in_trc_res, in_mat_res);
+
+        if cfg.quality_mode {
+            let qp = quality_level_to_qp(cfg.quality_level);
+            // Per Microsoft Media Foundation `codecapi.h` + verified on NVIDIA RTX 3070 MFT:
+            // - `CODECAPI_AVEncVideoEncodeQP` defaults to `0x1a` (scalar QP 26).
+            // - `CODECAPI_AVEncVideoEncodeFrameTypeQP` uses packed `(B << 32) | (P << 16) | I`
+            //   (each 16-bit field in `0..=51`, default `0x0000_001a_001a_001a`).
+            let frame_type_qp =
+                (u64::from(qp) << 32) | (u64::from(qp) << 16) | u64::from(qp);
+
+            // 1. Enable Constant Quality (CQP) rate control and set explicit QP.
+            let rc_quality_res = set_u32(
+                &CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_Quality.0 as u32,
+            );
+            let quality_res = set_u32(
+                &CODECAPI_AVEncCommonQuality,
+                cfg.quality_level.clamp(60, 100),
+            );
+            let qp_res = set_u64(&CODECAPI_AVEncVideoEncodeQP, u64::from(qp));
+            let ft_qp_res = set_u64(&CODECAPI_AVEncVideoEncodeFrameTypeQP, frame_type_qp);
+
+            // If the MFT does not support `Quality` mode or `EncodeQP`, fall back to high-bitrate
+            // VBR so we still deliver razor-sharp 50-85+ Mbps gameplay instead of an 8 Mbps default.
+            if rc_quality_res.is_err() && qp_res.is_err() && ft_qp_res.is_err() {
+                let _ = set_u32(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+                )
+                .or_else(|_| {
+                    set_u32(
+                        &CODECAPI_AVEncCommonRateControlMode,
+                        eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+                    )
+                });
+                let _ = set_u32(&CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
+                let _ = set_u32(
+                    &CODECAPI_AVEncCommonMaxBitRate,
+                    bitrate_bps.saturating_mul(3) / 2,
+                );
+            }
+
+            tracing::info!(
+                codec = codec_name,
+                qp,
+                quality_level = cfg.quality_level,
+                rc_quality_ok = rc_quality_res.is_ok(),
+                quality_ok = quality_res.is_ok(),
+                qp_ok = qp_res.is_ok(),
+                ft_qp_ok = ft_qp_res.is_ok(),
+                gop_ok = gop_res.is_ok(),
+                bframe_ok = bframe_res.is_ok(),
+                rt_ok = rt_res.is_ok(),
+                ll_ok = ll_res.is_ok(),
+                qvs_ok = qvs_res.is_ok(),
+                color_vui_ok = out_prim_res.is_ok() && out_mat_res.is_ok() && out_trc_res.is_ok() && out_range_res.is_ok(),
+                "Configured MF encoder via ICodecAPI (quality/CQP mode)"
+            );
+        } else {
+            let rc_vbr_res = set_u32(
+                &CODECAPI_AVEncCommonRateControlMode,
+                eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32,
+            )
+            .or_else(|_| {
+                set_u32(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32,
+                )
+            });
+            let mean_res = set_u32(&CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
+            let max_res = set_u32(
+                &CODECAPI_AVEncCommonMaxBitRate,
+                bitrate_bps.saturating_mul(3) / 2,
+            );
+            tracing::info!(
+                codec = codec_name,
+                bitrate_bps,
+                rc_vbr_ok = rc_vbr_res.is_ok(),
+                mean_ok = mean_res.is_ok(),
+                max_ok = max_res.is_ok(),
+                gop_ok = gop_res.is_ok(),
+                bframe_ok = bframe_res.is_ok(),
+                rt_ok = rt_res.is_ok(),
+                ll_ok = ll_res.is_ok(),
+                qvs_ok = qvs_res.is_ok(),
+                "Configured MF encoder via ICodecAPI (VBR mode)"
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn create_video_output_type(
         width: u32,
         height: u32,
         fps_num: u32,
         fps_den: u32,
         bitrate_bps: u32,
+        gop_frames: u32,
         use_hevc: bool,
         set_profile_and_level: bool,
     ) -> Result<IMFMediaType, String> {
@@ -1095,6 +1453,7 @@ mod imp {
                 .map_err(|e| format!("SetUINT64(MF_MT_FRAME_RATE) failed: {e}"))?;
             mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
                 .map_err(|e| format!("SetUINT64(MF_MT_PIXEL_ASPECT_RATIO) failed: {e}"))?;
+            let _ = mt.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, gop_frames);
             // Tag BT.709 limited-range color metadata into MP4/VUI so VLC & editors decode exact colors.
             let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
             let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
@@ -1280,13 +1639,10 @@ mod imp {
                 return Err(e);
             }
         };
-        let _mf = match MfGuard::init() {
-            Ok(g) => g,
-            Err(e) => {
-                let _ = init_tx.send(Err(e.clone()));
-                return Err(e);
-            }
-        };
+        if let Err(e) = ensure_mf_started() {
+            let _ = init_tx.send(Err(e.clone()));
+            return Err(e);
+        }
 
         let (width, height) = cfg.normalized_dimensions();
         let fps_num = cfg.fps_num.max(1);
@@ -1299,14 +1655,24 @@ mod imp {
         let mut attempts: Vec<(bool, bool, u32, u32)> = Vec::new();
         if cfg.prefer_hevc {
             attempts.push((true, true, fps_num, fps_den));
-            if fps_num > 60 * fps_den {
+            if fps_num > 240 * fps_den {
+                attempts.push((true, true, 240, 1));
+            }
+            if fps_num > 120 * fps_den {
                 attempts.push((true, true, 120, 1));
+            }
+            if fps_num > 60 * fps_den {
                 attempts.push((true, true, 60, 1));
             }
         }
         attempts.push((false, true, fps_num, fps_den));
-        if fps_num > 60 * fps_den {
+        if fps_num > 240 * fps_den {
+            attempts.push((false, true, 240, 1));
+        }
+        if fps_num > 120 * fps_den {
             attempts.push((false, true, 120, 1));
+        }
+        if fps_num > 60 * fps_den {
             attempts.push((false, true, 60, 1));
         }
         attempts.push((false, false, fps_num.min(60 * fps_den), fps_den));
@@ -1376,20 +1742,42 @@ mod imp {
             let mut audio_closed = false;
             let mut write_error: Option<String> = None;
 
+            let expected_nv12_len = (width as usize) * (height as usize) * 3 / 2;
             let handle_video = |frame: VideoFrameMsg,
                                 nv12: &mut Vec<u8>,
                                 last_ts: &mut Option<i64>,
                                 write_err: &mut Option<String>| {
-                rgba_to_nv12(&frame.rgba, frame.width, frame.height, width, height, nv12);
+                let sample_slice: &[u8] = match &frame.payload {
+                    VideoFramePayload::Nv12(buf)
+                        if frame.width == width
+                            && frame.height == height
+                            && buf.len() == expected_nv12_len =>
+                    {
+                        // Zero-copy fast path: pre-converted GPU NV12 frame!
+                        buf.as_slice()
+                    }
+                    VideoFramePayload::Nv12(buf) => {
+                        rescale_nv12(buf, frame.width, frame.height, width, height, nv12);
+                        nv12.as_slice()
+                    }
+                    VideoFramePayload::Rgba(rgba) => {
+                        rgba_to_nv12(rgba, frame.width, frame.height, width, height, nv12);
+                        nv12.as_slice()
+                    }
+                };
                 let ts = match *last_ts {
                     Some(prev) if frame.timestamp_hns <= prev => prev + 1,
                     _ => frame.timestamp_hns,
                 };
                 *last_ts = Some(ts);
 
-                if let Err(err) =
-                    write_buffer_sample(&writer, video_stream_index, nv12, ts, frame.duration_hns)
-                {
+                if let Err(err) = write_buffer_sample(
+                    &writer,
+                    video_stream_index,
+                    sample_slice,
+                    ts,
+                    frame.duration_hns,
+                ) {
                     tracing::error!(error = %err, "failed to write video sample to MP4");
                     if write_err.is_none() {
                         *write_err = Some(err);
@@ -1515,6 +1903,17 @@ mod stub {
         pub fn try_push_video_rgba(
             &self,
             _rgba: Vec<u8>,
+            _width: u32,
+            _height: u32,
+            _timestamp_hns: i64,
+            _duration_hns: i64,
+        ) {
+        }
+
+        /// Enqueues a pre-converted BT.709 `NV12` video frame (no-op on non-Windows).
+        pub fn try_push_video_nv12(
+            &self,
+            _nv12: Vec<u8>,
             _width: u32,
             _height: u32,
             _timestamp_hns: i64,
@@ -1663,9 +2062,15 @@ mod tests {
         assert_eq!(cfg.normalized_aac_bytes_per_sec(), 20_000);
     }
 
+    /// Serializes live hardware Media Foundation tests so parallel cargo test threads
+    /// do not contend on consumer GPU NVENC session initialization.
+    #[cfg(windows)]
+    static MF_HW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[cfg(windows)]
     #[test]
     fn mf_mp4_recorder_writes_real_playable_h264_aac_mp4() {
+        let _guard = MF_HW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use std::f32::consts::TAU;
 
         let temp_dir = std::env::temp_dir().join(format!(
@@ -1753,6 +2158,230 @@ mod tests {
         assert!(contains_box(b"moov"), "MP4 missing 'moov' box");
         assert!(contains_box(b"avc1"), "MP4 missing 'avc1' (H.264) box");
         assert!(contains_box(b"mp4a"), "MP4 missing 'mp4a' (AAC) box");
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn quality_level_to_qp_and_rescale_nv12_invariants() {
+        assert_eq!(quality_level_to_qp(88), 20);
+        assert_eq!(quality_level_to_qp(85), 22);
+        assert_eq!(quality_level_to_qp(95), 16);
+        assert!(quality_level_to_qp(100) < quality_level_to_qp(88));
+        assert!(quality_level_to_qp(70) > quality_level_to_qp(88));
+
+        // Verify NV12 rescale preserves uniform Y/U/V values and exact packed length.
+        let mut src = vec![0u8; 32 * 16 * 3 / 2];
+        src[..32 * 16].fill(180);
+        for pair in src[32 * 16..].chunks_exact_mut(2) {
+            pair[0] = 90;
+            pair[1] = 200;
+        }
+        let mut dst = Vec::new();
+        rescale_nv12(&src, 32, 16, 16, 8, &mut dst);
+        assert_eq!(dst.len(), 16 * 8 * 3 / 2);
+        assert!(dst[..16 * 8].iter().all(|&y| y == 180));
+        for pair in dst[16 * 8..].chunks_exact(2) {
+            assert_eq!(pair, [90, 200]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mf_mp4_recorder_1080p_nv12_high_detail_cqp_bitrate_hevc_and_h264() {
+        let _guard = MF_HW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let temp_dir = std::env::temp_dir().join(format!(
+            "robs_mf_hq_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let width = 1920u32;
+        let height = 1080u32;
+        let fps = 60u32;
+        let frame_count = 60u64; // 1.0 second clip
+        let frame_dur_hns = 10_000_000i64 / fps as i64;
+        let y_len = (width * height) as usize;
+        let total_len = y_len * 3 / 2;
+
+        // Pre-build a deterministic realistic high-detail textured gameplay frame (scrolling
+        // 3D-like tiled world blocks + crisp HUD edges + subtle surface grain) so we measure
+        // real gameplay entropy rather than flat solid colors or pure white-noise static.
+        let mut base_y = vec![0u8; y_len + 8192];
+        let mut state: u32 = 0x1357_9BDF;
+        for (idx, px) in base_y.iter_mut().enumerate() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let x = (idx as u32) % width;
+            let y = (idx as u32) / width;
+            // Textured 32x32 voxel-style blocks with fine 4x4 micro-detail + crisp borders.
+            let tile = (((x / 32) ^ (y / 32)) & 3) * 28;
+            let micro = (((x / 4) + (y / 4) * 3) & 7) * 7;
+            let border = if (x % 32 == 0) || (y % 32 == 0) { 45 } else { 0 };
+            let grain = (state & 0x1F) as u32;
+            *px = (24 + tile + micro + border + grain).clamp(16, 235) as u8;
+        }
+        let mut base_uv = vec![128u8; y_len / 2 + 8192];
+        for (idx, c) in base_uv.iter_mut().enumerate() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let x = (idx as u32) % width;
+            let y = (idx as u32) / width;
+            let band = (((x / 48) + (y / 24)) % 5) * 26;
+            let jitter = (state & 0x0F) as u32;
+            *c = (52 + band + jitter).clamp(16, 240) as u8;
+        }
+
+        let mut hevc_q88_mbps = 0.0f64;
+        let mut hevc_q70_mbps = 0.0f64;
+
+        for (label, prefer_hevc, quality_level) in [
+            ("HEVC_Q88", true, 88u32),
+            ("H264_Q88", false, 88u32),
+            ("HEVC_Q70", true, 70u32),
+        ] {
+            let output_path = temp_dir.join(format!("hq_1080p_{label}.mp4"));
+            let cfg = MfRecorderConfig {
+                output_path: output_path.clone(),
+                width,
+                height,
+                fps_num: fps,
+                fps_den: 1,
+                video_bitrate_bps: 65_000_000,
+                prefer_hevc,
+                quality_mode: true,
+                quality_level,
+                keyint_sec: 2,
+                audio_sample_rate: 48_000,
+                audio_channels: 2,
+                audio_bitrate_bps: 192_000,
+            };
+
+            let t0 = std::time::Instant::now();
+            let recorder = MfMp4Recorder::start(cfg)
+                .unwrap_or_else(|e| panic!("{label}: MfMp4Recorder::start failed: {e}"));
+            let t_started = t0.elapsed();
+
+            for frame_idx in 0..frame_count {
+                // Realistic multi-layer gameplay motion: 6 parallax bands moving at distinct
+                // speeds/directions (simulating 3D camera movement + moving entities/foliage/HUD)
+                // so P-frames cannot collapse to a single global translation vector.
+                let mut nv12 = Vec::with_capacity(total_len);
+                let band_rows = (height as usize) / 6;
+                for band in 0..6usize {
+                    let row_start = band * band_rows;
+                    let byte_start = row_start * (width as usize);
+                    let byte_len = band_rows * (width as usize);
+                    let speed = [13usize, 29, 47, 19, 37, 61][band];
+                    let shift = ((frame_idx as usize) * speed + band * 173) % 8192;
+                    nv12.extend_from_slice(&base_y[byte_start + shift..byte_start + shift + byte_len]);
+                }
+                let uv_band_rows = (height as usize / 2) / 6;
+                for band in 0..6usize {
+                    let row_start = band * uv_band_rows;
+                    let byte_start = row_start * (width as usize);
+                    let byte_len = uv_band_rows * (width as usize);
+                    let speed = [14usize, 30, 48, 20, 38, 62][band];
+                    let shift = ((frame_idx as usize) * speed + band * 174) % 8192;
+                    nv12.extend_from_slice(
+                        &base_uv[byte_start + shift..byte_start + shift + byte_len],
+                    );
+                }
+
+                let ts = (frame_idx as i64) * frame_dur_hns;
+                // Wait only if the bounded 24-slot queue is close to full so zero frames drop.
+                while frame_idx.saturating_sub(recorder.stats().frames_encoded) >= 20 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                recorder.try_push_video_nv12(nv12, width, height, ts, frame_dur_hns);
+            }
+            let t_pushed = t0.elapsed();
+
+            let stats_before_stop = recorder.stats();
+            let final_path = recorder
+                .stop()
+                .unwrap_or_else(|e| panic!("{label}: stop failed: {e}"));
+            let t_total = t0.elapsed();
+            let encode_secs = (t_total - t_started).as_secs_f64();
+            let encode_fps = (frame_count as f64) / encode_secs.max(1e-6);
+            let file_bytes = std::fs::metadata(&final_path).unwrap().len();
+            let mbps = (file_bytes as f64 * 8.0) / 1_000_000.0; // 1.0s clip
+
+            eprintln!(
+                "[{label}] encoded={} dropped={} bytes={} ({mbps:.2} Mbps) start={:.2}s push={:.2}s total={:.2}s (~{encode_fps:.1} fps)",
+                stats_before_stop.frames_encoded,
+                stats_before_stop.frames_dropped,
+                file_bytes,
+                t_started.as_secs_f64(),
+                t_pushed.as_secs_f64(),
+                t_total.as_secs_f64(),
+            );
+
+            // Inspect with ffprobe if installed on the test machine.
+            if let Ok(out) = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=codec_name,width,height,bit_rate,color_space,color_range,color_primaries,color_transfer,nb_frames",
+                    "-of",
+                    "default=noprint_wrappers=1",
+                ])
+                .arg(&final_path)
+                .output()
+            {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                eprintln!("[{label} ffprobe]\n{stdout}");
+                assert!(
+                    out.status.success(),
+                    "{label}: ffprobe failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    stdout.contains("color_space=bt709"),
+                    "{label}: missing color_space=bt709 in ffprobe:\n{stdout}"
+                );
+                assert!(
+                    stdout.contains("color_range=tv"),
+                    "{label}: missing color_range=tv in ffprobe:\n{stdout}"
+                );
+                assert!(
+                    stdout.contains("color_primaries=bt709"),
+                    "{label}: missing color_primaries=bt709 in ffprobe:\n{stdout}"
+                );
+                assert!(
+                    stdout.contains("color_transfer=bt709"),
+                    "{label}: missing color_transfer=bt709 in ffprobe:\n{stdout}"
+                );
+            }
+
+            if quality_level == 88 {
+                assert!(
+                    mbps >= 35.0,
+                    "{label}: expected high-detail 1080p60 CQP clip >= 35 Mbps, got {mbps:.2} Mbps ({file_bytes} bytes)"
+                );
+                if prefer_hevc {
+                    hevc_q88_mbps = mbps;
+                }
+            } else {
+                hevc_q70_mbps = mbps;
+            }
+        }
+
+        // Verify CQP quality scaling is genuinely active on the hardware MFT:
+        // quality_level=88 (QP 20) must produce meaningfully higher bitrate than quality_level=70 (QP 31).
+        assert!(
+            hevc_q88_mbps > hevc_q70_mbps * 1.5,
+            "expected HEVC Q88 ({hevc_q88_mbps:.2} Mbps) >> HEVC Q70 ({hevc_q70_mbps:.2} Mbps)"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

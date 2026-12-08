@@ -36,7 +36,10 @@ use robs_media::ServiceRegistry;
 use crate::icons::{Icon, paint_icon};
 use crate::runtime::StudioRuntime;
 use crate::state::{SettingsTab, UiState};
-use crate::theme::{BUTTON_HOVER, GREEN, PRIMARY, TEXT, TEXT_MUTED, YELLOW};
+use crate::theme::{
+    GREEN, PRIMARY, TEXT_MUTED, YELLOW, active_palette, apply_obs_theme,
+    set_preview_accessibility_override, set_preview_theme_override,
+};
 
 /// Standard OBS Studio resolution presets offered in the Video settings tab.
 pub const RESOLUTION_PRESETS: &[(&str, u32, u32)] = &[
@@ -146,7 +149,7 @@ const UPDATE_CHANNELS: &[(&str, &str)] = &[
 const THEME_OPTIONS: &[&str] = &["Yami", "Dark", "Grey", "Acri", "Light", "System"];
 
 /// Appearance style / variant options.
-const THEME_VARIANTS: &[&str] = &["Default", "Rachni", "Grey", "Light"];
+const THEME_VARIANTS: &[&str] = &["Default", "Grey", "Light", "Classic", "Rachni"];
 
 /// Twitch chat add-on choices `(value, display_label)`.
 const TWITCH_ADDONS: &[(&str, &str)] = &[
@@ -531,13 +534,14 @@ fn render_settings_sidebar_tab(
     tab: SettingsTab,
     selected: bool,
 ) -> egui::Response {
+    let pal = active_palette(ui.ctx());
     let width = ui.available_width().max(80.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let fill = if selected {
-            PRIMARY
+            pal.primary
         } else if response.hovered() {
-            BUTTON_HOVER
+            pal.button_hover
         } else {
             egui::Color32::TRANSPARENT
         };
@@ -545,7 +549,16 @@ fn render_settings_sidebar_tab(
             ui.painter()
                 .rect_filled(rect, egui::CornerRadius::same(4), fill);
         }
-        let icon_color = if selected { TEXT } else { TEXT_MUTED };
+        let icon_color = if selected {
+            pal.text_on_primary
+        } else {
+            pal.text_muted
+        };
+        let label_color = if selected {
+            pal.text_on_primary
+        } else {
+            pal.text
+        };
         let icon_rect = egui::Rect::from_center_size(
             egui::pos2(rect.min.x + 17.0, rect.center().y),
             Vec2::splat(16.0),
@@ -555,8 +568,8 @@ fn render_settings_sidebar_tab(
             egui::pos2(rect.min.x + 32.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             tab.label(),
-            egui::FontId::proportional(13.0),
-            TEXT,
+            egui::TextStyle::Body.resolve(ui.style()),
+            label_color,
         );
     }
     response
@@ -638,8 +651,11 @@ pub fn render_settings_dialog(
                         if ui.button("Apply").clicked() {
                             should_apply = true;
                         }
-                        let ok_btn =
-                            egui::Button::new(RichText::new("OK").strong()).fill(PRIMARY);
+                        let pal = active_palette(ui.ctx());
+                        let ok_btn = egui::Button::new(
+                            RichText::new("OK").color(pal.text_on_primary).strong(),
+                        )
+                        .fill(pal.primary);
                         if ui.add(ok_btn).clicked() {
                             should_apply = true;
                             should_close = true;
@@ -747,6 +763,8 @@ pub fn render_settings_dialog(
                 });
         });
 
+    // Live-preview Appearance and Accessibility draft changes immediately while the dialog stays
+    // open, and cleanly apply or revert on OK / Apply / Cancel / close.
     if should_apply {
         {
             let mut engine = runtime.engine.write();
@@ -758,6 +776,9 @@ pub fn render_settings_dialog(
             );
             engine.telemetry.target_fps = engine.profile.video.fps();
         }
+        set_preview_theme_override(ctx, None);
+        set_preview_accessibility_override(ctx, None);
+        apply_obs_theme(ctx, &draft.global.ui);
         ui_state.studio_swap_scenes = draft.global.studio_swap_scenes;
         runtime.apply_global_audio_devices_to_collection();
         if !should_close {
@@ -776,11 +797,39 @@ pub fn render_settings_dialog(
     }
 
     if !open || should_close || should_cancel {
+        set_preview_theme_override(ctx, None);
+        set_preview_accessibility_override(ctx, None);
+        if !should_apply {
+            let saved_ui = runtime.engine.read().global.ui.clone();
+            apply_obs_theme(ctx, &saved_ui);
+        }
         ui_state.show_settings = false;
         draft.initialized = false;
         draft.ws_status_message = None;
         draft.recording_hotkey = None;
         draft.capturing_filter_hotkey = false;
+    } else {
+        let (appearance_differs, accessibility_differs) = {
+            let engine = runtime.engine.read();
+            let saved_ui = &engine.global.ui;
+            let app_diff = draft.global.ui.theme != saved_ui.theme
+                || draft.global.ui.theme_variant != saved_ui.theme_variant
+                || draft.global.ui.density != saved_ui.density
+                || (draft.global.ui.font_scale - saved_ui.font_scale).abs() > 0.005;
+            let acc_diff = draft.global.accessibility != engine.global.accessibility;
+            (app_diff, acc_diff)
+        };
+        if appearance_differs {
+            set_preview_theme_override(ctx, Some(draft.global.ui.clone()));
+            apply_obs_theme(ctx, &draft.global.ui);
+        } else {
+            set_preview_theme_override(ctx, None);
+        }
+        if accessibility_differs {
+            set_preview_accessibility_override(ctx, Some(draft.global.accessibility.clone()));
+        } else {
+            set_preview_accessibility_override(ctx, None);
+        }
     }
 
     ctx.data_mut(|d| d.insert_temp(state_id, draft));
@@ -1043,7 +1092,15 @@ fn render_appearance_tab(ui: &mut egui::Ui, global: &mut GlobalConfig) {
                     .width(220.0)
                     .show_ui(ui, |ui| {
                         for &theme in THEME_OPTIONS {
-                            ui.selectable_value(&mut global.ui.theme, theme.to_owned(), theme);
+                            if ui
+                                .selectable_value(&mut global.ui.theme, theme.to_owned(), theme)
+                                .changed()
+                            {
+                                // Reset style variant to Default when switching theme families so
+                                // the newly chosen theme (e.g. Acri/Light/Dark/System) takes
+                                // immediate visual effect.
+                                global.ui.theme_variant = "Default".to_owned();
+                            }
                         }
                     });
                 ui.end_row();
@@ -3407,6 +3464,7 @@ fn render_accessibility_color_row(
     rgb: &mut [u8; 3],
     preset: &mut AccessibilityPreset,
 ) {
+    let pal = active_palette(ui.ctx());
     ui.label(label);
     ui.horizontal(|ui| {
         if ui.color_edit_button_srgb(rgb).changed() {
@@ -3416,7 +3474,7 @@ fn render_accessibility_color_row(
             RichText::new(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]))
                 .monospace()
                 .small()
-                .color(TEXT_MUTED),
+                .color(pal.text_muted),
         );
     });
     ui.end_row();
@@ -3425,7 +3483,13 @@ fn render_accessibility_color_row(
 /// Tab 8: Full 9-color editable OBS Accessibility settings page.
 fn render_accessibility_tab(ui: &mut egui::Ui, acc: &mut AccessibilityConfig) {
     section_card(ui, "Colors", |ui| {
-        ui.checkbox(&mut acc.override_colors, "Use different colors");
+        if ui
+            .checkbox(&mut acc.override_colors, "Use different colors")
+            .changed()
+            && !acc.override_colors
+        {
+            acc.preset = AccessibilityPreset::Default;
+        }
         ui.add_space(4.0);
 
         ui.horizontal(|ui| {
@@ -3450,10 +3514,12 @@ fn render_accessibility_tab(ui: &mut egui::Ui, acc: &mut AccessibilityConfig) {
                 });
             if chosen != acc.preset {
                 apply_accessibility_preset(acc, chosen);
+                acc.override_colors = chosen != AccessibilityPreset::Default;
             }
 
             if ui.button("Reset to Default").clicked() {
                 apply_accessibility_preset(acc, AccessibilityPreset::Default);
+                acc.override_colors = false;
             }
         });
     });

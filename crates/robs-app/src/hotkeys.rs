@@ -132,6 +132,36 @@ impl HotkeyDispatcher {
         }
     }
 
+    /// Polls Windows global OS-wide hotkeys from the background video thread while ROBS is
+    /// unfocused or minimized so hotkeys like `Numpad+` / `Numpad-` work reliably even when
+    /// another fullscreen game has focus or ROBS is minimized to the taskbar/tray.
+    ///
+    /// Returns immediately without polling if ROBS is currently the foreground window (the UI
+    /// thread handles foreground hotkeys with full `egui` text-input awareness).
+    pub fn poll_background(&mut self, runtime: &mut StudioRuntime) {
+        #[cfg(target_os = "windows")]
+        {
+            if is_robs_foreground_windows() {
+                return;
+            }
+            let focus_type = runtime.engine.read().global.hotkey_focus_type;
+            let suppressed = matches!(focus_type, HotkeyFocusType::DisableOutOfFocus);
+            let mods = poll_windows_modifiers();
+            let mut scratch_ui = UiState::new(crate::docks::default_dock_state());
+            self.poll_with_state(
+                runtime,
+                &mut scratch_ui,
+                suppressed,
+                is_windows_key_name_down,
+                mods,
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = runtime;
+        }
+    }
+
     /// Core edge-detection and dispatch driver parameterized by a key-state probe
     /// closure and current modifier snapshot.
     ///

@@ -130,7 +130,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let mut app = robs_app::RobsApp::new(cc);
             if start_studio_mode {
-                app.runtime.engine.write().set_studio_mode(true);
+                app.runtime.lock().engine.write().set_studio_mode(true);
             }
             if start_settings {
                 app.ui_state.show_settings = true;

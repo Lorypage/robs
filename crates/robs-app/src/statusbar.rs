@@ -8,12 +8,15 @@
 use crate::icons::{Icon, paint_icon};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
-use crate::theme::{GREEN, RED, TEXT, TEXT_MUTED, YELLOW};
+use crate::theme::{ThemePalette, active_palette};
+#[cfg(test)]
+use crate::theme::{GREEN, RED, TEXT, YELLOW};
 
 /// Fixed height (in logical pixels) of the OBS Studio bottom status bar.
 pub const STATUS_BAR_HEIGHT: f32 = 28.0;
 
-/// Muted neutral color used for idle status indicator icons and badges.
+/// Muted neutral color used for idle status indicator icons and badges (default Yami).
+#[cfg(test)]
 const ICON_INACTIVE: egui::Color32 = egui::Color32::from_rgb(0x78, 0x7E, 0x8F);
 
 /// Point-in-time snapshot of engine fields rendered by [`render_status_bar`].
@@ -70,17 +73,23 @@ pub fn render_status_bar(ui: &mut egui::Ui, runtime: &StudioRuntime, ui_state: &
         .websocket_running
         .then(|| format_ws_badge(runtime.websocket_addr.as_deref()));
 
+    let pal = active_palette(ui.ctx());
+
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
 
         // Left region: subtle status text or active WebSocket badge (zero idle clutter).
         if let Some(message) = status_text {
-            ui.label(egui::RichText::new(message).color(TEXT_MUTED).size(12.0));
+            ui.label(
+                egui::RichText::new(message)
+                    .color(pal.text_muted)
+                    .size(12.0),
+            );
         } else if let Some(badge) = ws_badge {
-            paint_status_dot(ui, GREEN);
+            paint_status_dot(ui, pal.green);
             ui.label(
                 egui::RichText::new(badge)
-                    .color(TEXT_MUTED)
+                    .color(pal.text_muted)
                     .monospace()
                     .size(11.5),
             );
@@ -91,8 +100,8 @@ pub fn render_status_bar(ui: &mut egui::Ui, runtime: &StudioRuntime, ui_state: &
             ui.spacing_mut().item_spacing.x = 8.0;
 
             // 1. Combined OBS-style "CPU: X.X%, XX.XX fps" readout with per-metric health color.
-            let fps_color = fps_health_color(snap.active_fps, snap.target_fps);
-            let cpu_color = cpu_usage_color(snap.cpu_usage_percent);
+            let fps_color = fps_health_color_for(&pal, snap.active_fps, snap.target_fps);
+            let cpu_color = cpu_usage_color_for(&pal, snap.cpu_usage_percent);
             if fps_color == cpu_color {
                 ui.label(
                     egui::RichText::new(format_cpu_fps(snap.cpu_usage_percent, snap.active_fps))
@@ -124,16 +133,24 @@ pub fn render_status_bar(ui: &mut egui::Ui, runtime: &StudioRuntime, ui_state: &
             if snap.recording && snap.recording_paused {
                 ui.label(
                     egui::RichText::new("(PAUSED)")
-                        .color(YELLOW)
+                        .color(pal.yellow)
                         .strong()
                         .size(11.5),
                 );
             }
-            let rec_text_color = if snap.recording { TEXT } else { TEXT_MUTED };
-            let rec_icon_color = if snap.recording {
-                if snap.recording_paused { YELLOW } else { RED }
+            let rec_text_color = if snap.recording {
+                pal.text
             } else {
-                ICON_INACTIVE
+                pal.text_muted
+            };
+            let rec_icon_color = if snap.recording {
+                if snap.recording_paused {
+                    pal.yellow
+                } else {
+                    pal.red
+                }
+            } else {
+                pal.icon_inactive
             };
             ui.label(
                 egui::RichText::new(format!("REC: {rec_hms}"))
@@ -145,8 +162,16 @@ pub fn render_status_bar(ui: &mut egui::Ui, runtime: &StudioRuntime, ui_state: &
             ui.separator();
 
             // 3. [Broadcast icon] LIVE: 00:00:00
-            let live_text_color = if snap.streaming { TEXT } else { TEXT_MUTED };
-            let live_icon_color = if snap.streaming { RED } else { ICON_INACTIVE };
+            let live_text_color = if snap.streaming {
+                pal.text
+            } else {
+                pal.text_muted
+            };
+            let live_icon_color = if snap.streaming {
+                pal.red
+            } else {
+                pal.icon_inactive
+            };
             ui.label(
                 egui::RichText::new(format!("LIVE: {live_hms}"))
                     .color(live_text_color)
@@ -157,11 +182,15 @@ pub fn render_status_bar(ui: &mut egui::Ui, runtime: &StudioRuntime, ui_state: &
             // 4. Bitrate + health indicator (only shown while streaming or recording is active).
             if snap.streaming || snap.recording {
                 ui.separator();
-                let bitrate_color =
-                    bitrate_health_color(snap.streaming, snap.recording, snap.dropped_percent);
+                let bitrate_color = bitrate_health_color_for(
+                    &pal,
+                    snap.streaming,
+                    snap.recording,
+                    snap.dropped_percent,
+                );
                 ui.label(
                     egui::RichText::new(format_bitrate_kbps(snap.bitrate_kbps))
-                        .color(TEXT)
+                        .color(pal.text)
                         .size(12.0),
                 );
                 paint_health_square(ui, bitrate_color);
@@ -170,7 +199,7 @@ pub fn render_status_bar(ui: &mut egui::Ui, runtime: &StudioRuntime, ui_state: &
             // 5. Dropped frames (only shown while streaming is active).
             if snap.streaming {
                 ui.separator();
-                let drop_color = dropped_frames_color(snap.dropped_percent);
+                let drop_color = dropped_frames_color_for(&pal, snap.dropped_percent);
                 ui.label(
                     egui::RichText::new(format_dropped_frames(
                         snap.dropped_frames,
@@ -294,6 +323,67 @@ pub fn format_ws_badge(addr: Option<&str>) -> String {
     "WS :4455".to_owned()
 }
 
+/// Returns the palette-aware status indicator color for output bitrate health.
+#[must_use]
+fn bitrate_health_color_for(
+    palette: &ThemePalette,
+    streaming: bool,
+    recording: bool,
+    dropped_percent: f64,
+) -> egui::Color32 {
+    if streaming {
+        if dropped_percent >= 5.0 {
+            palette.red
+        } else if dropped_percent >= 1.0 {
+            palette.yellow
+        } else {
+            palette.green
+        }
+    } else if recording {
+        palette.green
+    } else {
+        palette.icon_inactive
+    }
+}
+
+/// Returns the palette-aware highlight color for CPU usage percentages.
+#[must_use]
+fn cpu_usage_color_for(palette: &ThemePalette, cpu_percent: f32) -> egui::Color32 {
+    if cpu_percent >= 85.0 {
+        palette.red
+    } else if cpu_percent >= 65.0 {
+        palette.yellow
+    } else {
+        palette.text
+    }
+}
+
+/// Returns the palette-aware highlight color for dropped frame readouts.
+#[must_use]
+fn dropped_frames_color_for(palette: &ThemePalette, dropped_percent: f64) -> egui::Color32 {
+    if dropped_percent >= 5.0 {
+        palette.red
+    } else if dropped_percent >= 1.0 {
+        palette.yellow
+    } else {
+        palette.text_muted
+    }
+}
+
+/// Returns the palette-aware highlight color for active FPS relative to target FPS.
+#[must_use]
+fn fps_health_color_for(
+    palette: &ThemePalette,
+    active_fps: f64,
+    target_fps: f64,
+) -> egui::Color32 {
+    if active_fps > 0.5 && target_fps > 0.0 && active_fps < target_fps * 0.85 {
+        palette.yellow
+    } else {
+        palette.text
+    }
+}
+
 /// Returns the status indicator color for output bitrate health.
 #[must_use]
 pub fn bitrate_health_color(
@@ -301,53 +391,30 @@ pub fn bitrate_health_color(
     recording: bool,
     dropped_percent: f64,
 ) -> egui::Color32 {
-    if streaming {
-        if dropped_percent >= 5.0 {
-            RED
-        } else if dropped_percent >= 1.0 {
-            YELLOW
-        } else {
-            GREEN
-        }
-    } else if recording {
-        GREEN
-    } else {
-        ICON_INACTIVE
-    }
+    bitrate_health_color_for(
+        &ThemePalette::yami_default(),
+        streaming,
+        recording,
+        dropped_percent,
+    )
 }
 
 /// Returns the highlight color for CPU usage percentages.
 #[must_use]
 pub fn cpu_usage_color(cpu_percent: f32) -> egui::Color32 {
-    if cpu_percent >= 85.0 {
-        RED
-    } else if cpu_percent >= 65.0 {
-        YELLOW
-    } else {
-        TEXT
-    }
+    cpu_usage_color_for(&ThemePalette::yami_default(), cpu_percent)
 }
 
 /// Returns the highlight color for dropped frame readouts.
 #[must_use]
 pub fn dropped_frames_color(dropped_percent: f64) -> egui::Color32 {
-    if dropped_percent >= 5.0 {
-        RED
-    } else if dropped_percent >= 1.0 {
-        YELLOW
-    } else {
-        TEXT_MUTED
-    }
+    dropped_frames_color_for(&ThemePalette::yami_default(), dropped_percent)
 }
 
 /// Returns the highlight color for active FPS relative to target FPS.
 #[must_use]
 pub fn fps_health_color(active_fps: f64, target_fps: f64) -> egui::Color32 {
-    if active_fps > 0.5 && target_fps > 0.0 && active_fps < target_fps * 0.85 {
-        YELLOW
-    } else {
-        TEXT
-    }
+    fps_health_color_for(&ThemePalette::yami_default(), active_fps, target_fps)
 }
 
 #[cfg(test)]

@@ -45,6 +45,9 @@ const COMPOSITE_SHADER_SRC: &str = include_str!("shaders/composite.wgsl");
 /// Embedded WGSL source for all five OBS-compatible output resampling scalers.
 const SCALERS_SHADER_SRC: &str = include_str!("shaders/scalers.wgsl");
 
+/// Embedded WGSL source for GPU RGBA8 -> BT.709 limited-range NV12 packing.
+const NV12_PACK_SHADER_SRC: &str = include_str!("shaders/nv12_pack.wgsl");
+
 /// Maximum allowed nested scene recursion depth to prevent runaway nesting.
 const MAX_SCENE_RECURSION_DEPTH: usize = 8;
 
@@ -93,6 +96,32 @@ struct ScalerUniforms {
     _pad: [f32; 2],
 }
 
+/// GPU uniform layout matching `struct Nv12PackUniforms` in `shaders/nv12_pack.wgsl` (16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct Nv12PackUniforms {
+    src_width: u32,
+    src_height: u32,
+    out_width: u32,
+    out_height: u32,
+}
+
+/// Precompiled GPU pipeline for packing `output_target` into an `R8Unorm` BT.709 NV12 frame.
+struct Nv12PackPipeline {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+}
+
+/// Lazily allocated GPU `R8Unorm` target, cached bind group, and 4-slot async readback ring
+/// for zero-CPU-cost BT.709 NV12 frame readback.
+struct Nv12ReadbackState {
+    target: RenderTarget,
+    ring: AsyncReadbackRing,
+    bind_group: wgpu::BindGroup,
+    src_size: (u32, u32),
+    nv12_size: (u32, u32),
+}
+
 /// Uploaded GPU texture and generation stamp for a video source.
 pub struct SourceTexture {
     /// Width of the uploaded texture in pixels.
@@ -136,6 +165,7 @@ pub struct SceneCompositor {
     composite_bgl: wgpu::BindGroupLayout,
     composite_pipelines: [wgpu::RenderPipeline; 7],
     scalers: ScalerPipelines,
+    nv12_pack: Nv12PackPipeline,
     filters: VideoFilterPipeline,
     transitions: TransitionPipeline,
     linear_sampler: wgpu::Sampler,
@@ -151,6 +181,7 @@ pub struct SceneCompositor {
     scratch_b: RenderTarget,
     output_target: RenderTarget,
     async_readback: Option<AsyncReadbackRing>,
+    async_nv12_readback: Option<Nv12ReadbackState>,
 }
 
 impl fmt::Debug for SceneCompositor {
@@ -191,6 +222,7 @@ impl SceneCompositor {
 
         let (composite_bgl, composite_pipelines) = Self::build_composite_pipelines(device, format);
         let scalers = Self::build_scaler_pipelines(device, format);
+        let nv12_pack = Self::build_nv12_pack_pipeline(device);
         let filters = VideoFilterPipeline::new(&ctx, format);
         let transitions = TransitionPipeline::new(&ctx, format);
 
@@ -257,6 +289,7 @@ impl SceneCompositor {
             composite_bgl,
             composite_pipelines,
             scalers,
+            nv12_pack,
             filters,
             transitions,
             linear_sampler,
@@ -272,6 +305,7 @@ impl SceneCompositor {
             scratch_b,
             output_target,
             async_readback: None,
+            async_nv12_readback: None,
         })
     }
 
@@ -456,6 +490,84 @@ impl SceneCompositor {
         }
     }
 
+    fn build_nv12_pack_pipeline(device: &wgpu::Device) -> Nv12PackPipeline {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("robs-gpu-nv12-pack-shader"),
+            source: wgpu::ShaderSource::Wgsl(NV12_PACK_SHADER_SRC.into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("robs-gpu-nv12-pack-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("robs-gpu-nv12-pack-layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("robs-gpu-nv12-pack-pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_fullscreen"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_nv12_pack"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::RED,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        Nv12PackPipeline {
+            bind_group_layout,
+            pipeline,
+        }
+    }
+
     fn create_fallback_white(
         ctx: &GpuContext,
         format: wgpu::TextureFormat,
@@ -537,6 +649,7 @@ impl SceneCompositor {
         self.base_size = (base_width, base_height);
         self.output_size = (output_width, output_height);
         self.async_readback = None;
+        self.async_nv12_readback = None;
         Ok(())
     }
 
@@ -1456,9 +1569,126 @@ impl SceneCompositor {
         ready.into_iter().map(|bytes| (w, h, bytes)).collect()
     }
 
-    /// Releases the persistent async readback staging buffers when recording stops.
+    /// Non-blocking persistent-ring GPU-packed BT.709 NV12 readback of the scaled Output target.
+    ///
+    /// Lazily allocates an `R8Unorm` target of size `nv12_w × (nv12_h * 3 / 2)` (2.67× smaller
+    /// PCIe payload than RGBA8) and a 4-slot persistent [`AsyncReadbackRing`]. When
+    /// `enqueue_current` is `true` and a staging slot is free, converts [`Self::output_target`]
+    /// directly on the GPU via `nv12_pack.wgsl` (sampling `output_target.unorm_view()` to preserve
+    /// exact sRGB gamma values) and schedules an asynchronous GPU-to-CPU copy in a single command
+    /// submission with zero `device.poll(Wait)` stalls.
+    ///
+    /// Returns completed tightly packed NV12 frames as `(nv12_w, nv12_h, nv12_bytes)` where
+    /// `nv12_bytes.len() == (nv12_w * nv12_h * 3 / 2) as usize`.
+    pub fn poll_async_output_nv12(&mut self, enqueue_current: bool) -> Vec<(u32, u32, Vec<u8>)> {
+        let (out_w, out_h) = self.output_target.size();
+        let nv12_w = (out_w & !1).max(2);
+        let nv12_h = (out_h & !1).max(2);
+        let packed_h = nv12_h + nv12_h / 2;
+
+        let needs_init = self
+            .async_nv12_readback
+            .as_ref()
+            .is_none_or(|st| st.src_size != (out_w, out_h) || st.nv12_size != (nv12_w, nv12_h));
+        if needs_init {
+            let device = self.ctx.device();
+            let state = (|| -> GpuResult<Nv12ReadbackState> {
+                let target = RenderTarget::new(
+                    device,
+                    nv12_w,
+                    packed_h,
+                    wgpu::TextureFormat::R8Unorm,
+                    "robs-gpu-output-nv12",
+                )?;
+                let ring = AsyncReadbackRing::new_with_bpp(device, nv12_w, packed_h, 1)?;
+                let uniforms = Nv12PackUniforms {
+                    src_width: out_w,
+                    src_height: out_h,
+                    out_width: nv12_w,
+                    out_height: nv12_h,
+                };
+                let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("robs-gpu-nv12-pack-uniforms"),
+                    contents: bytemuck::bytes_of(&uniforms),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("robs-gpu-nv12-pack-bg"),
+                    layout: &self.nv12_pack.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(
+                                self.output_target.unorm_view(),
+                            ),
+                        },
+                    ],
+                });
+                Ok(Nv12ReadbackState {
+                    target,
+                    ring,
+                    bind_group,
+                    src_size: (out_w, out_h),
+                    nv12_size: (nv12_w, nv12_h),
+                })
+            })();
+            self.async_nv12_readback = state.ok();
+        }
+
+        let Some(state) = self.async_nv12_readback.as_mut() else {
+            return Vec::new();
+        };
+
+        let device = self.ctx.device();
+        let queue = self.ctx.queue();
+        let pipeline = &self.nv12_pack.pipeline;
+
+        let ready = state.ring.try_drain_ready(device);
+        if enqueue_current {
+            let target_view = state.target.view();
+            let bind_group = &state.bind_group;
+            let _ = state.ring.try_enqueue_after(
+                device,
+                queue,
+                state.target.texture(),
+                |encoder| {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("robs-gpu-nv12-pack-pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: target_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, bind_group, &[]);
+                    pass.draw(0..3, 0..1);
+                },
+            );
+        }
+
+        ready
+            .into_iter()
+            .map(|bytes| (nv12_w, nv12_h, bytes))
+            .collect()
+    }
+
+    /// Releases the persistent async readback staging buffers (both RGBA and NV12) when recording stops.
     pub fn reset_async_readback(&mut self) {
         self.async_readback = None;
+        self.async_nv12_readback = None;
     }
 }
 
@@ -1836,5 +2066,94 @@ mod tests {
         comp.render_frame(&engine, 0.0, false).unwrap();
         let (w, _, buf) = comp.readback_program_rgba().unwrap();
         assert_pixel_near(pixel_at(&buf, w, 8, 8), [0, 200, 40, 255], 1);
+    }
+
+    #[test]
+    fn headless_async_output_nv12_bt709_accuracy() {
+        use crate::color_matrix::{rgb_to_yuv_cpu, yuv_matrices};
+        use robs_core::types::{ColorRange, ColorSpace};
+
+        let ctx = GpuContext::new_headless().expect("headless GPU context");
+        let w = 32u32;
+        let h = 16u32;
+        let mut comp = SceneCompositor::new(ctx, w, h, w, h).expect("create compositor");
+
+        let mut engine = StudioEngine::new_default();
+        engine.profile.video.scale_type = ScaleType::Disable;
+        let scene_id = engine.collection.current_scene.unwrap();
+        let src_id = engine
+            .create_source("image_source", "Swatch", SourceKind::Input, SourceCaps::VIDEO)
+            .unwrap();
+        engine.add_source_to_scene(scene_id, src_id).unwrap();
+
+        let m = yuv_matrices(ColorSpace::Bt709, ColorRange::Partial);
+        let swatches: [(&str, [u8; 4]); 6] = [
+            ("red", [255, 0, 0, 255]),
+            ("green", [0, 255, 0, 255]),
+            ("blue", [0, 0, 255, 255]),
+            ("white", [255, 255, 255, 255]),
+            ("black", [0, 0, 0, 255]),
+            ("midtone_gamma_check", [128, 64, 192, 255]),
+        ];
+
+        for (gen_idx, (name, rgba_px)) in swatches.iter().enumerate() {
+            comp.upload_source_rgba(src_id, w, h, (gen_idx + 1) as u64, &solid_rgba(w, h, *rgba_px))
+                .unwrap();
+            comp.render_frame(&engine, 0.0, true).unwrap();
+
+            // Enqueue one NV12 GPU conversion + async readback, then poll non-blocking until ready.
+            let mut frames = comp.poll_async_output_nv12(true);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while frames.is_empty() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                frames = comp.poll_async_output_nv12(false);
+            }
+            assert_eq!(frames.len(), 1, "{name}: expected 1 async NV12 frame");
+
+            let (fw, fh, nv12) = &frames[0];
+            assert_eq!((*fw, *fh), (w, h));
+            assert_eq!(nv12.len(), (w * h * 3 / 2) as usize);
+
+            let ref_yuv = rgb_to_yuv_cpu(
+                [
+                    rgba_px[0] as f32 / 255.0,
+                    rgba_px[1] as f32 / 255.0,
+                    rgba_px[2] as f32 / 255.0,
+                ],
+                &m,
+            );
+            let exp_y = (ref_yuv[0] * 255.0).round().clamp(16.0, 235.0) as u8;
+            let exp_u = (ref_yuv[1] * 255.0).round().clamp(16.0, 240.0) as u8;
+            let exp_v = (ref_yuv[2] * 255.0).round().clamp(16.0, 240.0) as u8;
+
+            let y_len = (w * h) as usize;
+            let sample_y = nv12[(8 * w + 16) as usize];
+            let sample_u = nv12[y_len + (4 * w + 16) as usize];
+            let sample_v = nv12[y_len + (4 * w + 17) as usize];
+
+            assert!(
+                sample_y.abs_diff(exp_y) <= 2,
+                "{name}: Y mismatch actual={sample_y}, expected={exp_y}"
+            );
+            assert!(
+                sample_u.abs_diff(exp_u) <= 2,
+                "{name}: U mismatch actual={sample_u}, expected={exp_u}"
+            );
+            assert!(
+                sample_v.abs_diff(exp_v) <= 2,
+                "{name}: V mismatch actual={sample_v}, expected={exp_v}"
+            );
+        }
+
+        // Resetting async readback frees NV12 resources cleanly and allows re-initialization.
+        comp.reset_async_readback();
+        let _ = comp.poll_async_output_nv12(true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut frames = Vec::new();
+        while frames.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            frames = comp.poll_async_output_nv12(false);
+        }
+        assert_eq!(frames.len(), 1);
     }
 }

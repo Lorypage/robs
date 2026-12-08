@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use egui::{Color32, CornerRadius, Margin, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{CornerRadius, Margin, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use parking_lot::{Condvar, Mutex};
-use robs_core::{DockAreaPosition, DockLayoutConfig, DockPlacement, save_toml_atomic};
+use robs_core::{
+    DockAreaPosition, DockLayoutConfig, DockPlacement, UiConfig, UiDensity, save_toml_atomic,
+};
 use robs_migrate::MigrationReport;
 
 use crate::dialogs::render_dialogs;
@@ -25,7 +27,7 @@ use crate::preview::render_preview_workspace;
 use crate::runtime::StudioRuntime;
 use crate::state::{DockKind, UiState};
 use crate::statusbar::{STATUS_BAR_HEIGHT, render_status_bar};
-use crate::theme::{BG_BASE, BG_WINDOW, GREY5, INPUT_BG, RED, TEXT, TEXT_MUTED, apply_yami_theme};
+use crate::theme::{active_palette, apply_obs_theme, preview_theme_override};
 use crate::updater::{cleanup_old_executable, render_updater_dialog};
 
 /// Minimum allowed UI font scale multiplier.
@@ -40,18 +42,27 @@ const MIN_DT_SEC: f32 = 0.0001;
 /// Maximum clamped frame delta time in seconds (guards against sleep/debugger pauses).
 const MAX_DT_SEC: f32 = 0.25;
 
-/// Maximum enforced frame pacing cap in frames per second.
-const MAX_PACER_FPS: f64 = 240.0;
+/// Maximum enforced frame pacing cap in frames per second (supports 30, 60, 144, 240, 360, 480 FPS).
+const MAX_PACER_FPS: f64 = 480.0;
 
 /// Early-wakeup tolerance for [`FramePacer::should_tick`] so a timer firing fractions of a
 /// millisecond ahead of the deadline does not skip a frame and waste another OS wait cycle.
 const EARLY_WAKE_TOLERANCE: Duration = Duration::from_micros(250);
 
-/// Minimum wakeup period in nanoseconds enforced on the background pacer thread (`240.0 FPS`).
-const MIN_WAKEUP_PERIOD_NS: u64 = 4_166_666;
+/// Minimum wakeup period in nanoseconds enforced on the background video thread (`480.0 FPS`).
+const MIN_WAKEUP_PERIOD_NS: u64 = 2_083_333;
 
-/// Maximum wakeup period in nanoseconds enforced on the background pacer thread (`1.0 FPS`).
+/// Maximum wakeup period in nanoseconds enforced on the background video thread (`1.0 FPS`).
 const MAX_WAKEUP_PERIOD_NS: u64 = 1_000_000_000;
+
+/// UI repaint cadence when the ROBS Studio window has focus (`~60 Hz`, silky UI with low GPU cost).
+const UI_FOCUSED_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
+
+/// UI repaint cadence when ROBS is unfocused/background (`~15 Hz`, minimal CPU/GPU while gaming).
+const UI_UNFOCUSED_REPAINT_INTERVAL: Duration = Duration::from_millis(66);
+
+/// Background global hotkey poll interval when ROBS is unfocused or minimized (`~60 Hz`).
+const BACKGROUND_HOTKEY_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Minimum width (in logical pixels) of Left/Right dock areas.
 const SIDE_DOCK_MIN_WIDTH: f32 = 160.0;
@@ -85,9 +96,6 @@ const DOCK_CARD_GAP: f32 = 4.0;
 
 /// Fixed height (in logical pixels) of each OBS Yami dock card header strip.
 const DOCK_HEADER_HEIGHT: f32 = 26.0;
-
-/// Subtle lifted fill for the 26px OBS Yami dock card title bar (`#2C2F3A`).
-const DOCK_HEADER_BG: Color32 = Color32::from_rgb(0x2C, 0x2F, 0x3A);
 
 /// Fallback proportional weights for the classic 5-dock OBS bottom row when no layout is saved.
 const FALLBACK_BOTTOM_DOCKS: [(DockKind, f32); 5] = [
@@ -196,7 +204,14 @@ mod win_timer {
         ) -> u32;
 
         pub fn CloseHandle(h_object: Handle) -> i32;
+
+        pub fn GetCurrentThread() -> Handle;
+
+        pub fn SetThreadPriority(h_thread: Handle, n_priority: i32) -> i32;
     }
+
+    /// `THREAD_PRIORITY_ABOVE_NORMAL` (`1`) so the video/compositor thread never starves under game load.
+    pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 }
 
 /// Thread-safe wrapper around a Win32 kernel `HANDLE`.
@@ -290,15 +305,19 @@ fn wait_pacer_duration(
     !stop.load(Ordering::Acquire)
 }
 
-/// Lightweight background high-resolution frame pacer thread that wakes `winit` via
-/// [`egui::Context::request_repaint`] on a drift-free deadline schedule.
+/// Dedicated high-priority video compositing, audio mixing, recording, and background hotkey
+/// thread decoupled from `eframe`'s GUI paint loop (matching OBS Studio's `obs_graphics_thread`).
 ///
-/// On Windows, uses a kernel `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` waitable timer so the UI
-/// thread stays completely non-blocking (0.0 ms mouse input lag), CPU usage stays near zero, and
-/// frame wakeups achieve sub-millisecond precision for rock-solid 240.00 FPS pacing.
+/// Runs on a drift-free Win32 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` schedule at the user's
+/// exact configured `profile.video.fps()` (`1..=480 FPS` — 30, 60, 144, 240, 360+ FPS)
+/// completely independently of window focus, occlusion, minimization, or DWM swapchain throttling.
+/// Meanwhile, `egui` UI repaints are scheduled at a lean 60 Hz when focused and 15 Hz when
+/// unfocused so foreground games keep maximum CPU and GPU headroom.
 struct FrameWakeupThread {
+    #[cfg(test)]
     epoch: Instant,
     target_period_ns: Arc<AtomicU64>,
+    #[cfg(test)]
     next_deadline_ns: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     #[cfg(target_os = "windows")]
@@ -308,9 +327,34 @@ struct FrameWakeupThread {
 }
 
 impl FrameWakeupThread {
-    /// Spawns the named `"robs-frame-pacer"` background wakeup thread.
+    /// Spawns a lightweight repaint-only pacer thread (used by unit tests).
+    #[cfg(test)]
     #[must_use]
     fn spawn(ctx: egui::Context, initial_period: Duration) -> Self {
+        Self::spawn_internal(ctx, initial_period, None, None, Arc::new(AtomicBool::new(true)))
+    }
+
+    /// Spawns the dedicated `"robs-video-thread"` driving [`StudioRuntime::tick_and_render`]
+    /// and background global hotkeys independently of the GUI event loop.
+    #[must_use]
+    fn spawn_video_loop(
+        ctx: egui::Context,
+        initial_period: Duration,
+        runtime: Arc<Mutex<StudioRuntime>>,
+        hotkeys: Arc<Mutex<HotkeyDispatcher>>,
+        ui_focused: Arc<AtomicBool>,
+    ) -> Self {
+        Self::spawn_internal(ctx, initial_period, Some(runtime), Some(hotkeys), ui_focused)
+    }
+
+    #[must_use]
+    fn spawn_internal(
+        ctx: egui::Context,
+        initial_period: Duration,
+        runtime: Option<Arc<Mutex<StudioRuntime>>>,
+        hotkeys: Option<Arc<Mutex<HotkeyDispatcher>>>,
+        ui_focused: Arc<AtomicBool>,
+    ) -> Self {
         let epoch = Instant::now();
         let target_period_ns = Arc::new(AtomicU64::new(clamp_wakeup_period_ns(initial_period)));
         let next_deadline_ns = Arc::new(AtomicU64::new(0));
@@ -334,8 +378,16 @@ impl FrameWakeupThread {
         let wake_clone = Arc::clone(&fallback_wake);
 
         let worker = thread::Builder::new()
-            .name("robs-frame-pacer".to_owned())
+            .name("robs-video-thread".to_owned())
             .spawn(move || {
+                #[cfg(target_os = "windows")]
+                unsafe {
+                    // Elevate video/compositor thread priority above normal so foreground games
+                    // cannot starve compositing, audio mixing, or hardware MP4 encoding.
+                    let cur = win_timer::GetCurrentThread();
+                    let _ = win_timer::SetThreadPriority(cur, win_timer::THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+
                 #[cfg(target_os = "windows")]
                 let _timer_guard = {
                     // SAFETY: Creates an unnamed high-resolution synchronization waitable timer.
@@ -363,6 +415,9 @@ impl FrameWakeupThread {
                 };
 
                 let mut next_wake = epoch;
+                let mut last_tick = epoch;
+                let mut last_ui_repaint = epoch;
+                let mut last_bg_hotkey_poll = epoch;
                 let mut last_published_ns: u64 = 0;
 
                 while !stop_clone.load(Ordering::Acquire) {
@@ -375,14 +430,14 @@ impl FrameWakeupThread {
                     next_wake += period;
 
                     let now = Instant::now();
-                    // Align phase with the UI thread's published FramePacer deadline whenever a
-                    // fresh future deadline is posted, eliminating inter-thread phase beating.
-                    let published_ns = deadline_clone.load(Ordering::Acquire);
-                    if published_ns != 0 && published_ns != last_published_ns {
-                        let published = epoch + Duration::from_nanos(published_ns);
-                        if published > now && published <= now + period.saturating_mul(2) {
-                            next_wake = published;
-                            last_published_ns = published_ns;
+                    if runtime.is_none() {
+                        let published_ns = deadline_clone.load(Ordering::Acquire);
+                        if published_ns != 0 && published_ns != last_published_ns {
+                            let published = epoch + Duration::from_nanos(published_ns);
+                            if published > now && published <= now + period.saturating_mul(2) {
+                                next_wake = published;
+                                last_published_ns = published_ns;
+                            }
                         }
                     }
 
@@ -411,7 +466,50 @@ impl FrameWakeupThread {
                         break;
                     }
 
-                    ctx.request_repaint();
+                    let tick_now = Instant::now();
+                    if let Some(ref rt_arc) = runtime {
+                        let dt_sec = clamp_dt_sec(
+                            tick_now.saturating_duration_since(last_tick).as_secs_f32(),
+                        );
+                        last_tick = tick_now;
+                        if let Some(mut rt) = rt_arc.try_lock_for(Duration::from_millis(4)) {
+                            // Keep video thread target FPS synchronized with profile even while unfocused/minimized.
+                            let desired_fps = rt.engine.read().profile.video.fps();
+                            let desired_period = FramePacer::target_period(desired_fps);
+                            period_clone.store(
+                                clamp_wakeup_period_ns(desired_period),
+                                Ordering::Relaxed,
+                            );
+
+                            rt.tick_and_render(dt_sec, None);
+
+                            if !ui_focused.load(Ordering::Relaxed)
+                                && tick_now.saturating_duration_since(last_bg_hotkey_poll)
+                                    >= BACKGROUND_HOTKEY_POLL_INTERVAL
+                            {
+                                last_bg_hotkey_poll = tick_now;
+                                if let Some(ref hk_arc) = hotkeys {
+                                    if let Some(mut hk) = hk_arc.try_lock() {
+                                        hk.poll_background(&mut rt);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Decouple egui UI repaint cadence from video/recording FPS:
+                        // 60 Hz when focused, 15 Hz when unfocused so games keep max GPU/CPU.
+                        let ui_interval = if ui_focused.load(Ordering::Relaxed) {
+                            UI_FOCUSED_REPAINT_INTERVAL
+                        } else {
+                            UI_UNFOCUSED_REPAINT_INTERVAL
+                        };
+                        if tick_now.saturating_duration_since(last_ui_repaint) >= ui_interval {
+                            last_ui_repaint = tick_now;
+                            ctx.request_repaint();
+                        }
+                    } else {
+                        ctx.request_repaint();
+                    }
                 }
             });
 
@@ -430,8 +528,10 @@ impl FrameWakeupThread {
         };
 
         Self {
+            #[cfg(test)]
             epoch,
             target_period_ns,
+            #[cfg(test)]
             next_deadline_ns,
             stop,
             #[cfg(target_os = "windows")]
@@ -454,6 +554,7 @@ impl FrameWakeupThread {
     }
 
     /// Publishes the UI thread's next [`FramePacer`] deadline so the wakeup thread stays in phase.
+    #[cfg(test)]
     fn publish_next_deadline(&self, deadline: Instant) {
         let offset_ns =
             u64::try_from(deadline.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(0);
@@ -623,22 +724,31 @@ enum DockCardAction {
 
 /// Root ROBS desktop Studio application owned by `eframe`.
 pub struct RobsApp {
-    /// Backend runtime coordinating `StudioEngine`, GPU compositor, audio, outputs, and WebSocket.
-    pub runtime: StudioRuntime,
+    /// Backend runtime coordinating `StudioEngine`, GPU compositor, audio, outputs, and WebSocket,
+    /// shared cleanly between the UI thread and the dedicated high-priority `robs-video-thread`.
+    pub runtime: Arc<Mutex<StudioRuntime>>,
     /// Frontend UI state (dock visibility, preview viewport, modal dialogs, status notifications).
     pub ui_state: UiState,
     /// Global OS-wide and in-app OBS hotkey polling and action dispatcher.
-    hotkey_dispatcher: HotkeyDispatcher,
-    /// Timestamp of the previous runtime frame tick used to compute real `dt_sec`.
+    hotkey_dispatcher: Arc<Mutex<HotkeyDispatcher>>,
+    /// Tracks whether the ROBS Studio window currently has OS focus (controls UI repaint cadence).
+    ui_focused: Arc<AtomicBool>,
+    /// Timestamp of the previous fallback runtime frame tick (only used if video thread unavailable).
     last_frame: Instant,
     /// Non-blocking FPS pacer enforcing the configured `profile.video.fps()` ceiling.
     frame_pacer: FramePacer,
-    /// Background high-resolution kernel-timer thread waking `winit` right on each frame deadline.
+    /// Dedicated background video/compositor/recording thread running independently of window focus.
     wakeup_thread: FrameWakeupThread,
     /// Most recently applied target frame period to avoid redundant atomic updates.
     last_target_period: Duration,
     /// Tracks whether `runtime.init_gpu` has succeeded against the active `wgpu` render state.
     gpu_initialized: bool,
+    /// Most recently applied theme family name to avoid redundant theme rebuilds.
+    last_theme: String,
+    /// Most recently applied theme style/variant name to avoid redundant theme rebuilds.
+    last_theme_variant: String,
+    /// Most recently applied UI spacing density to avoid redundant theme rebuilds.
+    last_density: UiDensity,
     /// Most recently applied UI font scale multiplier to avoid redundant theme rebuilds.
     last_font_scale: f32,
     /// Most recently applied profile name for zero-allocation window title change detection.
@@ -687,7 +797,7 @@ impl RobsApp {
         }
 
         let (
-            initial_font_scale,
+            mut initial_ui_cfg,
             initial_dock_layout,
             initial_target_fps,
             profile_name,
@@ -695,15 +805,16 @@ impl RobsApp {
         ) = {
             let eng = runtime.engine.read();
             (
-                clamp_font_scale(eng.global.ui.font_scale),
+                eng.global.ui.clone(),
                 eng.global.ui.dock_layout.clone(),
                 eng.profile.video.fps(),
                 eng.profile.name.clone(),
                 eng.collection.name.clone(),
             )
         };
+        initial_ui_cfg.font_scale = clamp_font_scale(initial_ui_cfg.font_scale);
 
-        apply_yami_theme(&cc.egui_ctx, initial_font_scale);
+        apply_obs_theme(&cc.egui_ctx, &initial_ui_cfg);
 
         let initial_title = format_window_title(&profile_name, &collection_name);
         cc.egui_ctx
@@ -723,18 +834,31 @@ impl RobsApp {
         ui_state.updater.check_for_updates(true);
 
         let initial_target_period = FramePacer::target_period(initial_target_fps);
-        let wakeup_thread = FrameWakeupThread::spawn(cc.egui_ctx.clone(), initial_target_period);
+        let runtime = Arc::new(Mutex::new(runtime));
+        let hotkey_dispatcher = Arc::new(Mutex::new(HotkeyDispatcher::new()));
+        let ui_focused = Arc::new(AtomicBool::new(true));
+        let wakeup_thread = FrameWakeupThread::spawn_video_loop(
+            cc.egui_ctx.clone(),
+            initial_target_period,
+            Arc::clone(&runtime),
+            Arc::clone(&hotkey_dispatcher),
+            Arc::clone(&ui_focused),
+        );
 
         Self {
             runtime,
             ui_state,
-            hotkey_dispatcher: HotkeyDispatcher::new(),
+            hotkey_dispatcher,
+            ui_focused,
             last_frame: Instant::now(),
             frame_pacer: FramePacer::new(),
             wakeup_thread,
             last_target_period: initial_target_period,
             gpu_initialized,
-            last_font_scale: initial_font_scale,
+            last_theme: initial_ui_cfg.theme,
+            last_theme_variant: initial_ui_cfg.theme_variant,
+            last_density: initial_ui_cfg.density,
+            last_font_scale: initial_ui_cfg.font_scale,
             last_profile_name: profile_name,
             last_collection_name: collection_name,
             last_window_title: initial_title,
@@ -745,12 +869,15 @@ impl RobsApp {
     /// `self.ui_state.dock_state` back into `engine.global.ui.dock_layout.placements`.
     ///
     /// Fast-paths under a read lock so steady-state frames never acquire a write lock.
-    fn sync_dock_visibility_from_menu(&mut self) {
+    fn sync_dock_visibility_from_menu(
+        runtime: &StudioRuntime,
+        ui_state: &UiState,
+    ) {
         let open_flags: [(DockKind, bool); 6] = DockKind::ALL
-            .map(|kind| (kind, self.ui_state.dock_state.find_tab(&kind).is_some()));
+            .map(|kind| (kind, ui_state.dock_state.find_tab(&kind).is_some()));
 
         let needs_sync = {
-            let eng = self.runtime.engine.read();
+            let eng = runtime.engine.read();
             let placements = &eng.global.ui.dock_layout.placements;
             if placements.is_empty() {
                 return;
@@ -769,7 +896,7 @@ impl RobsApp {
             return;
         }
 
-        let mut eng = self.runtime.engine.write();
+        let mut eng = runtime.engine.write();
         let placements = &mut eng.global.ui.dock_layout.placements;
         if placements.is_empty() {
             return;
@@ -799,27 +926,31 @@ impl RobsApp {
     }
 
     /// Applies a dock card header action (close or move to next dock area).
-    fn apply_dock_card_action(&mut self, action: DockCardAction) {
+    fn apply_dock_card_action(
+        runtime: &StudioRuntime,
+        ui_state: &mut UiState,
+        action: DockCardAction,
+    ) {
         match action {
             DockCardAction::Close(kind) => {
-                if let Some(path) = self.ui_state.dock_state.find_tab(&kind) {
-                    self.ui_state.dock_state.remove_tab(path);
+                if let Some(path) = ui_state.dock_state.find_tab(&kind) {
+                    ui_state.dock_state.remove_tab(path);
                 }
-                let mut eng = self.runtime.engine.write();
+                let mut eng = runtime.engine.write();
                 for placement in &mut eng.global.ui.dock_layout.placements {
                     if dock_kind_from_key(&placement.kind) == Some(kind) {
                         placement.visible = false;
                     }
                 }
-                self.ui_state
+                ui_state
                     .set_status(format!("Hidden '{}' dock (restore in Docks menu)", kind.title()));
             }
             DockCardAction::CycleArea(kind) => {
                 let next_area = {
-                    let mut eng = self.runtime.engine.write();
+                    let mut eng = runtime.engine.write();
                     let placements = &mut eng.global.ui.dock_layout.placements;
                     if placements.is_empty() {
-                        seed_default_placements(placements, &self.ui_state.dock_state);
+                        seed_default_placements(placements, &ui_state.dock_state);
                     }
                     if let Some(p) = placements
                         .iter_mut()
@@ -845,7 +976,7 @@ impl RobsApp {
                         area
                     }
                 };
-                self.ui_state.set_status(format!(
+                ui_state.set_status(format!(
                     "Moved '{}' dock to {}",
                     kind.title(),
                     dock_area_label(next_area)
@@ -856,7 +987,8 @@ impl RobsApp {
 
     /// Renders a list of OBS Yami rounded dock cards inside a strictly bounded, clipped rect.
     fn render_dock_cards_in_area(
-        &mut self,
+        runtime: &mut StudioRuntime,
+        ui_state: &mut UiState,
         ui: &mut egui::Ui,
         area_salt: &str,
         docks: &[ResolvedDock],
@@ -886,8 +1018,8 @@ impl RobsApp {
                 card_rect,
                 dock.kind,
                 docks_locked,
-                &mut self.runtime,
-                &mut self.ui_state,
+                runtime,
+                ui_state,
             ) {
                 pending_actions.push(action);
             }
@@ -898,19 +1030,28 @@ impl RobsApp {
 impl eframe::App for RobsApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        self.ui_focused.store(focused, Ordering::Relaxed);
+
+        let mut runtime = self.runtime.lock();
 
         // Lazy-initialize GPU resources if render state was unavailable during CreationContext.
         if !self.gpu_initialized {
             if let Some(render_state) = frame.wgpu_render_state() {
-                self.runtime.init_gpu(render_state);
+                runtime.init_gpu(render_state);
                 self.gpu_initialized = true;
             }
+        } else {
+            // Safely handle canvas/output dimension changes on the UI thread where egui texture
+            // bindings can be updated atomically before painting.
+            runtime.sync_compositor_dimensions(frame.wgpu_render_state());
         }
 
-        // Snapshot UI layout preferences, target FPS cap, and detect title bar changes with zero
-        // per-frame String allocations in the steady state.
-        let (font_scale, show_status_bar, docks_locked, target_fps, updated_title_parts) = {
-            let eng = self.runtime.engine.read();
+        // Snapshot UI layout preferences, appearance signature, target FPS cap, and detect title
+        // bar changes with zero per-frame String allocations in the steady state.
+        let preview_override = preview_theme_override(&ctx);
+        let (show_status_bar, docks_locked, target_fps, updated_title_parts, updated_appearance) = {
+            let eng = runtime.engine.read();
             let ui_cfg = &eng.global.ui;
             let title_changed = eng.profile.name.as_str() != self.last_profile_name
                 || eng.collection.name.as_str() != self.last_collection_name;
@@ -919,12 +1060,29 @@ impl eframe::App for RobsApp {
             } else {
                 None
             };
+            let effective_appearance = preview_override.as_ref().unwrap_or(ui_cfg);
+            let effective_scale = clamp_font_scale(effective_appearance.font_scale);
+            let appearance_changed = effective_appearance.theme.as_str() != self.last_theme
+                || effective_appearance.theme_variant.as_str() != self.last_theme_variant
+                || effective_appearance.density != self.last_density
+                || should_reapply_font_scale(self.last_font_scale, effective_scale);
+            let next_appearance = if appearance_changed {
+                Some(UiConfig {
+                    theme: effective_appearance.theme.clone(),
+                    theme_variant: effective_appearance.theme_variant.clone(),
+                    density: effective_appearance.density,
+                    font_scale: effective_scale,
+                    ..UiConfig::default()
+                })
+            } else {
+                None
+            };
             (
-                clamp_font_scale(ui_cfg.font_scale),
                 ui_cfg.show_status_bar,
                 ui_cfg.docks_locked,
                 eng.profile.video.fps(),
                 title_parts,
+                next_appearance,
             )
         };
 
@@ -939,15 +1097,19 @@ impl eframe::App for RobsApp {
             }
         }
 
-        // Reapply Yami theme only when the user updates font scaling.
-        if should_reapply_font_scale(self.last_font_scale, font_scale) {
-            apply_yami_theme(&ctx, font_scale);
-            self.last_font_scale = font_scale;
+        // Reapply OBS theme whenever Theme, Style, Density, or Font Scale changes (including live
+        // Settings preview, Apply/Cancel, or external MCP global-settings updates).
+        if let Some(next_cfg) = updated_appearance {
+            apply_obs_theme(&ctx, &next_cfg);
+            self.last_theme = next_cfg.theme;
+            self.last_theme_variant = next_cfg.theme_variant;
+            self.last_density = next_cfg.density;
+            self.last_font_scale = next_cfg.font_scale;
         }
+        let palette = active_palette(&ctx);
 
-        // Non-blocking drift-compensating FPS pacer: only advance and composite a video frame when
-        // the phase-locked deadline arrives. Input-driven repaints (WM_MOUSEMOVE) execute
-        // immediately with zero sleep/spin blocking while average FPS locks cleanly at target_fps.
+        // Keep dedicated background video thread synchronized with user's configured target FPS.
+        // Only fall back to UI-thread compositing if the background thread could not spawn.
         let now = Instant::now();
         let target_period = FramePacer::target_period(target_fps);
         if target_period != self.last_target_period {
@@ -955,7 +1117,7 @@ impl eframe::App for RobsApp {
             self.frame_pacer.on_target_period_changed(now, target_period);
             self.wakeup_thread.set_target_period(target_period);
         }
-        if self.frame_pacer.should_tick(now, target_period) {
+        if !self.wakeup_thread.is_running() && self.frame_pacer.should_tick(now, target_period) {
             let elapsed = now.saturating_duration_since(self.last_frame);
             let dt_sec = if self.frame_pacer.has_ticked_once() {
                 clamp_dt_sec(elapsed.as_secs_f32())
@@ -963,10 +1125,8 @@ impl eframe::App for RobsApp {
                 clamp_dt_sec(target_period.as_secs_f32())
             };
             self.last_frame = now;
-            let next_deadline = self.frame_pacer.mark_ticked(now, target_period);
-            self.wakeup_thread.publish_next_deadline(next_deadline);
-            self.runtime
-                .tick_and_render(dt_sec, frame.wgpu_render_state());
+            let _ = self.frame_pacer.mark_ticked(now, target_period);
+            runtime.tick_and_render(dt_sec, frame.wgpu_render_state());
         }
 
         // Poll background GitHub Releases auto-updater without blocking the UI thread.
@@ -982,23 +1142,24 @@ impl eframe::App for RobsApp {
         }
 
         // Dispatch global Studio shortcuts and OS-wide user-configured OBS hotkeys.
-        handle_global_shortcuts(&ctx, &mut self.runtime, &mut self.ui_state);
+        handle_global_shortcuts(&ctx, &mut runtime, &mut self.ui_state);
         self.hotkey_dispatcher
-            .poll_and_dispatch(&ctx, &mut self.runtime, &mut self.ui_state);
+            .lock()
+            .poll_and_dispatch(&ctx, &mut runtime, &mut self.ui_state);
 
         // 1. Top Panel — 8-menu OBS Studio Menu Bar.
         egui::Panel::top("robs_menu_bar")
             .frame(
                 egui::Frame::new()
-                    .fill(BG_WINDOW)
+                    .fill(palette.bg_window)
                     .inner_margin(Margin::symmetric(6, 2)),
             )
             .show(ui, |ui| {
-                render_menu_bar(&ctx, ui, &mut self.runtime, &mut self.ui_state);
+                render_menu_bar(&ctx, ui, &mut runtime, &mut self.ui_state);
             });
 
         // Reflect any Docks/View menu visibility changes into the persisted dock layout.
-        self.sync_dock_visibility_from_menu();
+        Self::sync_dock_visibility_from_menu(&runtime, &self.ui_state);
 
         // 2. Bottom Panel — Fixed-height OBS Status Bar (shown when enabled).
         if show_status_bar {
@@ -1007,18 +1168,18 @@ impl eframe::App for RobsApp {
                 .resizable(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(BG_WINDOW)
+                        .fill(palette.bg_window)
                         .inner_margin(Margin::symmetric(8, 2)),
                 )
                 .show(ui, |ui| {
-                    render_status_bar(ui, &self.runtime, &self.ui_state);
+                    render_status_bar(ui, &runtime, &self.ui_state);
                 });
         }
 
         // Resolve dock areas and read persisted area sizes under one short lock without cloning
         // `DockLayoutConfig` or its heap `String` placements every frame.
         let (groups, layout_top_h, layout_bottom_h, layout_left_w, layout_right_w) = {
-            let eng = self.runtime.engine.read();
+            let eng = runtime.engine.read();
             let layout = &eng.global.ui.dock_layout;
             (
                 resolve_dock_areas(layout, &self.ui_state.dock_state),
@@ -1047,9 +1208,15 @@ impl eframe::App for RobsApp {
                 .default_size(default_h)
                 .min_size(TOP_DOCK_MIN_HEIGHT)
                 .max_size(TOP_DOCK_MAX_HEIGHT)
-                .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(4)))
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.bg_window)
+                        .inner_margin(Margin::same(4)),
+                )
                 .show(ui, |ui| {
-                    self.render_dock_cards_in_area(
+                    Self::render_dock_cards_in_area(
+                        &mut runtime,
+                        &mut self.ui_state,
                         ui,
                         "robs_dock_area_top_bounded",
                         &groups.top,
@@ -1076,9 +1243,15 @@ impl eframe::App for RobsApp {
                 .default_size(default_h)
                 .min_size(DOCKS_PANEL_MIN_HEIGHT)
                 .max_size(DOCKS_PANEL_MAX_HEIGHT)
-                .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(4)))
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.bg_window)
+                        .inner_margin(Margin::same(4)),
+                )
                 .show(ui, |ui| {
-                    self.render_dock_cards_in_area(
+                    Self::render_dock_cards_in_area(
+                        &mut runtime,
+                        &mut self.ui_state,
                         ui,
                         "robs_dock_area_bottom_bounded",
                         &groups.bottom,
@@ -1105,9 +1278,15 @@ impl eframe::App for RobsApp {
                 .default_size(default_w)
                 .min_size(SIDE_DOCK_MIN_WIDTH)
                 .max_size(SIDE_DOCK_MAX_WIDTH)
-                .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(4)))
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.bg_window)
+                        .inner_margin(Margin::same(4)),
+                )
                 .show(ui, |ui| {
-                    self.render_dock_cards_in_area(
+                    Self::render_dock_cards_in_area(
+                        &mut runtime,
+                        &mut self.ui_state,
                         ui,
                         "robs_dock_area_left_bounded",
                         &groups.left,
@@ -1134,9 +1313,15 @@ impl eframe::App for RobsApp {
                 .default_size(default_w)
                 .min_size(SIDE_DOCK_MIN_WIDTH)
                 .max_size(SIDE_DOCK_MAX_WIDTH)
-                .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(4)))
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.bg_window)
+                        .inner_margin(Margin::same(4)),
+                )
                 .show(ui, |ui| {
-                    self.render_dock_cards_in_area(
+                    Self::render_dock_cards_in_area(
+                        &mut runtime,
+                        &mut self.ui_state,
                         ui,
                         "robs_dock_area_right_bounded",
                         &groups.right,
@@ -1157,7 +1342,7 @@ impl eframe::App for RobsApp {
             || resized_left.is_some()
             || resized_right.is_some()
         {
-            let mut eng = self.runtime.engine.write();
+            let mut eng = runtime.engine.write();
             let layout = &mut eng.global.ui.dock_layout;
             if let Some(h) = resized_top {
                 layout.top_height = h;
@@ -1174,22 +1359,25 @@ impl eframe::App for RobsApp {
         }
 
         for action in pending_actions {
-            self.apply_dock_card_action(action);
+            Self::apply_dock_card_action(&runtime, &mut self.ui_state, action);
         }
 
         // 4. Central Panel — Interactive GPU Preview / Studio Mode workspace.
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(Margin::ZERO))
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg_window)
+                    .inner_margin(Margin::ZERO),
+            )
             .show(ui, |ui| {
-                render_preview_workspace(ui, &mut self.runtime, &mut self.ui_state);
+                render_preview_workspace(ui, &mut runtime, &mut self.ui_state);
             });
 
         // 5. Floating Dialogs (Settings, Properties, Filters, Advanced Audio, Transform, Importer, About, Updates).
-        render_dialogs(&ctx, &mut self.runtime, &mut self.ui_state);
+        render_dialogs(&ctx, &mut runtime, &mut self.ui_state);
         render_updater_dialog(&ctx, &mut self.ui_state);
 
-        // 6. Schedule fallback repaint only if the background high-resolution pacer thread is
-        // unavailable; otherwise the pacer thread wakes winit directly at exact frame cadence.
+        // 6. Schedule fallback repaint only if the background video thread is unavailable.
         if !self.wakeup_thread.is_running() {
             let remaining = self
                 .frame_pacer
@@ -1200,11 +1388,11 @@ impl eframe::App for RobsApp {
 
     fn on_exit(&mut self) {
         self.wakeup_thread.stop();
-        self.runtime.shutdown();
+        self.runtime.lock().shutdown();
     }
 }
 
-/// Renders a single authentic OBS Yami rounded dock card (`BG_BASE` fill, 6px radius, 1px `GREY5`
+/// Renders a single authentic OBS rounded dock card (`bg_base` fill, 6px radius, 1px `grey5`
 /// border) with a sleek 26px header strip and strictly clipped body hosting `render_dock_by_kind`.
 fn render_dock_card(
     parent_ui: &mut egui::Ui,
@@ -1214,6 +1402,7 @@ fn render_dock_card(
     runtime: &mut StudioRuntime,
     ui_state: &mut UiState,
 ) -> Option<DockCardAction> {
+    let palette = active_palette(parent_ui.ctx());
     let rounding = CornerRadius::same(6);
     let header_rounding = CornerRadius {
         nw: 6,
@@ -1223,20 +1412,20 @@ fn render_dock_card(
     };
 
     let painter = parent_ui.painter();
-    painter.rect_filled(card_rect, rounding, BG_BASE);
+    painter.rect_filled(card_rect, rounding, palette.bg_base);
 
     let header_bottom = (card_rect.min.y + DOCK_HEADER_HEIGHT).min(card_rect.max.y);
     let header_rect = Rect::from_min_max(card_rect.min, Pos2::new(card_rect.max.x, header_bottom));
-    painter.rect_filled(header_rect, header_rounding, DOCK_HEADER_BG);
+    painter.rect_filled(header_rect, header_rounding, palette.dock_header_bg);
     painter.line_segment(
         [
             Pos2::new(card_rect.min.x + 1.0, header_bottom),
             Pos2::new(card_rect.max.x - 1.0, header_bottom),
         ],
-        Stroke::new(1.0, GREY5),
+        Stroke::new(1.0, palette.grey5),
     );
 
-    // Header strip contents (bold white title on left, subtle Undock & Close controls on right).
+    // Header strip contents (bold title on left, subtle Undock & Close controls on right).
     let mut action = None;
     let header_inner = Rect::from_min_max(
         Pos2::new(header_rect.min.x + 9.0, header_rect.min.y + 2.0),
@@ -1255,7 +1444,7 @@ fn render_dock_card(
         ui.label(
             egui::RichText::new(kind.title())
                 .strong()
-                .color(TEXT)
+                .color(palette.text)
                 .size(12.5),
         );
 
@@ -1269,7 +1458,7 @@ fn render_dock_card(
                     ui,
                     Vec2::splat(18.0),
                     Icon::Undock,
-                    TEXT_MUTED,
+                    palette.text_muted,
                     "Move dock to next area",
                 )
                 .clicked()
@@ -1300,27 +1489,31 @@ fn render_dock_card(
         render_dock_by_kind(&mut body_ui, kind, runtime, ui_state);
     }
 
-    // Crisp outer 1px `#323540` border around the rounded OBS card.
-    parent_ui
-        .painter()
-        .rect_stroke(card_rect, rounding, Stroke::new(1.0, GREY5), StrokeKind::Inside);
+    // Crisp outer 1px themed border around the rounded OBS card.
+    parent_ui.painter().rect_stroke(
+        card_rect,
+        rounding,
+        Stroke::new(1.0, palette.grey5),
+        StrokeKind::Inside,
+    );
 
     action
 }
 
 /// Renders a crisp borderless OBS dock header close (`×`) button using pure vector lines.
 fn dock_header_close_button(ui: &mut egui::Ui, size: Vec2) -> egui::Response {
+    let palette = active_palette(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let rounding = CornerRadius::same(4);
         let icon_color = if response.is_pointer_button_down_on() {
-            ui.painter().rect_filled(rect, rounding, RED);
-            TEXT
+            ui.painter().rect_filled(rect, rounding, palette.red);
+            palette.text_on_primary
         } else if response.hovered() || response.has_focus() {
-            ui.painter().rect_filled(rect, rounding, INPUT_BG);
-            TEXT
+            ui.painter().rect_filled(rect, rounding, palette.input_bg);
+            palette.text
         } else {
-            TEXT_MUTED
+            palette.text_muted
         };
 
         let inset = (rect.width().min(rect.height()) * 0.30).max(4.0);
@@ -1693,8 +1886,12 @@ mod tests {
         let p60 = FramePacer::target_period(60.0);
         assert!((p60.as_secs_f64() - 1.0 / 60.0).abs() < 1e-6);
 
-        // FPS clamps to [1.0, 240.0] and sanitizes non-finite/zero inputs to 60 FPS.
-        let p240 = FramePacer::target_period(1000.0);
+        // FPS clamps to [1.0, 480.0] and sanitizes non-finite/zero inputs to 60 FPS.
+        let p480 = FramePacer::target_period(1000.0);
+        assert!((p480.as_secs_f64() - 1.0 / 480.0).abs() < 1e-6);
+        let p360 = FramePacer::target_period(360.0);
+        assert!((p360.as_secs_f64() - 1.0 / 360.0).abs() < 1e-6);
+        let p240 = FramePacer::target_period(240.0);
         assert!((p240.as_secs_f64() - 1.0 / 240.0).abs() < 1e-6);
         assert!((FramePacer::target_period(0.2).as_secs_f64() - 1.0).abs() < 1e-6);
         assert!((FramePacer::target_period(f64::NAN).as_secs_f64() - 1.0 / 60.0).abs() < 1e-6);
@@ -1914,7 +2111,11 @@ mod tests {
                     .default_size(DOCKS_PANEL_DEFAULT_HEIGHT)
                     .min_size(DOCKS_PANEL_MIN_HEIGHT)
                     .max_size(DOCKS_PANEL_MAX_HEIGHT)
-                    .frame(egui::Frame::new().fill(BG_WINDOW).inner_margin(Margin::same(4)))
+                    .frame(
+                        egui::Frame::new()
+                            .fill(crate::theme::BG_WINDOW)
+                            .inner_margin(Margin::same(4)),
+                    )
                     .show(ui, |ui| {
                         let dock_rect = ui.available_rect_before_wrap();
                         ui.allocate_rect(dock_rect, Sense::hover());

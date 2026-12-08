@@ -12,8 +12,9 @@ use robs_core::persistence::{
     DockAreaPosition, DockLayoutConfig, DockPlacement, GlobalConfig, OutputMode, ProfileConfig,
 };
 use robs_core::types::{
-    AccessibilityPreset, ColorFormat, ColorRange, ColorSpace, FpsType, HotkeyFocusType, ScaleType,
-    SpeakerLayout, SplitFileMode,
+    AccessibilityPreset, AdvancedRecType, ColorFormat, ColorRange, ColorSpace, FpsType,
+    HotkeyFocusType, IpFamily, MeterDecayRate, PeakMeterType, ProcessPriority, ScaleType,
+    SpeakerLayout, SplitFileMode, UiDensity,
 };
 use serde::Deserialize;
 
@@ -30,10 +31,33 @@ pub struct ProfileImportResult {
     pub warnings: Vec<String>,
 }
 
+/// Unescapes an OBS Studio INI path value (converting escaped double backslashes `\\`
+/// written by libobs `config-file.c` back into single backslashes `\`).
+///
+/// Preserves UNC network prefixes (`\\\\server\\share` -> `\\server\share`), leaves
+/// already-unescaped single backslashes and POSIX forward slashes intact, and trims
+/// surrounding ASCII whitespace.
+#[must_use]
+pub fn unescape_obs_ini_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'\\') {
+            chars.next();
+            out.push('\\');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Imports application-wide ROBS settings from legacy OBS `global.ini` and/or `user.ini`.
 ///
-/// When both files are provided (OBS Studio 31+ layout), values present in `user.ini` take
-/// precedence over `global.ini`, falling back to `global.ini` and then [`GlobalConfig::default`].
+/// When both files are provided (OBS Studio 31/32 layout), values present in `user.ini`
+/// ALWAYS take precedence over `global.ini`, falling back to `global.ini` and then
+/// [`GlobalConfig::default`].
 #[must_use]
 pub fn import_global_config(
     global_ini: Option<&ObsIni>,
@@ -42,8 +66,12 @@ pub fn import_global_config(
     let mut cfg = GlobalConfig::default();
 
     // [Basic]
-    if let Some(profile) = lookup_ini(user_ini, global_ini, "Basic", "Profile")
-        .filter(|s| !s.is_empty())
+    if let Some(profile) = lookup_ini_any(
+        user_ini,
+        global_ini,
+        &[("Basic", "Profile"), ("Basic", "ProfileDir")],
+    )
+    .filter(|s| !s.is_empty())
     {
         cfg.active_profile = profile.to_owned();
     }
@@ -53,10 +81,47 @@ pub fn import_global_config(
         cfg.active_collection = collection.to_owned();
     }
 
-    // [BasicWindow]
-    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "StudioMode")
-        .or_else(|| lookup_bool(user_ini, global_ini, "BasicWindow", "PreviewProgramMode"))
+    // [General] application-wide preferences (`user.ini` strictly overrides `global.ini`)
+    if let Some(lang) =
+        lookup_ini(user_ini, global_ini, "General", "Language").filter(|s| !s.is_empty())
     {
+        cfg.language = lang.to_owned();
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "General", "OpenStatsOnStartup") {
+        cfg.open_stats_on_startup = v;
+    }
+    if let Some(branch) =
+        lookup_ini(user_ini, global_ini, "General", "UpdateBranch").filter(|s| !s.is_empty())
+    {
+        cfg.update_branch = branch.to_owned();
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "General", "EnableAutoUpdates") {
+        cfg.enable_auto_updates = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "General", "AutomaticCollectionSearch") {
+        cfg.automatic_collection_search = v;
+    }
+    if let Some(raw_pri) = lookup_ini(user_ini, global_ini, "General", "ProcessPriority") {
+        if let Some(pri) = parse_process_priority(raw_pri) {
+            cfg.process_priority = pri;
+        }
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "General", "BrowserHWAccel") {
+        cfg.browser_hw_accel = v;
+    }
+
+    // [BasicWindow] UI, preview, snapping, tray, projector, Studio Mode, and Multiview flags
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "PreviewEnabled") {
+        cfg.ui.preview_enabled = v;
+    }
+    if let Some(v) = lookup_bool_any(
+        user_ini,
+        global_ini,
+        &[
+            ("BasicWindow", "StudioMode"),
+            ("BasicWindow", "PreviewProgramMode"),
+        ],
+    ) {
         cfg.ui.studio_mode = v;
     }
     if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "StudioPortraitLayout") {
@@ -82,9 +147,11 @@ pub fn import_global_config(
     if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "PreviewLocked") {
         cfg.ui.preview_locked = v;
     }
-    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "DocksLocked")
-        .or_else(|| lookup_bool(user_ini, global_ini, "BasicWindow", "LockUI"))
-    {
+    if let Some(v) = lookup_bool_any(
+        user_ini,
+        global_ini,
+        &[("BasicWindow", "DocksLocked"), ("BasicWindow", "LockUI")],
+    ) {
         cfg.ui.docks_locked = v;
     }
     if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "ShowSourceIcons") {
@@ -96,7 +163,17 @@ pub fn import_global_config(
     if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "ShowStatusBar") {
         cfg.ui.show_status_bar = v;
     }
-    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "VerticalVolControl") {
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "ShowListboxToolbars") {
+        cfg.ui.show_dock_toolbars = v;
+    }
+    if let Some(v) = lookup_bool_any(
+        user_ini,
+        global_ini,
+        &[
+            ("BasicWindow", "VerticalVolControl"),
+            ("BasicWindow", "VerticalVolumeControl"),
+        ],
+    ) {
         cfg.ui.mixer_vertical = v;
     }
     if let Some(dock_state_b64) = lookup_ini(user_ini, global_ini, "BasicWindow", "DockState") {
@@ -104,43 +181,192 @@ pub fn import_global_config(
             cfg.ui.dock_layout = layout;
         }
     }
+    if let Some(extra_docks_json) =
+        lookup_ini(user_ini, global_ini, "BasicWindow", "ExtraBrowserDocks")
+    {
+        if let Some(docks) = parse_extra_browser_docks(extra_docks_json) {
+            cfg.ui.custom_browser_docks = docks;
+        }
+    }
     if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "GridMode") {
         cfg.ui.scenes_grid_mode = v;
     }
-    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "DrawSafeAreas") {
+    if let Some(v) = lookup_bool_any(
+        user_ini,
+        global_ini,
+        &[
+            ("BasicWindow", "ShowSafeAreas"),
+            ("BasicWindow", "DrawSafeAreas"),
+        ],
+    ) {
         cfg.ui.show_safe_areas = v;
     }
-    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "DrawSpacingHelpers") {
+    if let Some(v) = lookup_bool_any(
+        user_ini,
+        global_ini,
+        &[
+            ("BasicWindow", "SpacingHelpersEnabled"),
+            ("BasicWindow", "DrawSpacingHelpers"),
+        ],
+    ) {
         cfg.ui.show_spacing_helpers = v;
     }
     if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "SideDocks") {
         cfg.ui.side_docks = v;
     }
-    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "RecordWhenStreaming")
-        .or_else(|| lookup_bool(user_ini, global_ini, "General", "RecordWhenStreaming"))
-    {
-        cfg.record_when_streaming = v;
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "AlwaysOnTop") {
+        cfg.always_on_top = v;
     }
     if let Some(v) = lookup_bool(
         user_ini,
         global_ini,
         "BasicWindow",
-        "KeepRecordingWhenStreamStops",
-    )
-    .or_else(|| {
-        lookup_bool(
-            user_ini,
-            global_ini,
-            "General",
-            "KeepRecordingWhenStreamStops",
-        )
-    }) {
+        "HideOBSWindowsFromCapture",
+    ) {
+        cfg.hide_obs_from_capture = v;
+    }
+    if let Some(v) = lookup_bool_any(
+        user_ini,
+        global_ini,
+        &[
+            ("BasicWindow", "RecordWhenStreaming"),
+            ("General", "RecordWhenStreaming"),
+        ],
+    ) {
+        cfg.record_when_streaming = v;
+    }
+    if let Some(v) = lookup_bool_any(
+        user_ini,
+        global_ini,
+        &[
+            ("BasicWindow", "KeepRecordingWhenStreamStops"),
+            ("General", "KeepRecordingWhenStreamStops"),
+        ],
+    ) {
         cfg.keep_recording_when_stream_stops = v;
     }
-    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "StudioModeLabels")
-        .or_else(|| lookup_bool(user_ini, global_ini, "General", "StudioModeLabels"))
-    {
+    if let Some(v) = lookup_bool(
+        user_ini,
+        global_ini,
+        "BasicWindow",
+        "ReplayBufferWhileStreaming",
+    ) {
+        cfg.replay_buffer_while_streaming = v;
+    }
+    if let Some(v) = lookup_bool(
+        user_ini,
+        global_ini,
+        "BasicWindow",
+        "KeepReplayBufferStreamStops",
+    ) {
+        cfg.keep_replay_buffer_stream_stops = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "HideProjectorCursor") {
+        cfg.hide_projector_cursor = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "ProjectorAlwaysOnTop") {
+        cfg.projector_always_on_top = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "SaveProjectors") {
+        cfg.save_projectors = v;
+    }
+    if let Some(v) = lookup_bool(
+        user_ini,
+        global_ini,
+        "BasicWindow",
+        "CloseExistingProjectors",
+    ) {
+        cfg.close_existing_projectors = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "SysTrayEnabled") {
+        cfg.sys_tray_enabled = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "SysTrayWhenStarted") {
+        cfg.sys_tray_when_started = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "SysTrayMinimizeToTray") {
+        cfg.sys_tray_minimize_to_tray = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "OverflowHidden") {
+        cfg.overflow_hidden = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "OverflowAlwaysVisible") {
+        cfg.overflow_always_visible = v;
+    }
+    if let Some(v) = lookup_bool(
+        user_ini,
+        global_ini,
+        "BasicWindow",
+        "OverflowSelectionHidden",
+    ) {
+        cfg.overflow_selection_hidden = v;
+    }
+    if let Some(v) = lookup_bool(
+        user_ini,
+        global_ini,
+        "BasicWindow",
+        "TransitionOnDoubleClick",
+    ) {
+        cfg.transition_on_double_click = v;
+    }
+    if let Some(v) = lookup_bool_any(
+        user_ini,
+        global_ini,
+        &[
+            ("BasicWindow", "StudioModeLabels"),
+            ("General", "StudioModeLabels"),
+        ],
+    ) {
         cfg.studio_mode_labels = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "SwapScenesMode") {
+        cfg.studio_swap_scenes = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "MultiviewMouseSwitch") {
+        cfg.multiview_mouse_switch = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "MultiviewDrawNames") {
+        cfg.multiview_draw_names = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "BasicWindow", "MultiviewDrawAreas") {
+        cfg.multiview_draw_areas = v;
+    }
+    if let Some(raw_layout) = lookup_ini(user_ini, global_ini, "BasicWindow", "MultiviewLayout") {
+        if let Ok(layout_idx) = raw_layout.parse::<u32>() {
+            cfg.multiview_layout = layout_idx;
+        }
+    }
+
+    // [Appearance] Theme, Style, FontScale, Density (OBS 31/32)
+    let raw_theme = lookup_ini_any(
+        user_ini,
+        global_ini,
+        &[
+            ("Appearance", "Theme"),
+            ("General", "CurrentTheme3"),
+            ("General", "CurrentTheme2"),
+            ("General", "CurrentTheme"),
+        ],
+    )
+    .filter(|s| !s.is_empty());
+    let raw_style = lookup_ini(user_ini, global_ini, "Appearance", "Style")
+        .filter(|s| !s.is_empty());
+    if let Some(theme_val) = raw_theme {
+        let (theme, variant) = parse_obs_theme(theme_val, raw_style);
+        cfg.ui.theme = theme;
+        cfg.ui.theme_variant = variant;
+    } else if let Some(style_val) = raw_style {
+        cfg.ui.theme_variant = style_val.to_owned();
+    }
+    if let Some(raw_fs) = lookup_ini(user_ini, global_ini, "Appearance", "FontScale") {
+        if let Some(scale) = parse_font_scale(raw_fs) {
+            cfg.ui.font_scale = scale;
+        }
+    }
+    if let Some(raw_density) = lookup_ini(user_ini, global_ini, "Appearance", "Density") {
+        if let Some(density) = parse_ui_density(raw_density) {
+            cfg.ui.density = density;
+        }
     }
 
     // [Accessibility] RGB color overrides & preset
@@ -180,30 +406,55 @@ pub fn import_global_config(
         cfg.accessibility.mixer_red_active = rgb;
     }
 
-    // [General] confirmation prompts (falling back to [BasicWindow] where some OBS versions store them)
-    if let Some(v) = lookup_bool(user_ini, global_ini, "General", "ConfirmOnExit")
-        .or_else(|| lookup_bool(user_ini, global_ini, "BasicWindow", "ConfirmOnExit"))
-    {
+    // Confirmation prompts & hotkey focus (`user.ini` strictly overrides `global.ini` across sections)
+    if let Some(v) = lookup_bool_any(
+        user_ini,
+        global_ini,
+        &[
+            ("General", "ConfirmOnExit"),
+            ("BasicWindow", "ConfirmOnExit"),
+        ],
+    ) {
         cfg.confirm_on_exit = v;
     }
-    if let Some(v) = lookup_bool(user_ini, global_ini, "General", "WarnBeforeStartingStream")
-        .or_else(|| lookup_bool(user_ini, global_ini, "BasicWindow", "WarnBeforeStartingStream"))
-    {
+    if let Some(v) = lookup_bool_any(
+        user_ini,
+        global_ini,
+        &[
+            ("BasicWindow", "WarnBeforeStartingStream"),
+            ("General", "WarnBeforeStartingStream"),
+        ],
+    ) {
         cfg.confirm_stream_start = v;
     }
-    if let Some(v) = lookup_bool(user_ini, global_ini, "General", "WarnBeforeStoppingStream")
-        .or_else(|| lookup_bool(user_ini, global_ini, "BasicWindow", "WarnBeforeStoppingStream"))
-    {
+    if let Some(v) = lookup_bool_any(
+        user_ini,
+        global_ini,
+        &[
+            ("BasicWindow", "WarnBeforeStoppingStream"),
+            ("General", "WarnBeforeStoppingStream"),
+        ],
+    ) {
         cfg.confirm_stream_stop = v;
     }
-    if let Some(v) = lookup_bool(user_ini, global_ini, "General", "WarnBeforeStoppingRecord")
-        .or_else(|| lookup_bool(user_ini, global_ini, "BasicWindow", "WarnBeforeStoppingRecord"))
-    {
+    if let Some(v) = lookup_bool_any(
+        user_ini,
+        global_ini,
+        &[
+            ("BasicWindow", "WarnBeforeStoppingRecord"),
+            ("General", "WarnBeforeStoppingRecord"),
+        ],
+    ) {
         cfg.confirm_record_stop = v;
     }
-    if let Some(raw_focus) = lookup_ini(user_ini, global_ini, "General", "HotkeyFocusType")
-        .or_else(|| lookup_ini(user_ini, global_ini, "BasicWindow", "HotkeyFocusType"))
-    {
+    if let Some(raw_focus) = lookup_ini_any(
+        user_ini,
+        global_ini,
+        &[
+            ("General", "HotkeyFocusType"),
+            ("BasicWindow", "HotkeyFocusType"),
+        ],
+    ) {
         if let Some(ft) = parse_hotkey_focus_type(raw_focus) {
             cfg.hotkey_focus_type = ft;
         }
@@ -283,11 +534,13 @@ fn load_obs_ui_layout_from_dir(obs_root: &Path) -> Option<(DockLayoutConfig, boo
     )
     .and_then(parse_obs_dock_state_base64);
 
-    let mixer_vertical = lookup_bool(
+    let mixer_vertical = lookup_bool_any(
         user_ini.as_ref(),
         global_ini.as_ref(),
-        "BasicWindow",
-        "VerticalVolControl",
+        &[
+            ("BasicWindow", "VerticalVolControl"),
+            ("BasicWindow", "VerticalVolumeControl"),
+        ],
     );
 
     match (dock_layout, mixer_vertical) {
@@ -853,15 +1106,24 @@ pub fn import_profile_dir(profile_dir: &Path) -> MigrateResult<ProfileImportResu
     // [Output]
     import_output_section(&ini, &mut profile, &mut warnings);
 
+    // [Stream1] & [Twitch]
+    import_stream_sections(&ini, &mut profile, &mut warnings);
+
     // [SimpleOutput]
     let simple_had_vbitrate = ini.get("SimpleOutput", "VBitrate").is_some();
     let simple_had_preset = ini.get("SimpleOutput", "Preset").is_some()
         || ini.get("SimpleOutput", "NVENCPreset2").is_some()
-        || ini.get("SimpleOutput", "NVENCPreset").is_some();
+        || ini.get("SimpleOutput", "NVENCPreset").is_some()
+        || ini.get("SimpleOutput", "QSVPreset").is_some()
+        || ini.get("SimpleOutput", "AMDPreset").is_some()
+        || ini.get("SimpleOutput", "AMDAV1Preset").is_some();
     import_simple_output_section(&ini, &mut profile);
 
     // [AdvOut]
     import_advanced_output_section(&ini, &mut profile);
+
+    // [OBSWebSocket] (if stored inside profile INI)
+    import_websocket_ini(&ini, &mut profile);
 
     // [Hotkeys]
     if let Some(hotkeys_section) = ini.section("Hotkeys") {
@@ -875,15 +1137,16 @@ pub fn import_profile_dir(profile_dir: &Path) -> MigrateResult<ProfileImportResu
     }
 
     // Optional streamEncoder.json
+    // Always populates `profile.advanced_output` streaming encoder fields; only backfills
+    // `profile.simple_output` when `[SimpleOutput]` did not specify its own bitrate/preset.
     let stream_encoder_path = profile_dir.join("streamEncoder.json");
     if stream_encoder_path.is_file() {
-        let is_advanced = profile.output_mode == OutputMode::Advanced;
         import_encoder_json(
             &stream_encoder_path,
             "streamEncoder.json",
             &mut profile,
-            !simple_had_vbitrate || is_advanced,
-            !simple_had_preset || is_advanced,
+            !simple_had_vbitrate,
+            !simple_had_preset,
             &mut warnings,
         );
     }
@@ -902,6 +1165,66 @@ pub fn import_profile_dir(profile_dir: &Path) -> MigrateResult<ProfileImportResu
     }
 
     Ok(ProfileImportResult { profile, warnings })
+}
+
+/// Applies OBS Studio machine/user-level settings (`global.ini`, `user.ini`,
+/// `plugin_config/obs-websocket/config.json`, and the active scene collection's global audio
+/// device channels) onto a migrated [`ProfileConfig`].
+///
+/// In OBS Studio 31/32, settings such as `[Video] Renderer`, `[Audio] DisableAudioDucking`,
+/// `[Audio] LowLatencyAudioBuffering`, `obs-websocket` server credentials, and
+/// `DesktopAudioDevice1..2` / `AuxAudioDevice1..4` device IDs live outside individual profile
+/// `basic.ini` files, whereas ROBS stores them per-profile. Calling this helper ensures a full
+/// 1:1 migration.
+pub fn apply_obs_global_overrides_to_profile(
+    profile: &mut ProfileConfig,
+    global_ini: Option<&ObsIni>,
+    user_ini: Option<&ObsIni>,
+    obs_config_root: Option<&Path>,
+    active_scene_collection_path: Option<&Path>,
+    warnings: &mut Vec<String>,
+) {
+    // [Video] Renderer (`user.ini` overrides `global.ini`)
+    if let Some(renderer) =
+        lookup_ini(user_ini, global_ini, "Video", "Renderer").filter(|s| !s.is_empty())
+    {
+        profile.video.renderer = renderer.to_owned();
+    }
+
+    // [Audio] DisableAudioDucking & LowLatencyAudioBuffering (`user.ini` overrides `global.ini`)
+    if let Some(v) = lookup_bool(user_ini, global_ini, "Audio", "DisableAudioDucking") {
+        profile.audio_devices.disable_audio_ducking = v;
+    }
+    if let Some(v) = lookup_bool(user_ini, global_ini, "Audio", "LowLatencyAudioBuffering") {
+        profile.audio_devices.low_latency_buffering = v;
+    }
+
+    // [OBSWebSocket] INI fallback (global.ini / user.ini)
+    if let Some(gini) = global_ini {
+        import_websocket_ini(gini, profile);
+    }
+    if let Some(uini) = user_ini {
+        import_websocket_ini(uini, profile);
+    }
+
+    // `plugin_config/obs-websocket/config.json` (OBS 28+ built-in WebSocket v5 config)
+    if let Some(root) = obs_config_root {
+        let ws_path = root
+            .join("plugin_config")
+            .join("obs-websocket")
+            .join("config.json");
+        if ws_path.is_file() {
+            import_websocket_json(&ws_path, profile, warnings);
+        }
+    }
+
+    // Global audio devices (`DesktopAudioDevice1..2`, `AuxAudioDevice1..4`) from the active
+    // OBS scene collection JSON.
+    if let Some(col_path) = active_scene_collection_path {
+        if col_path.is_file() {
+            import_global_audio_devices_from_collection(col_path, profile);
+        }
+    }
 }
 
 /// Maps OBS `[Video]` settings into `profile.video`.
@@ -1042,9 +1365,13 @@ fn import_video_section(ini: &ObsIni, profile: &mut ProfileConfig, warnings: &mu
             )),
         }
     }
+
+    if let Some(renderer) = ini.get("Video", "Renderer").filter(|s| !s.is_empty()) {
+        profile.video.renderer = renderer.to_owned();
+    }
 }
 
-/// Maps OBS `[Audio]` settings into `profile.audio`.
+/// Maps OBS `[Audio]` settings into `profile.audio` and `profile.audio_devices`.
 fn import_audio_section(ini: &ObsIni, profile: &mut ProfileConfig, warnings: &mut Vec<String>) {
     if let Some(raw_rate) = ini.get("Audio", "SampleRate") {
         match raw_rate.parse::<u32>() {
@@ -1059,6 +1386,125 @@ fn import_audio_section(ini: &ObsIni, profile: &mut ProfileConfig, warnings: &mu
         } else {
             warnings.push(format!(
                 "Unrecognized Audio.ChannelSetup '{raw_setup}'; keeping default"
+            ));
+        }
+    }
+
+    if let Some(mon_id) = ini
+        .get("Audio", "MonitoringDeviceId")
+        .filter(|s| !s.is_empty())
+    {
+        profile.audio_devices.monitoring_device_id = mon_id.to_owned();
+    }
+
+    if let Some(mon_name) = ini
+        .get("Audio", "MonitoringDeviceName")
+        .filter(|s| !s.is_empty())
+    {
+        profile.audio_devices.monitoring_device_name = mon_name.to_owned();
+    }
+
+    if let Some(raw_decay) = ini.get("Audio", "MeterDecayRate") {
+        if let Some(decay) = parse_meter_decay_rate(raw_decay) {
+            profile.audio_devices.meter_decay_rate = decay;
+        } else {
+            warnings.push(format!(
+                "Unrecognized Audio.MeterDecayRate '{raw_decay}'; keeping default"
+            ));
+        }
+    }
+
+    if let Some(raw_peak) = ini.get("Audio", "PeakMeterType") {
+        if let Some(peak) = parse_peak_meter_type(raw_peak) {
+            profile.audio_devices.peak_meter_type = peak;
+        } else {
+            warnings.push(format!(
+                "Unrecognized Audio.PeakMeterType '{raw_peak}'; keeping default"
+            ));
+        }
+    }
+
+    if ini.get("Audio", "DisableAudioDucking").is_some() {
+        profile.audio_devices.disable_audio_ducking = ini.get_bool(
+            "Audio",
+            "DisableAudioDucking",
+            profile.audio_devices.disable_audio_ducking,
+        );
+    }
+
+    if ini.get("Audio", "LowLatencyAudioBuffering").is_some() {
+        profile.audio_devices.low_latency_buffering = ini.get_bool(
+            "Audio",
+            "LowLatencyAudioBuffering",
+            profile.audio_devices.low_latency_buffering,
+        );
+    }
+}
+
+/// Maps OBS `[Stream1]` and `[Twitch]` profile sections into `profile.stream`.
+fn import_stream_sections(ini: &ObsIni, profile: &mut ProfileConfig, warnings: &mut Vec<String>) {
+    if ini.get("Stream1", "IgnoreRecommended").is_some() {
+        profile.stream.ignore_service_recommendations = ini.get_bool(
+            "Stream1",
+            "IgnoreRecommended",
+            profile.stream.ignore_service_recommendations,
+        );
+    }
+    if ini.get("Stream1", "EnableMultitrackVideo").is_some() {
+        profile.stream.multitrack_video_enabled = ini.get_bool(
+            "Stream1",
+            "EnableMultitrackVideo",
+            profile.stream.multitrack_video_enabled,
+        );
+    }
+    if ini
+        .get("Stream1", "MultitrackVideoMaximumAggregateBitrateAuto")
+        .is_some()
+    {
+        profile.stream.multitrack_max_bitrate_auto = ini.get_bool(
+            "Stream1",
+            "MultitrackVideoMaximumAggregateBitrateAuto",
+            profile.stream.multitrack_max_bitrate_auto,
+        );
+    }
+    if let Some(br) = ini
+        .get("Stream1", "MultitrackVideoMaximumAggregateBitrate")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v > 0)
+    {
+        profile.stream.multitrack_max_bitrate_kbps = br;
+    }
+    if ini
+        .get("Stream1", "MultitrackVideoMaximumVideoTracksAuto")
+        .is_some()
+    {
+        profile.stream.multitrack_max_tracks_auto = ini.get_bool(
+            "Stream1",
+            "MultitrackVideoMaximumVideoTracksAuto",
+            profile.stream.multitrack_max_tracks_auto,
+        );
+    }
+    if let Some(tracks) = ini
+        .get("Stream1", "MultitrackVideoMaximumVideoTracks")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v > 0)
+    {
+        profile.stream.multitrack_max_tracks = tracks;
+    }
+    if let Some(layers) = ini
+        .get("Stream1", "WHIPSimulcastTotalLayers")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v > 0)
+    {
+        profile.stream.whip_simulcast_layers = layers;
+    }
+
+    if let Some(raw_addon) = ini.get("Twitch", "AddonChoice") {
+        if let Some(addon) = parse_twitch_addon(raw_addon) {
+            profile.stream.twitch_addon = addon;
+        } else {
+            warnings.push(format!(
+                "Unrecognized Twitch.AddonChoice '{raw_addon}'; keeping default"
             ));
         }
     }
@@ -1117,6 +1563,15 @@ fn import_output_section(ini: &ObsIni, profile: &mut ProfileConfig, warnings: &m
     if let Some(bind_ip) = ini.get("Output", "BindIP").filter(|s| !s.is_empty()) {
         profile.network.bind_ip = bind_ip.to_owned();
     }
+    if let Some(raw_family) = ini.get("Output", "IPFamily").filter(|s| !s.is_empty()) {
+        if let Some(family) = parse_ip_family(raw_family) {
+            profile.network.ip_family = family;
+        } else {
+            warnings.push(format!(
+                "Unrecognized Output.IPFamily '{raw_family}'; keeping default"
+            ));
+        }
+    }
     if ini.get("Output", "NewSocketLoopEnable").is_some() {
         profile.network.new_socket_loop_enabled = ini.get_bool(
             "Output",
@@ -1129,6 +1584,13 @@ fn import_output_section(ini: &ObsIni, profile: &mut ProfileConfig, warnings: &m
         .filter(|s| !s.is_empty())
     {
         profile.advanced_output.filename_formatting = fmt.to_owned();
+    }
+    if ini.get("Output", "OverwriteIfExists").is_some() {
+        profile.advanced_output.overwrite_if_exists = ini.get_bool(
+            "Output",
+            "OverwriteIfExists",
+            profile.advanced_output.overwrite_if_exists,
+        );
     }
     if ini.get("Output", "AutoRemux").is_some() {
         profile.advanced_output.auto_remux_mp4 =
@@ -1167,7 +1629,14 @@ fn import_simple_output_section(ini: &ObsIni, profile: &mut ProfileConfig) {
                 .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
         })
     {
-        simple.video_encoder = enc.to_owned();
+        simple.video_encoder = map_obs_simple_video_encoder(enc, false);
+    }
+
+    if let Some(rec_enc) = ini
+        .get("SimpleOutput", "RecEncoder")
+        .filter(|s| !s.is_empty())
+    {
+        simple.rec_encoder = map_obs_simple_video_encoder(rec_enc, true);
     }
 
     if let Some(aenc) = ini
@@ -1177,23 +1646,62 @@ fn import_simple_output_section(ini: &ObsIni, profile: &mut ProfileConfig) {
         simple.audio_encoder = aenc.to_owned();
     }
 
-    if let Some(preset) = ini
-        .get("SimpleOutput", "Preset")
+    if let Some(raenc) = ini
+        .get("SimpleOutput", "RecAudioEncoder")
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            ini.get("SimpleOutput", "NVENCPreset2")
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            ini.get("SimpleOutput", "NVENCPreset")
-                .filter(|s| !s.is_empty())
-        })
     {
-        simple.encoder_preset = preset.to_owned();
+        simple.rec_audio_encoder = raenc.to_owned();
+    }
+
+    // Choose the encoder-matched preset key first (e.g. `NVENCPreset2` for NVENC,
+    // `Preset` for x264, `QSVPreset` for QSV, `AMDPreset` for AMD), falling back gracefully.
+    let enc_lower = simple.video_encoder.to_ascii_lowercase();
+    let preset = if enc_lower.contains("nvenc") {
+        ini.get("SimpleOutput", "NVENCPreset2")
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ini.get("SimpleOutput", "NVENCPreset")
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| ini.get("SimpleOutput", "Preset").filter(|s| !s.is_empty()))
+    } else if enc_lower.contains("qsv") {
+        ini.get("SimpleOutput", "QSVPreset")
+            .filter(|s| !s.is_empty())
+            .or_else(|| ini.get("SimpleOutput", "Preset").filter(|s| !s.is_empty()))
+    } else if enc_lower.contains("amf") || enc_lower.contains("amd") {
+        ini.get("SimpleOutput", "AMDPreset")
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ini.get("SimpleOutput", "AMDAV1Preset")
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| ini.get("SimpleOutput", "Preset").filter(|s| !s.is_empty()))
+    } else {
+        ini.get("SimpleOutput", "Preset")
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ini.get("SimpleOutput", "NVENCPreset2")
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                ini.get("SimpleOutput", "NVENCPreset")
+                    .filter(|s| !s.is_empty())
+            })
+    };
+    if let Some(p) = preset {
+        simple.encoder_preset = p.to_owned();
     }
 
     if let Some(path) = ini.get("SimpleOutput", "FilePath").filter(|s| !s.is_empty()) {
-        simple.recording_path = path.to_owned();
+        simple.recording_path = unescape_obs_ini_path(path);
+    }
+
+    if ini.get("SimpleOutput", "FileNameWithoutSpace").is_some() {
+        simple.filename_without_space = ini.get_bool(
+            "SimpleOutput",
+            "FileNameWithoutSpace",
+            simple.filename_without_space,
+        );
     }
 
     if let Some(fmt) = ini
@@ -1214,6 +1722,37 @@ fn import_simple_output_section(ini: &ObsIni, profile: &mut ProfileConfig) {
         simple.recording_quality = quality.to_owned();
     }
 
+    if ini.get("SimpleOutput", "UseAdvanced").is_some() {
+        simple.use_advanced_encoder = ini.get_bool(
+            "SimpleOutput",
+            "UseAdvanced",
+            simple.use_advanced_encoder,
+        );
+    }
+
+    if let Some(custom_enc) = ini.get("SimpleOutput", "x264Settings") {
+        simple.custom_encoder_settings = custom_enc.to_owned();
+    }
+
+    if ini.get("SimpleOutput", "VodTrackEnabled").is_some() {
+        simple.vod_track_enabled = ini.get_bool(
+            "SimpleOutput",
+            "VodTrackEnabled",
+            simple.vod_track_enabled,
+        );
+    }
+
+    if let Some(mask) = ini
+        .get("SimpleOutput", "RecTracks")
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        simple.rec_tracks_mask = (mask & 0x3F) as u8;
+    }
+
+    if let Some(mux_custom) = ini.get("SimpleOutput", "MuxerCustom") {
+        simple.custom_muxer_settings = mux_custom.to_owned();
+    }
+
     if ini.get("SimpleOutput", "RecRB").is_some() {
         simple.replay_buffer_enabled =
             ini.get_bool("SimpleOutput", "RecRB", simple.replay_buffer_enabled);
@@ -1225,6 +1764,12 @@ fn import_simple_output_section(ini: &ObsIni, profile: &mut ProfileConfig) {
     if ini.get("SimpleOutput", "RecRBSize").is_some() {
         simple.replay_buffer_max_mb =
             ini.get_u32("SimpleOutput", "RecRBSize", simple.replay_buffer_max_mb);
+    }
+    if let Some(prefix) = ini.get("SimpleOutput", "RecRBPrefix") {
+        simple.replay_buffer_prefix = prefix.to_owned();
+    }
+    if let Some(suffix) = ini.get("SimpleOutput", "RecRBSuffix") {
+        simple.replay_buffer_suffix = suffix.to_owned();
     }
 
     if let Some(apply_limits) = ini
@@ -1244,6 +1789,14 @@ fn import_simple_output_section(ini: &ObsIni, profile: &mut ProfileConfig) {
 fn import_advanced_output_section(ini: &ObsIni, profile: &mut ProfileConfig) {
     let adv = &mut profile.advanced_output;
 
+    // --- Streaming encoders, tracks, VOD track, and rescaling ---
+    if let Some(enc) = ini.get("AdvOut", "Encoder").filter(|s| !s.is_empty()) {
+        adv.video_encoder = map_obs_adv_video_encoder(enc, false);
+    }
+    if let Some(aenc) = ini.get("AdvOut", "AudioEncoder").filter(|s| !s.is_empty()) {
+        adv.audio_encoder = aenc.to_owned();
+    }
+
     if let Some(idx) = ini
         .get("AdvOut", "TrackIndex")
         .and_then(|v| v.parse::<u32>().ok())
@@ -1251,6 +1804,68 @@ fn import_advanced_output_section(ini: &ObsIni, profile: &mut ProfileConfig) {
         if (1..=6).contains(&idx) {
             adv.stream_track = idx as u8;
         }
+    }
+
+    if let Some(mask) = ini
+        .get("AdvOut", "StreamMultiTrackAudioMixes")
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        adv.stream_multi_tracks_mask = (mask & 0x3F) as u8;
+    }
+
+    if ini.get("AdvOut", "VodTrackEnabled").is_some() {
+        adv.vod_track_enabled =
+            ini.get_bool("AdvOut", "VodTrackEnabled", adv.vod_track_enabled);
+    }
+    if let Some(vod_idx) = ini
+        .get("AdvOut", "VodTrackIndex")
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        if (1..=6).contains(&vod_idx) {
+            adv.vod_track = vod_idx as u8;
+        }
+    }
+
+    // Stream rescaling (`RescaleFilter` int enum in OBS 31/32, `UseRescale`/`Rescale` bool in earlier OBS)
+    if let Some(raw_filter) = ini.get("AdvOut", "RescaleFilter") {
+        if let Some(scale) = parse_obs_rescale_filter(raw_filter) {
+            adv.rescale_filter = scale;
+            adv.rescale_enabled = scale != ScaleType::Disable;
+        }
+    } else if let Some(use_rescale) = ini
+        .get("AdvOut", "UseRescale")
+        .or_else(|| ini.get("AdvOut", "Rescale"))
+        .and_then(parse_bool_str)
+    {
+        adv.rescale_enabled = use_rescale;
+    }
+    if let Some(res_str) = ini.get("AdvOut", "RescaleRes") {
+        if let Some((w, h)) = parse_resolution_string(res_str) {
+            adv.rescale_width = w;
+            adv.rescale_height = h;
+        }
+    }
+
+    // --- Recording type, encoders, path, format, tracks, rescaling, and splitting ---
+    if let Some(raw_rec_type) = ini.get("AdvOut", "RecType").filter(|s| !s.is_empty()) {
+        if raw_rec_type.eq_ignore_ascii_case("FFmpeg")
+            || raw_rec_type.eq_ignore_ascii_case("Custom")
+            || raw_rec_type.eq_ignore_ascii_case("CustomFfmpeg")
+        {
+            adv.rec_type = AdvancedRecType::CustomFfmpeg;
+        } else if raw_rec_type.eq_ignore_ascii_case("Standard") {
+            adv.rec_type = AdvancedRecType::Standard;
+        }
+    }
+
+    if let Some(rec_enc) = ini.get("AdvOut", "RecEncoder").filter(|s| !s.is_empty()) {
+        adv.rec_video_encoder = map_obs_adv_video_encoder(rec_enc, true);
+    }
+    if let Some(rec_aenc) = ini
+        .get("AdvOut", "RecAudioEncoder")
+        .filter(|s| !s.is_empty())
+    {
+        adv.rec_audio_encoder = rec_aenc.to_owned();
     }
 
     if let Some(mask) = ini
@@ -1278,7 +1893,21 @@ fn import_advanced_output_section(ini: &ObsIni, profile: &mut ProfileConfig) {
     }
 
     if let Some(path) = ini.get("AdvOut", "RecFilePath").filter(|s| !s.is_empty()) {
-        adv.record_path = path.to_owned();
+        adv.record_path = unescape_obs_ini_path(path);
+    }
+
+    if ini.get("AdvOut", "RecFileNameWithoutSpace").is_some() {
+        adv.filename_without_space = ini.get_bool(
+            "AdvOut",
+            "RecFileNameWithoutSpace",
+            adv.filename_without_space,
+        );
+    } else if ini.get("AdvOut", "FFFileNameWithoutSpace").is_some() {
+        adv.filename_without_space = ini.get_bool(
+            "AdvOut",
+            "FFFileNameWithoutSpace",
+            adv.filename_without_space,
+        );
     }
 
     if let Some(fmt) = ini
@@ -1289,6 +1918,99 @@ fn import_advanced_output_section(ini: &ObsIni, profile: &mut ProfileConfig) {
         adv.record_format = fmt.to_owned();
     }
 
+    // Recording rescaling
+    if let Some(raw_filter) = ini.get("AdvOut", "RecRescaleFilter") {
+        if let Some(scale) = parse_obs_rescale_filter(raw_filter) {
+            adv.rec_rescale_enabled = scale != ScaleType::Disable;
+        }
+    } else if let Some(use_rescale) = ini
+        .get("AdvOut", "RecUseRescale")
+        .or_else(|| ini.get("AdvOut", "RecRescale"))
+        .and_then(parse_bool_str)
+    {
+        adv.rec_rescale_enabled = use_rescale;
+    }
+    if let Some(res_str) = ini.get("AdvOut", "RecRescaleRes") {
+        if let Some((w, h)) = parse_resolution_string(res_str) {
+            adv.rec_rescale_width = w;
+            adv.rec_rescale_height = h;
+        }
+    }
+
+    if let Some(mux_custom) = ini
+        .get("AdvOut", "RecMuxerCustom")
+        .or_else(|| ini.get("AdvOut", "FFMCustom"))
+    {
+        adv.custom_muxer_settings = mux_custom.to_owned();
+    }
+
+    // --- Custom FFmpeg output fields ---
+    let ff_to_file = ini.get_bool("AdvOut", "FFOutputToFile", true);
+    let ff_file_path = ini
+        .get("AdvOut", "FFFilePath")
+        .filter(|s| !s.is_empty())
+        .map(unescape_obs_ini_path);
+    let ff_url = ini
+        .get("AdvOut", "FFURL")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if ff_to_file {
+        if let Some(p) = ff_file_path.or(ff_url) {
+            adv.ffmpeg_url = p;
+        }
+    } else if let Some(u) = ff_url.or(ff_file_path) {
+        adv.ffmpeg_url = u;
+    }
+
+    if let Some(ff_fmt) = ini
+        .get("AdvOut", "FFFormat")
+        .filter(|s| !s.is_empty())
+        .or_else(|| ini.get("AdvOut", "FFExtension").filter(|s| !s.is_empty()))
+    {
+        adv.ffmpeg_format = ff_fmt.to_owned();
+    }
+
+    if let Some(ff_vbr) = ini
+        .get("AdvOut", "FFVBitrate")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v > 0)
+    {
+        adv.ffmpeg_video_bitrate_kbps = ff_vbr;
+    }
+
+    if let Some(ff_abr) = ini
+        .get("AdvOut", "FFABitrate")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v > 0)
+    {
+        adv.ffmpeg_audio_bitrate_kbps = ff_abr;
+    }
+
+    // Apply FFmpeg rescale resolution when Custom FFmpeg mode is active (or as fallback resolution)
+    if adv.rec_type == AdvancedRecType::CustomFfmpeg {
+        if let Some(ff_rescale) = ini
+            .get("AdvOut", "FFRescale")
+            .or_else(|| ini.get("AdvOut", "FFUseRescale"))
+            .and_then(parse_bool_str)
+        {
+            adv.rec_rescale_enabled = ff_rescale;
+        }
+        if let Some(ff_res) = ini.get("AdvOut", "FFRescaleRes") {
+            if let Some((w, h)) = parse_resolution_string(ff_res) {
+                adv.rec_rescale_width = w;
+                adv.rec_rescale_height = h;
+            }
+        }
+    } else if ini.get("AdvOut", "RecRescaleRes").is_none() {
+        if let Some(ff_res) = ini.get("AdvOut", "FFRescaleRes") {
+            if let Some((w, h)) = parse_resolution_string(ff_res) {
+                adv.rec_rescale_width = w;
+                adv.rec_rescale_height = h;
+            }
+        }
+    }
+
+    // --- File splitting ---
     let split_enabled_explicit = ini.get("AdvOut", "RecSplitFile").and_then(parse_bool_str);
     if let Some(enabled) = split_enabled_explicit {
         adv.split_enabled = enabled;
@@ -1316,31 +2038,45 @@ fn import_advanced_output_section(ini: &ObsIni, profile: &mut ProfileConfig) {
     }
 
     if split_enabled {
-        let allow_time = split_type
-            .map(|t| t.eq_ignore_ascii_case("Time"))
-            .unwrap_or(true);
-        let allow_size = split_type
-            .map(|t| t.eq_ignore_ascii_case("Size"))
-            .unwrap_or(true);
+        if let Some(mins) = ini
+            .get("AdvOut", "RecSplitFileTime")
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|v| *v > 0)
+        {
+            adv.split_time_secs = Some(mins.saturating_mul(60));
+        }
+        if let Some(mb) = ini
+            .get("AdvOut", "RecSplitFileSize")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+        {
+            adv.split_size_mb = Some(mb);
+        }
+    }
 
-        if allow_time {
-            if let Some(mins) = ini
-                .get("AdvOut", "RecSplitFileTime")
-                .and_then(|v| v.parse::<u32>().ok())
-                .filter(|v| *v > 0)
-            {
-                adv.split_time_secs = Some(mins.saturating_mul(60));
-            }
-        }
-        if allow_size {
-            if let Some(mb) = ini
-                .get("AdvOut", "RecSplitFileSize")
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|v| *v > 0)
-            {
-                adv.split_size_mb = Some(mb);
-            }
-        }
+    // --- Advanced Replay Buffer ---
+    if ini.get("AdvOut", "RecRB").is_some() {
+        adv.replay_buffer_enabled =
+            ini.get_bool("AdvOut", "RecRB", adv.replay_buffer_enabled);
+    }
+    if ini.get("AdvOut", "RecRBTime").is_some() {
+        adv.replay_buffer_secs = ini.get_u32("AdvOut", "RecRBTime", adv.replay_buffer_secs);
+    }
+    if ini.get("AdvOut", "RecRBSize").is_some() {
+        adv.replay_buffer_max_mb =
+            ini.get_u32("AdvOut", "RecRBSize", adv.replay_buffer_max_mb);
+    }
+    if let Some(prefix) = ini
+        .get("AdvOut", "RecRBPrefix")
+        .or_else(|| ini.get("SimpleOutput", "RecRBPrefix"))
+    {
+        adv.replay_buffer_prefix = prefix.to_owned();
+    }
+    if let Some(suffix) = ini
+        .get("AdvOut", "RecRBSuffix")
+        .or_else(|| ini.get("SimpleOutput", "RecRBSuffix"))
+    {
+        adv.replay_buffer_suffix = suffix.to_owned();
     }
 
     if let Some(apply_service) = ini
@@ -1579,6 +2315,8 @@ struct ObsServiceSettings {
     #[serde(default)]
     service: Option<String>,
     #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
     server: Option<String>,
     #[serde(default)]
     key: Option<String>,
@@ -1586,6 +2324,14 @@ struct ObsServiceSettings {
     bearer_token: Option<String>,
     #[serde(default)]
     bwtest: Option<bool>,
+    #[serde(default)]
+    using_custom_server: Option<bool>,
+    #[serde(default)]
+    use_auth: Option<bool>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
 }
 
 /// Reads and applies a legacy OBS `service.json` file to `profile.stream`.
@@ -1607,6 +2353,8 @@ fn import_service_json(path: &Path, profile: &mut ProfileConfig, warnings: &mut 
     };
 
     let stype = parsed.service_type.as_str();
+    let is_custom = matches!(stype, "rtmp_custom" | "whip_custom")
+        || parsed.settings.using_custom_server == Some(true);
     match stype {
         "rtmp_common" => {
             if let Some(svc) = parsed.settings.service.filter(|s| !s.is_empty()) {
@@ -1643,6 +2391,9 @@ fn import_service_json(path: &Path, profile: &mut ProfileConfig, warnings: &mut 
     }
 
     if let Some(server) = parsed.settings.server {
+        if is_custom {
+            profile.stream.custom_server = server.clone();
+        }
         profile.stream.server = server;
     }
 
@@ -1650,14 +2401,30 @@ fn import_service_json(path: &Path, profile: &mut ProfileConfig, warnings: &mut 
         profile.stream.stream_key = key;
     }
 
-    profile.stream.protocol =
-        infer_stream_protocol(stype, &profile.stream.service, &profile.stream.server);
+    if let Some(use_auth) = parsed.settings.use_auth {
+        profile.stream.use_auth = use_auth;
+    }
+    if let Some(username) = parsed.settings.username {
+        profile.stream.auth_username = username;
+    }
+    if let Some(password) = parsed.settings.password {
+        profile.stream.auth_password = password;
+    }
 
-    if parsed.settings.bwtest == Some(true) {
-        profile.stream.bandwidth_test = true;
-        warnings.push(
-            "OBS bandwidth test mode (bwtest=true) was enabled in service.json".to_owned(),
-        );
+    if let Some(explicit_proto) = parsed.settings.protocol.filter(|s| !s.trim().is_empty()) {
+        profile.stream.protocol = explicit_proto;
+    } else {
+        profile.stream.protocol =
+            infer_stream_protocol(stype, &profile.stream.service, &profile.stream.server);
+    }
+
+    if let Some(bwtest) = parsed.settings.bwtest {
+        profile.stream.bandwidth_test = bwtest;
+        if bwtest {
+            warnings.push(
+                "OBS bandwidth test mode (bwtest=true) was enabled in service.json".to_owned(),
+            );
+        }
     }
 }
 
@@ -1666,8 +2433,8 @@ fn import_encoder_json(
     path: &Path,
     label: &str,
     profile: &mut ProfileConfig,
-    apply_bitrate: bool,
-    apply_preset: bool,
+    backfill_simple_bitrate: bool,
+    backfill_simple_preset: bool,
     warnings: &mut Vec<String>,
 ) {
     let raw = match fs::read_to_string(path) {
@@ -1686,29 +2453,6 @@ fn import_encoder_json(
         }
     };
 
-    if apply_bitrate {
-        if let Some(br) = value.get("bitrate").and_then(serde_json::Value::as_u64) {
-            if br > 0 && br <= u64::from(u32::MAX) {
-                profile.simple_output.video_bitrate_kbps = br as u32;
-                profile.advanced_output.bitrate_kbps = br as u32;
-            }
-        }
-    }
-
-    if apply_preset {
-        if let Some(preset) = value
-            .get("preset2")
-            .or_else(|| value.get("preset"))
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            profile.simple_output.encoder_preset = preset.to_owned();
-            profile.advanced_output.preset = preset.to_owned();
-        }
-    }
-
-    // Populate Advanced Recording encoder settings when reading `recordEncoder.json`
-    // (or Advanced Streaming fields when reading `streamEncoder.json`).
     if label == "recordEncoder.json" {
         if let Some(rc) = value
             .get("rate_control")
@@ -1746,10 +2490,21 @@ fn import_encoder_json(
         {
             profile.advanced_output.rec_profile = prof.to_owned();
         }
+        if let Some(tune) = value
+            .get("tune")
+            .or_else(|| value.get("tuning"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            profile.advanced_output.rec_tune = tune.to_owned();
+        }
         if let Some(keyint) = value.get("keyint_sec").and_then(serde_json::Value::as_u64) {
             if keyint <= 60 {
                 profile.advanced_output.rec_keyint_sec = keyint as u32;
             }
+        }
+        if let Some(extra) = format_extra_encoder_opts(&value) {
+            profile.advanced_output.rec_custom_opts = extra;
         }
     } else if label == "streamEncoder.json" {
         if let Some(rc) = value
@@ -1759,6 +2514,45 @@ fn import_encoder_json(
         {
             profile.advanced_output.rate_control = rc.to_owned();
         }
+        if let Some(br) = value.get("bitrate").and_then(serde_json::Value::as_u64) {
+            if br > 0 && br <= u64::from(u32::MAX) {
+                profile.advanced_output.bitrate_kbps = br as u32;
+                if backfill_simple_bitrate {
+                    profile.simple_output.video_bitrate_kbps = br as u32;
+                }
+            }
+        }
+        if let Some(use_buf) = value
+            .get("use_bufsize")
+            .and_then(serde_json::Value::as_bool)
+        {
+            profile.advanced_output.use_custom_bufsize = use_buf;
+        }
+        if let Some(buf) = value
+            .get("buffer_size")
+            .or_else(|| value.get("bufsize"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            if buf > 0 && buf <= u64::from(u32::MAX) {
+                profile.advanced_output.bufsize_kbps = buf as u32;
+            }
+        }
+        if let Some(keyint) = value.get("keyint_sec").and_then(serde_json::Value::as_u64) {
+            if keyint <= 60 {
+                profile.advanced_output.keyint_sec = keyint as u32;
+            }
+        }
+        if let Some(preset) = value
+            .get("preset2")
+            .or_else(|| value.get("preset"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            profile.advanced_output.preset = preset.to_owned();
+            if backfill_simple_preset {
+                profile.simple_output.encoder_preset = preset.to_owned();
+            }
+        }
         if let Some(prof) = value
             .get("profile")
             .and_then(serde_json::Value::as_str)
@@ -1766,6 +2560,185 @@ fn import_encoder_json(
         {
             profile.advanced_output.profile = prof.to_owned();
         }
+        if let Some(tune) = value
+            .get("tune")
+            .or_else(|| value.get("tuning"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            profile.advanced_output.tune = tune.to_owned();
+        }
+        if let Some(extra) = format_extra_encoder_opts(&value) {
+            profile.advanced_output.custom_x264_opts = extra;
+        }
+    }
+}
+
+/// Imports `[OBSWebSocket]` keys from an OBS INI file into `profile.websocket`.
+fn import_websocket_ini(ini: &ObsIni, profile: &mut ProfileConfig) {
+    if ini.get("OBSWebSocket", "ServerEnabled").is_some() {
+        profile.websocket.enabled =
+            ini.get_bool("OBSWebSocket", "ServerEnabled", profile.websocket.enabled);
+    }
+    if let Some(port) = ini
+        .get("OBSWebSocket", "ServerPort")
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+    {
+        profile.websocket.port = port;
+    }
+    if ini.get("OBSWebSocket", "AuthRequired").is_some() {
+        profile.websocket.auth_enabled = ini.get_bool(
+            "OBSWebSocket",
+            "AuthRequired",
+            profile.websocket.auth_enabled,
+        );
+    }
+    if let Some(pw) = ini.get("OBSWebSocket", "ServerPassword") {
+        profile.websocket.password = pw.to_owned();
+    }
+}
+
+/// Deserialized structure of OBS 28+ `plugin_config/obs-websocket/config.json`.
+#[derive(Debug, Default, Deserialize)]
+struct ObsWebSocketConfigJson {
+    #[serde(default)]
+    server_enabled: Option<bool>,
+    #[serde(default)]
+    server_port: Option<u16>,
+    #[serde(default)]
+    auth_required: Option<bool>,
+    #[serde(default)]
+    server_password: Option<String>,
+}
+
+/// Imports OBS 28+ `plugin_config/obs-websocket/config.json` into `profile.websocket`.
+fn import_websocket_json(
+    path: &Path,
+    profile: &mut ProfileConfig,
+    warnings: &mut Vec<String>,
+) {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) => {
+            warnings.push(format!("Could not read obs-websocket config.json: {err}"));
+            return;
+        }
+    };
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let parsed: ObsWebSocketConfigJson = match serde_json::from_str(text) {
+        Ok(p) => p,
+        Err(err) => {
+            warnings.push(format!("Could not parse obs-websocket config.json: {err}"));
+            return;
+        }
+    };
+
+    if let Some(enabled) = parsed.server_enabled {
+        profile.websocket.enabled = enabled;
+    }
+    if let Some(port) = parsed.server_port.filter(|p| *p > 0) {
+        profile.websocket.port = port;
+    }
+    if let Some(auth) = parsed.auth_required {
+        profile.websocket.auth_enabled = auth;
+    }
+    if let Some(pw) = parsed.server_password {
+        profile.websocket.password = pw;
+    }
+}
+
+/// Populates `profile.audio_devices.{desktop_audio_1..2, mic_aux_1..4}` from the global audio
+/// device objects (`DesktopAudioDevice1..2`, `AuxAudioDevice1..4`) stored in an OBS scene
+/// collection JSON file.
+fn import_global_audio_devices_from_collection(path: &Path, profile: &mut ProfileConfig) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return;
+    };
+    let Some(root) = value.as_object() else {
+        return;
+    };
+
+    let extract_device_id = |key: &str| -> String {
+        root.get(key)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|obj| obj.get("settings"))
+            .and_then(serde_json::Value::as_object)
+            .and_then(|settings| settings.get("device_id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "disabled".to_owned())
+    };
+
+    // Only overwrite defaults if at least one OBS global audio key or `sources` array exists.
+    let has_any_global_audio = [
+        "DesktopAudioDevice1",
+        "DesktopAudioDevice2",
+        "AuxAudioDevice1",
+        "AuxAudioDevice2",
+        "AuxAudioDevice3",
+        "AuxAudioDevice4",
+    ]
+    .iter()
+    .any(|k| root.contains_key(*k));
+
+    if has_any_global_audio {
+        profile.audio_devices.desktop_audio_1 = extract_device_id("DesktopAudioDevice1");
+        profile.audio_devices.desktop_audio_2 = extract_device_id("DesktopAudioDevice2");
+        profile.audio_devices.mic_aux_1 = extract_device_id("AuxAudioDevice1");
+        profile.audio_devices.mic_aux_2 = extract_device_id("AuxAudioDevice2");
+        profile.audio_devices.mic_aux_3 = extract_device_id("AuxAudioDevice3");
+        profile.audio_devices.mic_aux_4 = extract_device_id("AuxAudioDevice4");
+    }
+}
+
+/// Extracts custom encoder options (`x264opts` / `opts`) or serializes extra NVENC/encoder
+/// sidecar parameters (`multipass`, `bf`, `lookahead`, `psycho_aq`, etc.) into a concise
+/// space-separated `key=value` string so no encoder setting is lost during migration.
+fn format_extra_encoder_opts(value: &serde_json::Value) -> Option<String> {
+    if let Some(opts) = value
+        .get("x264opts")
+        .or_else(|| value.get("opts"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(opts.to_owned());
+    }
+
+    let obj = value.as_object()?;
+    const EXTRA_KEYS: [&str; 9] = [
+        "multipass",
+        "bf",
+        "lookahead",
+        "psycho_aq",
+        "adaptive_quantization",
+        "b_ref_mode",
+        "rc_lookahead",
+        "repeat_headers",
+        "aq",
+    ];
+    let mut parts = Vec::new();
+    for key in EXTRA_KEYS {
+        if let Some(v) = obj.get(key) {
+            let formatted = match v {
+                serde_json::Value::Bool(b) => format!("{key}={b}"),
+                serde_json::Value::Number(n) => format!("{key}={n}"),
+                serde_json::Value::String(s) if !s.is_empty() => format!("{key}={s}"),
+                _ => continue,
+            };
+            parts.push(formatted);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
     }
 }
 
@@ -1888,6 +2861,30 @@ fn lookup_ini<'a>(
         .or_else(|| fallback.and_then(|ini| ini.get(section, key)))
 }
 
+/// Checks every `(section, key)` pair in `primary` (`user.ini`) first, and only falls back to
+/// `fallback` (`global.ini`) if none of the keys exist in `primary`.
+fn lookup_ini_any<'a>(
+    primary: Option<&'a ObsIni>,
+    fallback: Option<&'a ObsIni>,
+    candidates: &[(&str, &str)],
+) -> Option<&'a str> {
+    if let Some(p) = primary {
+        for &(section, key) in candidates {
+            if let Some(val) = p.get(section, key) {
+                return Some(val);
+            }
+        }
+    }
+    if let Some(f) = fallback {
+        for &(section, key) in candidates {
+            if let Some(val) = f.get(section, key) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
 /// Looks up a boolean across `primary` then `fallback`.
 fn lookup_bool(
     primary: Option<&ObsIni>,
@@ -1896,6 +2893,30 @@ fn lookup_bool(
     key: &str,
 ) -> Option<bool> {
     lookup_ini(primary, fallback, section, key).and_then(parse_bool_str)
+}
+
+/// Looks up a boolean across multiple `(section, key)` candidates, checking `primary` (`user.ini`)
+/// strictly before `fallback` (`global.ini`).
+fn lookup_bool_any(
+    primary: Option<&ObsIni>,
+    fallback: Option<&ObsIni>,
+    candidates: &[(&str, &str)],
+) -> Option<bool> {
+    if let Some(p) = primary {
+        for &(section, key) in candidates {
+            if let Some(val) = p.get(section, key).and_then(parse_bool_str) {
+                return Some(val);
+            }
+        }
+    }
+    if let Some(f) = fallback {
+        for &(section, key) in candidates {
+            if let Some(val) = f.get(section, key).and_then(parse_bool_str) {
+                return Some(val);
+            }
+        }
+    }
+    None
 }
 
 /// Looks up a finite `f64` across `primary` then `fallback`.
@@ -1922,8 +2943,12 @@ fn lookup_rgb(
 
 /// Parses an OBS Studio `[Accessibility]` color token into `[r, g, b]`.
 ///
-/// Supports `#RRGGBB`, `#AARRGGBB`, `0xRRGGBB`, `0xAARRGGBB`, and decimal `u32`
-/// (`QRgb` `0xFFRRGGBB` or `0x00RRGGBB` as written by OBS Studio's Qt settings dialog).
+/// Supports:
+/// - Hex strings (`#RRGGBB`, `#AARRGGBB`, `0xRRGGBB`, `0xAARRGGBB`) in standard RGB byte order.
+/// - Decimal `u32` integers as written by OBS Studio's `color_to_int` (`OBSBasicSettings_A11y.cpp`),
+///   which packs channels in little-endian `0xAABBGGRR` order (`R = val & 0xFF`,
+///   `G = (val >> 8) & 0xFF`, `B = (val >> 16) & 0xFF` — e.g. `SelectRed=255` -> `[255, 0, 0]`,
+///   `SelectBlue=16744192` (`0x00FF7F00`) -> `[0, 127, 255]`).
 fn parse_obs_rgb_color(raw: &str) -> Option<[u8; 3]> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1948,31 +2973,283 @@ fn parse_obs_rgb_color(raw: &str) -> Option<[u8; 3]> {
 
     let val = trimmed.parse::<u32>().ok()?;
     Some([
-        ((val >> 16) & 0xFF) as u8,
-        ((val >> 8) & 0xFF) as u8,
         (val & 0xFF) as u8,
+        ((val >> 8) & 0xFF) as u8,
+        ((val >> 16) & 0xFF) as u8,
     ])
 }
 
 /// Parses an OBS `[Accessibility] ColorPreset` value into [`AccessibilityPreset`].
+///
+/// OBS Studio 32 stores `0` (Default), `1` (Color Blind), and `99` (Custom).
 fn parse_accessibility_preset(raw: &str) -> Option<AccessibilityPreset> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "0" | "default" => Some(AccessibilityPreset::Default),
         "1" | "colorblind" | "color_blind" | "color-blind" => {
             Some(AccessibilityPreset::ColorBlind)
         }
-        "2" | "custom" => Some(AccessibilityPreset::Custom),
+        "2" | "99" | "custom" => Some(AccessibilityPreset::Custom),
         _ => None,
     }
 }
 
 /// Parses an OBS `[General] HotkeyFocusType` token into [`HotkeyFocusType`].
+///
+/// Accepts both OBS Studio 31/32 PascalCase tokens (`NeverDisableHotkeys`,
+/// `DisableHotkeysInFocus`, `DisableHotkeysOutOfFocus`), legacy uppercase enum tokens
+/// (`NEVER_DISABLE`, `DISABLE_HOTKEYS_IN_FOCUS`, `DISABLE_HOTKEYS_OUT_OF_FOCUS`), and
+/// numeric indices (`0`, `1`, `2`).
 fn parse_hotkey_focus_type(raw: &str) -> Option<HotkeyFocusType> {
     match raw.trim().to_ascii_uppercase().as_str() {
-        "NEVER_DISABLE" | "0" => Some(HotkeyFocusType::NeverDisable),
-        "DISABLE_HOTKEYS_IN_FOCUS" | "1" => Some(HotkeyFocusType::DisableInFocus),
-        "DISABLE_HOTKEYS_OUT_OF_FOCUS" | "2" => Some(HotkeyFocusType::DisableOutOfFocus),
+        "NEVER_DISABLE" | "NEVERDISABLEHOTKEYS" | "NEVERDISABLE" | "0" => {
+            Some(HotkeyFocusType::NeverDisable)
+        }
+        "DISABLE_HOTKEYS_IN_FOCUS" | "DISABLEHOTKEYSINFOCUS" | "1" => {
+            Some(HotkeyFocusType::DisableInFocus)
+        }
+        "DISABLE_HOTKEYS_OUT_OF_FOCUS" | "DISABLEHOTKEYSOUTOFFOCUS" | "2" => {
+            Some(HotkeyFocusType::DisableOutOfFocus)
+        }
         _ => None,
+    }
+}
+
+/// Parses OBS `[General] ProcessPriority` into [`ProcessPriority`].
+fn parse_process_priority(raw: &str) -> Option<ProcessPriority> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "high" => Some(ProcessPriority::High),
+        "abovenormal" | "above_normal" | "above normal" => Some(ProcessPriority::AboveNormal),
+        "normal" => Some(ProcessPriority::Normal),
+        "belownormal" | "below_normal" | "below normal" => Some(ProcessPriority::BelowNormal),
+        "idle" => Some(ProcessPriority::Idle),
+        _ => None,
+    }
+}
+
+/// Parses OBS 32 `[Appearance] FontScale` into a ROBS font scale multiplier (`1.0` = 100%).
+///
+/// OBS Studio 32 stores `FontScale` as a base point size in `8..=12` (default `10` -> `1.0x`).
+/// Also accepts direct scale multipliers (`0.5..=2.5`) and percentages (`50..=300`).
+fn parse_font_scale(raw: &str) -> Option<f32> {
+    let v = raw.trim().parse::<f64>().ok()?;
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    let scale = if (0.5..=2.5).contains(&v) {
+        v
+    } else if (5.0..=30.0).contains(&v) {
+        v / 10.0
+    } else if (50.0..=300.0).contains(&v) {
+        v / 100.0
+    } else {
+        return None;
+    };
+    Some((scale as f32).clamp(0.5, 2.5))
+}
+
+/// Parses OBS 32 `[Appearance] Density` into [`UiDensity`].
+///
+/// OBS Studio 32 stores either Qt `QButtonGroup` negative IDs (`-2` = Classic, `-3` = Compact,
+/// `-4` = Normal, `-5` = Comfortable), OBS's default `1` (Normal), or `0`/`1`/`2`
+/// (`Compact`/`Normal`/`Comfortable`).
+fn parse_ui_density(raw: &str) -> Option<UiDensity> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "-2" | "classic" => Some(UiDensity::Classic),
+        "-3" | "0" | "compact" => Some(UiDensity::Compact),
+        "-4" | "1" | "normal" | "default" => Some(UiDensity::Normal),
+        "-5" | "2" | "comfortable" => Some(UiDensity::Comfortable),
+        _ => None,
+    }
+}
+
+/// Maps an OBS 32 `[Appearance] Theme` identifier (and optional `Style`) to
+/// `(theme, theme_variant)`.
+fn parse_obs_theme(theme_raw: &str, style_raw: Option<&str>) -> (String, String) {
+    let trimmed = theme_raw.trim();
+    let style_fallback = style_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Default");
+
+    match trimmed {
+        "com.obsproject.Yami" | "com.obsproject.Yami.Original" | "Yami" => {
+            ("Yami".to_owned(), style_fallback.to_owned())
+        }
+        "com.obsproject.Yami.Grey" | "Grey" => ("Yami".to_owned(), "Grey".to_owned()),
+        "com.obsproject.Yami.Light" | "Light" => ("Yami".to_owned(), "Light".to_owned()),
+        "com.obsproject.Yami.Rachni" | "Rachni" => ("Yami".to_owned(), "Rachni".to_owned()),
+        "com.obsproject.Yami.Acri" | "Acri" => ("Yami".to_owned(), "Acri".to_owned()),
+        "com.obsproject.Yami.Classic" | "Classic" => ("Yami".to_owned(), "Classic".to_owned()),
+        "com.obsproject.System" | "System" => ("System".to_owned(), style_fallback.to_owned()),
+        "Dark" => ("Yami".to_owned(), style_fallback.to_owned()),
+        other => {
+            if let Some(rest) = other.strip_prefix("com.obsproject.") {
+                if let Some((base, var)) = rest.split_once('.') {
+                    let mapped_var = if var.eq_ignore_ascii_case("Original") {
+                        "Default"
+                    } else {
+                        var
+                    };
+                    return (base.to_owned(), mapped_var.to_owned());
+                }
+                return (rest.to_owned(), style_fallback.to_owned());
+            }
+            (other.to_owned(), style_fallback.to_owned())
+        }
+    }
+}
+
+/// Parses OBS `[BasicWindow] ExtraBrowserDocks` JSON array into `(title, url)` pairs.
+fn parse_extra_browser_docks(raw: &str) -> Option<Vec<(String, String)>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let arr: Vec<serde_json::Value> = serde_json::from_str(trimmed).ok()?;
+    let mut docks = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let title = obj
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let url = obj
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !title.is_empty() && !url.is_empty() {
+            docks.push((title.to_owned(), url.to_owned()));
+        }
+    }
+    Some(docks)
+}
+
+/// Parses OBS `[Audio] MeterDecayRate` (dB/s float: `23.53` = Fast, `11.76` = Medium,
+/// `8.57` = Slow) into [`MeterDecayRate`].
+fn parse_meter_decay_rate(raw: &str) -> Option<MeterDecayRate> {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "fast" => return Some(MeterDecayRate::Fast),
+        "medium" => return Some(MeterDecayRate::Medium),
+        "slow" => return Some(MeterDecayRate::Slow),
+        _ => {}
+    }
+    let val = trimmed.parse::<f64>().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    if val >= 17.5 {
+        Some(MeterDecayRate::Fast)
+    } else if val >= 10.0 {
+        Some(MeterDecayRate::Medium)
+    } else {
+        Some(MeterDecayRate::Slow)
+    }
+}
+
+/// Parses OBS `[Audio] PeakMeterType` (`0` = SamplePeak, `1` = TruePeak) into [`PeakMeterType`].
+fn parse_peak_meter_type(raw: &str) -> Option<PeakMeterType> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "sample" | "samplepeak" | "sample_peak" => Some(PeakMeterType::SamplePeak),
+        "1" | "true" | "truepeak" | "true_peak" => Some(PeakMeterType::TruePeak),
+        _ => None,
+    }
+}
+
+/// Parses OBS `[Output] IPFamily` into [`IpFamily`].
+fn parse_ip_family(raw: &str) -> Option<IpFamily> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ipv4+ipv6" | "both" | "0" => Some(IpFamily::Both),
+        "ipv4" | "ipv4only" | "ipv4_only" | "1" => Some(IpFamily::Ipv4Only),
+        "ipv6" | "ipv6only" | "ipv6_only" | "2" => Some(IpFamily::Ipv6Only),
+        _ => None,
+    }
+}
+
+/// Parses OBS `[Twitch] AddonChoice` (`0`..=`3`) into ROBS's canonical add-on label.
+fn parse_twitch_addon(raw: &str) -> Option<String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "none" => Some("None".to_owned()),
+        "1" | "bttv" | "betterttv" => Some("BTTV".to_owned()),
+        "2" | "ffz" | "frankerfacez" => Some("FFZ".to_owned()),
+        "3" | "both" | "bttv + ffz" | "bttv+ffz" => Some("BTTV + FFZ".to_owned()),
+        _ => None,
+    }
+}
+
+/// Maps OBS `[AdvOut] Encoder` / `RecEncoder` identifiers (including OBS 31/32 `obs_nvenc_*_tex`
+/// IDs and `none` for `"Use stream encoder"`) to canonical ROBS Advanced encoder IDs.
+fn map_obs_adv_video_encoder(raw: &str, is_recording: bool) -> String {
+    let trimmed = raw.trim();
+    if is_recording && trimmed.eq_ignore_ascii_case("none") {
+        return "Use stream encoder".to_owned();
+    }
+    match trimmed {
+        "obs_nvenc_h264_tex" | "jim_nvenc" | "ffmpeg_nvenc" => "jim_nvenc".to_owned(),
+        "obs_nvenc_hevc_tex" | "jim_hevc_nvenc" | "ffmpeg_hevc_nvenc" => {
+            "jim_hevc_nvenc".to_owned()
+        }
+        "obs_nvenc_av1_tex" | "jim_av1_nvenc" | "ffmpeg_av1_nvenc" => "jim_av1_nvenc".to_owned(),
+        "obs_qsv11" | "obs_qsv11_v2" | "obs_qsv11_soft" => "obs_qsv11".to_owned(),
+        "obs_x264" => "obs_x264".to_owned(),
+        "h264_texture_amf" => "h264_texture_amf".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Maps OBS `[SimpleOutput] StreamEncoder` / `RecEncoder` identifiers to canonical ROBS Simple
+/// encoder IDs.
+fn map_obs_simple_video_encoder(raw: &str, is_recording: bool) -> String {
+    let trimmed = raw.trim();
+    if is_recording
+        && (trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("Same as stream"))
+    {
+        return "Same as stream".to_owned();
+    }
+    match trimmed {
+        "x264" | "x264_lowcpu" => "x264".to_owned(),
+        "nvenc" | "nvenc_h264" | "jim_nvenc" | "obs_nvenc_h264_tex" => "nvenc_h264".to_owned(),
+        "nvenc_hevc" | "jim_hevc_nvenc" | "obs_nvenc_hevc_tex" => "nvenc_hevc".to_owned(),
+        "nvenc_av1" | "jim_av1_nvenc" | "obs_nvenc_av1_tex" => "nvenc_av1".to_owned(),
+        "qsv" | "qsv_h264" => "qsv_h264".to_owned(),
+        "amd" | "amd_amf_h264" | "amf_h264" => "amf_h264".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Parses OBS `[AdvOut] RescaleFilter` / `RecRescaleFilter` (`enum obs_scale_type` integer or name).
+///
+/// In `libobs/obs.h`: `0` = Disable, `1` = Point, `2` = Bicubic, `3` = Bilinear,
+/// `4` = Lanczos, `5` = Area.
+fn parse_obs_rescale_filter(raw: &str) -> Option<ScaleType> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "disable" | "disabled" => Some(ScaleType::Disable),
+        "1" | "point" => Some(ScaleType::Point),
+        "2" | "bicubic" => Some(ScaleType::Bicubic),
+        "3" | "bilinear" => Some(ScaleType::Bilinear),
+        "4" | "lanczos" => Some(ScaleType::Lanczos),
+        "5" | "area" => Some(ScaleType::Area),
+        _ => None,
+    }
+}
+
+/// Parses an OBS `"WIDTHxHEIGHT"` resolution string (e.g. `"1920x1080"`).
+fn parse_resolution_string(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    let (w_str, h_str) = trimmed
+        .split_once('x')
+        .or_else(|| trimmed.split_once('X'))?;
+    let w = w_str.trim().parse::<u32>().ok()?;
+    let h = h_str.trim().parse::<u32>().ok()?;
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
     }
 }
 
@@ -2628,8 +3905,11 @@ mod tests {
              MixerGreen=#112233\n\
              MixerYellow=#FF445566\n\
              MixerRed=0x778899\n\
-             MixerGreenActive=4281848391\n\
-             MixerYellowActive=15052580\n\
+             SelectRed=255\n\
+             SelectGreen=65280\n\
+             SelectBlue=16744192\n\
+             MixerGreenActive=5046092\n\
+             MixerYellowActive=5046271\n\
              MixerRedActive=#E33B57\n",
         );
 
@@ -2640,13 +3920,16 @@ mod tests {
         assert!(!global.studio_mode_labels);
         assert!(global.accessibility.override_colors);
         assert_eq!(global.accessibility.preset, AccessibilityPreset::Custom);
+        assert_eq!(global.accessibility.select_red, [0xFF, 0x00, 0x00]);
+        assert_eq!(global.accessibility.select_green, [0x00, 0xFF, 0x00]);
+        assert_eq!(global.accessibility.select_blue, [0x00, 0x7F, 0xFF]);
         assert_eq!(global.accessibility.mixer_green, [0x11, 0x22, 0x33]);
         assert_eq!(global.accessibility.mixer_yellow, [0x44, 0x55, 0x66]);
         assert_eq!(global.accessibility.mixer_red, [0x77, 0x88, 0x99]);
-        // 4281848391 == 0xFF37D247
-        assert_eq!(global.accessibility.mixer_green_active, [0x37, 0xD2, 0x47]);
-        // 15052580 == 0x00E5AF24
-        assert_eq!(global.accessibility.mixer_yellow_active, [0xE5, 0xAF, 0x24]);
+        // OBS 32 `color_to_int` (0x00BBGGRR): 5046092 == 0x004CFF4C -> [0x4C, 0xFF, 0x4C]
+        assert_eq!(global.accessibility.mixer_green_active, [0x4C, 0xFF, 0x4C]);
+        // 5046271 == 0x004CFFFF -> [0xFF, 0xFF, 0x4C]
+        assert_eq!(global.accessibility.mixer_yellow_active, [0xFF, 0xFF, 0x4C]);
         assert_eq!(global.accessibility.mixer_red_active, [0xE3, 0x3B, 0x57]);
 
         let dir = unique_temp_dir("obs32_profile_fields");
@@ -2822,6 +4105,527 @@ mod tests {
             global_cfg.hotkey_focus_type,
             HotkeyFocusType::DisableInFocus
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unescape_obs_ini_path_handles_windows_unc_posix_and_single_slashes() {
+        assert_eq!(
+            unescape_obs_ini_path(r"C:\\Users\\ucioc\\Videos"),
+            r"C:\Users\ucioc\Videos"
+        );
+        assert_eq!(
+            unescape_obs_ini_path(r"\\\\nas01\\recordings\\obs"),
+            r"\\nas01\recordings\obs"
+        );
+        assert_eq!(
+            unescape_obs_ini_path("D:/recorded videos"),
+            "D:/recorded videos"
+        );
+        assert_eq!(
+            unescape_obs_ini_path(r"C:\Users\AlreadyClean\Videos"),
+            r"C:\Users\AlreadyClean\Videos"
+        );
+        assert_eq!(unescape_obs_ini_path("  "), "");
+    }
+
+    #[test]
+    fn import_obs32_real_global_and_user_ini_full_precedence() {
+        let global_ini = ObsIni::parse_str(
+            "[General]\n\
+             ProcessPriority=Normal\n\
+             EnableAutoUpdates=false\n\
+             BrowserHWAccel=false\n\
+             UpdateBranch=beta\n\
+             WarnBeforeStartingStream=true\n\
+             [Video]\n\
+             Renderer=OpenGL\n\
+             [Audio]\n\
+             DisableAudioDucking=false\n",
+        );
+        let user_ini = ObsIni::parse_str(
+            "[General]\n\
+             ProcessPriority=High\n\
+             EnableAutoUpdates=true\n\
+             ConfirmOnExit=true\n\
+             HotkeyFocusType=NeverDisableHotkeys\n\
+             BrowserHWAccel=true\n\
+             Language=en-US\n\
+             AutomaticCollectionSearch=false\n\
+             OpenStatsOnStartup=true\n\
+             [Basic]\n\
+             Profile=Senza titolo\n\
+             SceneCollection=Senza titolo\n\
+             [BasicWindow]\n\
+             PreviewEnabled=true\n\
+             PreviewProgramMode=false\n\
+             SwapScenesMode=true\n\
+             SnappingEnabled=true\n\
+             ScreenSnapping=true\n\
+             SourceSnapping=true\n\
+             CenterSnapping=false\n\
+             SnapDistance=5.5\n\
+             SpacingHelpersEnabled=true\n\
+             ShowSafeAreas=true\n\
+             RecordWhenStreaming=false\n\
+             KeepRecordingWhenStreamStops=false\n\
+             ReplayBufferWhileStreaming=true\n\
+             KeepReplayBufferStreamStops=true\n\
+             SysTrayEnabled=true\n\
+             SysTrayWhenStarted=false\n\
+             SysTrayMinimizeToTray=true\n\
+             SaveProjectors=false\n\
+             CloseExistingProjectors=true\n\
+             HideProjectorCursor=true\n\
+             ProjectorAlwaysOnTop=true\n\
+             HideOBSWindowsFromCapture=true\n\
+             OverflowHidden=true\n\
+             OverflowAlwaysVisible=true\n\
+             OverflowSelectionHidden=true\n\
+             TransitionOnDoubleClick=true\n\
+             ShowListboxToolbars=true\n\
+             ShowStatusBar=true\n\
+             ShowSourceIcons=true\n\
+             ShowContextToolbars=true\n\
+             StudioModeLabels=true\n\
+             VerticalVolControl=true\n\
+             MultiviewMouseSwitch=true\n\
+             MultiviewDrawNames=true\n\
+             MultiviewDrawAreas=true\n\
+             MultiviewLayout=3\n\
+             ExtraBrowserDocks=[{\"title\":\"Chat\",\"url\":\"https://example.com/chat\",\"uuid\":\"1\"}]\n\
+             AlwaysOnTop=true\n\
+             DocksLocked=false\n\
+             SideDocks=false\n\
+             WarnBeforeStartingStream=false\n\
+             WarnBeforeStoppingStream=false\n\
+             WarnBeforeStoppingRecord=false\n\
+             [Accessibility]\n\
+             OverrideColors=true\n\
+             ColorPreset=99\n\
+             SelectRed=255\n\
+             SelectGreen=65280\n\
+             SelectBlue=16744192\n\
+             MixerGreen=2522918\n\
+             MixerYellow=2523007\n\
+             MixerRed=2500223\n\
+             MixerGreenActive=5046092\n\
+             MixerYellowActive=5046271\n\
+             MixerRedActive=5000447\n\
+             [Appearance]\n\
+             Theme=com.obsproject.Yami.Grey\n\
+             FontScale=10\n\
+             Density=1\n",
+        );
+
+        let cfg = import_global_config(Some(&global_ini), Some(&user_ini));
+
+        // Strict user.ini precedence over global.ini (including cross-section WarnBeforeStartingStream!)
+        assert_eq!(cfg.active_profile, "Senza titolo");
+        assert_eq!(cfg.active_collection, "Senza titolo");
+        assert_eq!(cfg.process_priority, ProcessPriority::High);
+        assert!(cfg.enable_auto_updates);
+        assert!(cfg.browser_hw_accel);
+        assert_eq!(cfg.update_branch, "beta");
+        assert_eq!(cfg.language, "en-US");
+        assert!(cfg.confirm_on_exit);
+        assert!(!cfg.confirm_stream_start);
+        assert!(!cfg.confirm_stream_stop);
+        assert!(!cfg.confirm_record_stop);
+        assert_eq!(cfg.hotkey_focus_type, HotkeyFocusType::NeverDisable);
+        assert!(!cfg.automatic_collection_search);
+        assert!(cfg.open_stats_on_startup);
+
+        // UI & BasicWindow
+        assert!(cfg.ui.preview_enabled);
+        assert!(!cfg.ui.studio_mode);
+        assert!(cfg.studio_swap_scenes);
+        assert!((cfg.ui.snap.distance_px - 5.5).abs() < 1e-6);
+        assert!(cfg.ui.show_spacing_helpers);
+        assert!(cfg.ui.show_safe_areas);
+        assert!(cfg.ui.show_dock_toolbars);
+        assert!(cfg.ui.mixer_vertical);
+        assert!(!cfg.ui.docks_locked);
+        assert!(!cfg.ui.side_docks);
+        assert!(cfg.always_on_top);
+        assert!(cfg.hide_obs_from_capture);
+        assert!(cfg.replay_buffer_while_streaming);
+        assert!(cfg.keep_replay_buffer_stream_stops);
+        assert!(cfg.sys_tray_enabled);
+        assert!(!cfg.sys_tray_when_started);
+        assert!(cfg.sys_tray_minimize_to_tray);
+        assert!(!cfg.save_projectors);
+        assert!(cfg.close_existing_projectors);
+        assert!(cfg.hide_projector_cursor);
+        assert!(cfg.projector_always_on_top);
+        assert!(cfg.overflow_hidden);
+        assert!(cfg.overflow_always_visible);
+        assert!(cfg.overflow_selection_hidden);
+        assert!(cfg.transition_on_double_click);
+        assert!(cfg.multiview_mouse_switch);
+        assert!(cfg.multiview_draw_names);
+        assert!(cfg.multiview_draw_areas);
+        assert_eq!(cfg.multiview_layout, 3);
+        assert_eq!(
+            cfg.ui.custom_browser_docks,
+            vec![("Chat".to_owned(), "https://example.com/chat".to_owned())]
+        );
+
+        // Appearance
+        assert_eq!(cfg.ui.theme, "Yami");
+        assert_eq!(cfg.ui.theme_variant, "Grey");
+        assert!((cfg.ui.font_scale - 1.0).abs() < 1e-6);
+        assert_eq!(cfg.ui.density, UiDensity::Normal);
+
+        // OBS 32 Accessibility (`color_to_int` 0x00BBGGRR + ColorPreset=99)
+        assert!(cfg.accessibility.override_colors);
+        assert_eq!(cfg.accessibility.preset, AccessibilityPreset::Custom);
+        assert_eq!(cfg.accessibility.select_red, [0xFF, 0x00, 0x00]);
+        assert_eq!(cfg.accessibility.select_green, [0x00, 0xFF, 0x00]);
+        assert_eq!(cfg.accessibility.select_blue, [0x00, 0x7F, 0xFF]);
+        assert_eq!(cfg.accessibility.mixer_green, [0x26, 0x7F, 0x26]);
+        assert_eq!(cfg.accessibility.mixer_yellow, [0x7F, 0x7F, 0x26]);
+        assert_eq!(cfg.accessibility.mixer_red, [0x7F, 0x26, 0x26]);
+        assert_eq!(cfg.accessibility.mixer_green_active, [0x4C, 0xFF, 0x4C]);
+        assert_eq!(cfg.accessibility.mixer_yellow_active, [0xFF, 0xFF, 0x4C]);
+        assert_eq!(cfg.accessibility.mixer_red_active, [0xFF, 0x4C, 0x4C]);
+
+        // Verify all Appearance Density & FontScale & HotkeyFocusType variants
+        assert_eq!(parse_ui_density("-2"), Some(UiDensity::Classic));
+        assert_eq!(parse_ui_density("-3"), Some(UiDensity::Compact));
+        assert_eq!(parse_ui_density("-4"), Some(UiDensity::Normal));
+        assert_eq!(parse_ui_density("-5"), Some(UiDensity::Comfortable));
+        assert_eq!(parse_ui_density("0"), Some(UiDensity::Compact));
+        assert_eq!(parse_ui_density("1"), Some(UiDensity::Normal));
+        assert_eq!(parse_ui_density("2"), Some(UiDensity::Comfortable));
+        assert!((parse_font_scale("8").unwrap() - 0.8).abs() < 1e-6);
+        assert!((parse_font_scale("10").unwrap() - 1.0).abs() < 1e-6);
+        assert!((parse_font_scale("12").unwrap() - 1.2).abs() < 1e-6);
+        assert!((parse_font_scale("125").unwrap() - 1.25).abs() < 1e-6);
+        assert_eq!(
+            parse_hotkey_focus_type("NeverDisableHotkeys"),
+            Some(HotkeyFocusType::NeverDisable)
+        );
+        assert_eq!(
+            parse_hotkey_focus_type("DisableHotkeysInFocus"),
+            Some(HotkeyFocusType::DisableInFocus)
+        );
+        assert_eq!(
+            parse_hotkey_focus_type("DisableHotkeysOutOfFocus"),
+            Some(HotkeyFocusType::DisableOutOfFocus)
+        );
+    }
+
+    #[test]
+    fn import_obs32_real_senza_titolo_profile_full_1_to_1() {
+        let dir = unique_temp_dir("obs32_real_profile");
+
+        let basic_ini = "[General]\n\
+            Name=Senza titolo\n\
+            [Output]\n\
+            Mode=Advanced\n\
+            FilenameFormatting=%CCYY-%MM-%DD %hh-%mm-%ss\n\
+            OverwriteIfExists=true\n\
+            DelayEnable=false\n\
+            DelaySec=20\n\
+            DelayPreserve=true\n\
+            Reconnect=true\n\
+            RetryDelay=1\n\
+            MaxRetries=25\n\
+            BindIP=default\n\
+            IPFamily=IPv4+IPv6\n\
+            NewSocketLoopEnable=true\n\
+            LowLatencyEnable=false\n\
+            [Stream1]\n\
+            IgnoreRecommended=false\n\
+            MultitrackVideoMaximumAggregateBitrateAuto=true\n\
+            MultitrackVideoMaximumAggregateBitrate=18000\n\
+            MultitrackVideoMaximumVideoTracksAuto=true\n\
+            MultitrackVideoMaximumVideoTracks=4\n\
+            EnableMultitrackVideo=false\n\
+            WHIPSimulcastTotalLayers=2\n\
+            [SimpleOutput]\n\
+            FilePath=C:\\\\Users\\\\ucioc\\\\Videos\n\
+            FileNameWithoutSpace=true\n\
+            RecFormat2=mp4\n\
+            VBitrate=6000\n\
+            ABitrate=224\n\
+            UseAdvanced=false\n\
+            Preset=veryfast\n\
+            NVENCPreset2=p5\n\
+            RecQuality=Small\n\
+            RecRB=false\n\
+            RecRBTime=20\n\
+            RecRBSize=512\n\
+            RecRBPrefix=Replay\n\
+            RecRBSuffix=_clip\n\
+            StreamAudioEncoder=aac\n\
+            RecAudioEncoder=aac\n\
+            RecTracks=1\n\
+            StreamEncoder=x264\n\
+            RecEncoder=x264\n\
+            VodTrackEnabled=true\n\
+            x264Settings=bframes=2\n\
+            MuxerCustom=movflags=faststart\n\
+            [AdvOut]\n\
+            ApplyServiceSettings=true\n\
+            UseRescale=false\n\
+            RescaleRes=1280x720\n\
+            TrackIndex=1\n\
+            VodTrackEnabled=true\n\
+            VodTrackIndex=2\n\
+            Encoder=obs_nvenc_hevc_tex\n\
+            RecType=Standard\n\
+            RecFilePath=D:/recorded videos\n\
+            RecFileNameWithoutSpace=true\n\
+            RecFormat2=mp4\n\
+            RecUseRescale=false\n\
+            RecTracks=1\n\
+            RecEncoder=obs_nvenc_hevc_tex\n\
+            RecMuxerCustom=faststart=1\n\
+            FFOutputToFile=true\n\
+            FFFilePath=D:/recorded videos\n\
+            FFVBitrate=85000\n\
+            FFABitrate=192\n\
+            Track1Bitrate=160\n\
+            Track2Bitrate=160\n\
+            Track3Bitrate=160\n\
+            Track4Bitrate=160\n\
+            Track5Bitrate=160\n\
+            Track6Bitrate=160\n\
+            RecSplitFileTime=15\n\
+            RecSplitFileSize=2048\n\
+            RecRB=false\n\
+            RecRBTime=20\n\
+            RecRBSize=512\n\
+            AudioEncoder=ffmpeg_aac\n\
+            RecAudioEncoder=ffmpeg_aac\n\
+            RecSplitFileType=Time\n\
+            FFFormat=\n\
+            StreamMultiTrackAudioMixes=1\n\
+            FFRescale=true\n\
+            FFRescaleRes=1920x1080\n\
+            FFExtension=mp4\n\
+            [Video]\n\
+            BaseCX=1920\n\
+            BaseCY=1080\n\
+            OutputCX=1920\n\
+            OutputCY=1080\n\
+            FPSType=2\n\
+            FPSCommon=60\n\
+            FPSInt=24\n\
+            FPSNum=240\n\
+            FPSDen=1\n\
+            ScaleType=bicubic\n\
+            ColorFormat=NV12\n\
+            ColorSpace=709\n\
+            ColorRange=Partial\n\
+            SdrWhiteLevel=300\n\
+            HdrNominalPeakLevel=1000\n\
+            [Audio]\n\
+            MonitoringDeviceId=default\n\
+            MonitoringDeviceName=Predefinito\n\
+            SampleRate=48000\n\
+            ChannelSetup=Stereo\n\
+            MeterDecayRate=23.53\n\
+            PeakMeterType=0\n\
+            [Twitch]\n\
+            AddonChoice=3\n\
+            [Hotkeys]\n\
+            OBSBasic.StartRecording={\"bindings\":[{\"key\":\"OBS_KEY_NUMPLUS\"}]}\n\
+            OBSBasic.StopRecording={\"bindings\":[{\"key\":\"OBS_KEY_NUMPLUS\"}]}\n\
+            OBSBasic.PauseRecording={\"bindings\":[{\"key\":\"OBS_KEY_NUMMINUS\"}]}\n\
+            OBSBasic.UnpauseRecording={\"bindings\":[{\"key\":\"OBS_KEY_NUMMINUS\"}]}\n";
+
+        let service_json = r#"{"type":"rtmp_common","settings":{"service":"YouTube - RTMPS","protocol":"RTMPS","server":"rtmps://a.rtmps.youtube.com:443/live2","bwtest":false,"key":""}}"#;
+        let stream_enc = r#"{"rate_control":"CBR","cqp":22,"preset":"p1","multipass":"disabled","bf":0,"lookahead":false,"bitrate":50000,"keyint_sec":2,"use_bufsize":true,"buffer_size":60000,"tune":"ll"}"#;
+        let record_enc = r#"{"rate_control":"CQP","preset":"p1","multipass":"disabled","profile":"main","bf":0,"lookahead":false,"tune":"hq"}"#;
+
+        fs::write(dir.join("basic.ini"), basic_ini).unwrap();
+        fs::write(dir.join("service.json"), service_json).unwrap();
+        fs::write(dir.join("streamEncoder.json"), stream_enc).unwrap();
+        fs::write(dir.join("recordEncoder.json"), record_enc).unwrap();
+
+        let imported = import_profile_dir(&dir).expect("import real OBS 32 profile");
+        assert!(
+            imported.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            imported.warnings
+        );
+
+        let p = &imported.profile;
+        assert_eq!(p.name, "Senza titolo");
+        assert_eq!(p.output_mode, OutputMode::Advanced);
+
+        // Video
+        assert_eq!(p.video.base_width, 1920);
+        assert_eq!(p.video.base_height, 1080);
+        assert_eq!(p.video.fps_type, FpsType::Fractional);
+        assert_eq!(p.video.fps_num, 240);
+        assert_eq!(p.video.fps_den, 1);
+
+        // Audio & AudioDeviceConfig
+        assert_eq!(p.audio.sample_rate, 48_000);
+        assert_eq!(p.audio.speakers, SpeakerLayout::Stereo);
+        assert_eq!(p.audio_devices.monitoring_device_id, "default");
+        assert_eq!(p.audio_devices.monitoring_device_name, "Predefinito");
+        assert_eq!(p.audio_devices.meter_decay_rate, MeterDecayRate::Fast);
+        assert_eq!(p.audio_devices.peak_meter_type, PeakMeterType::SamplePeak);
+
+        // Network
+        assert_eq!(p.network.ip_family, IpFamily::Both);
+        assert_eq!(p.network.bind_ip, "default");
+        assert!(p.network.new_socket_loop_enabled);
+        assert!(!p.network.low_latency_mode);
+        assert!(p.network.auto_reconnect);
+        assert_eq!(p.network.reconnect_retry_delay_secs, 1);
+        assert_eq!(p.network.reconnect_max_retries, 25);
+
+        // Stream1 + Twitch + service.json
+        assert_eq!(p.stream.service, "YouTube - RTMPS");
+        assert_eq!(p.stream.protocol, "RTMPS");
+        assert_eq!(p.stream.server, "rtmps://a.rtmps.youtube.com:443/live2");
+        assert!(!p.stream.ignore_service_recommendations);
+        assert!(!p.stream.multitrack_video_enabled);
+        assert!(p.stream.multitrack_max_bitrate_auto);
+        assert_eq!(p.stream.multitrack_max_bitrate_kbps, 18_000);
+        assert!(p.stream.multitrack_max_tracks_auto);
+        assert_eq!(p.stream.multitrack_max_tracks, 4);
+        assert_eq!(p.stream.whip_simulcast_layers, 2);
+        assert_eq!(p.stream.twitch_addon, "BTTV + FFZ");
+
+        // SimpleOutput: path unescaped AND bitrate/preset NOT clobbered by streamEncoder.json!
+        assert_eq!(p.simple_output.recording_path, r"C:\Users\ucioc\Videos");
+        assert!(p.simple_output.filename_without_space);
+        assert_eq!(p.simple_output.video_bitrate_kbps, 6000);
+        assert_eq!(p.simple_output.audio_bitrate_kbps, 224);
+        assert_eq!(p.simple_output.video_encoder, "x264");
+        assert_eq!(p.simple_output.rec_encoder, "x264");
+        assert_eq!(p.simple_output.audio_encoder, "aac");
+        assert_eq!(p.simple_output.rec_audio_encoder, "aac");
+        assert_eq!(p.simple_output.encoder_preset, "veryfast");
+        assert!(!p.simple_output.use_advanced_encoder);
+        assert!(p.simple_output.vod_track_enabled);
+        assert_eq!(p.simple_output.custom_encoder_settings, "bframes=2");
+        assert_eq!(p.simple_output.custom_muxer_settings, "movflags=faststart");
+        assert_eq!(p.simple_output.rec_tracks_mask, 1);
+        assert_eq!(p.simple_output.replay_buffer_prefix, "Replay");
+        assert_eq!(p.simple_output.replay_buffer_suffix, "_clip");
+
+        // AdvancedOutput: encoders, FFmpeg fields, splitting, replay buffer, streamEncoder + recordEncoder
+        let adv = &p.advanced_output;
+        assert_eq!(adv.video_encoder, "jim_hevc_nvenc");
+        assert_eq!(adv.audio_encoder, "ffmpeg_aac");
+        assert_eq!(adv.rec_type, AdvancedRecType::Standard);
+        assert_eq!(adv.rec_video_encoder, "jim_hevc_nvenc");
+        assert_eq!(adv.rec_audio_encoder, "ffmpeg_aac");
+        assert_eq!(adv.record_path, "D:/recorded videos");
+        assert!(adv.filename_without_space);
+        assert_eq!(adv.record_format, "mp4");
+        assert_eq!(adv.stream_track, 1);
+        assert_eq!(adv.stream_multi_tracks_mask, 1);
+        assert!(adv.vod_track_enabled);
+        assert_eq!(adv.vod_track, 2);
+        assert!(!adv.rescale_enabled);
+        assert_eq!(adv.rescale_width, 1280);
+        assert_eq!(adv.rescale_height, 720);
+        assert!(!adv.rec_rescale_enabled);
+        assert_eq!(adv.rec_rescale_width, 1920);
+        assert_eq!(adv.rec_rescale_height, 1080);
+        assert_eq!(adv.custom_muxer_settings, "faststart=1");
+        assert!(adv.overwrite_if_exists);
+        assert_eq!(adv.ffmpeg_url, "D:/recorded videos");
+        assert_eq!(adv.ffmpeg_format, "mp4");
+        assert_eq!(adv.ffmpeg_video_bitrate_kbps, 85_000);
+        assert_eq!(adv.ffmpeg_audio_bitrate_kbps, 192);
+        assert_eq!(adv.split_mode, SplitFileMode::Time);
+        assert_eq!(adv.split_time_secs, Some(900));
+        assert_eq!(adv.split_size_mb, Some(2048));
+        assert!(!adv.replay_buffer_enabled);
+        assert_eq!(adv.replay_buffer_secs, 20);
+        assert_eq!(adv.replay_buffer_max_mb, 512);
+        assert_eq!(adv.replay_buffer_prefix, "Replay");
+        assert_eq!(adv.replay_buffer_suffix, "_clip");
+
+        // streamEncoder.json
+        assert_eq!(adv.rate_control, "CBR");
+        assert_eq!(adv.bitrate_kbps, 50_000);
+        assert!(adv.use_custom_bufsize);
+        assert_eq!(adv.bufsize_kbps, 60_000);
+        assert_eq!(adv.keyint_sec, 2);
+        assert_eq!(adv.preset, "p1");
+        assert_eq!(adv.tune, "ll");
+        assert_eq!(adv.custom_x264_opts, "multipass=disabled bf=0 lookahead=false");
+
+        // recordEncoder.json (CQP omitted -> keeps OBS default 20!)
+        assert_eq!(adv.rec_rate_control, "CQP");
+        assert_eq!(adv.rec_cq_level, 20);
+        assert_eq!(adv.rec_preset, "p1");
+        assert_eq!(adv.rec_profile, "main");
+        assert_eq!(adv.rec_tune, "hq");
+        assert_eq!(adv.rec_custom_opts, "multipass=disabled bf=0 lookahead=false");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adv_out_rec_encoder_none_and_custom_service_auth_and_rescale_filters() {
+        let dir = unique_temp_dir("obs32_edge_cases");
+        let basic_ini = "[Output]\n\
+            Mode=Advanced\n\
+            IPFamily=IPv4\n\
+            [AdvOut]\n\
+            Encoder=obs_nvenc_av1_tex\n\
+            RecEncoder=none\n\
+            RescaleFilter=4\n\
+            RescaleRes=1600x900\n\
+            RecType=FFmpeg\n\
+            FFOutputToFile=false\n\
+            FFURL=rtmp://custom.local/live\n\
+            FFFormat=mpegts\n\
+            FFRescale=true\n\
+            FFRescaleRes=1280x720\n\
+            [Audio]\n\
+            MeterDecayRate=11.76\n\
+            PeakMeterType=1\n";
+        let service_json = r#"{
+            "type": "rtmp_custom",
+            "settings": {
+                "server": "rtmp://my.ingest.local/app",
+                "key": "secret_key",
+                "use_auth": true,
+                "username": "alice",
+                "password": "pw!"
+            }
+        }"#;
+        fs::write(dir.join("basic.ini"), basic_ini).unwrap();
+        fs::write(dir.join("service.json"), service_json).unwrap();
+
+        let imported = import_profile_dir(&dir).expect("import edge cases");
+        assert!(imported.warnings.is_empty());
+        let p = &imported.profile;
+        assert_eq!(p.network.ip_family, IpFamily::Ipv4Only);
+        assert_eq!(p.audio_devices.meter_decay_rate, MeterDecayRate::Medium);
+        assert_eq!(p.audio_devices.peak_meter_type, PeakMeterType::TruePeak);
+        assert_eq!(p.advanced_output.video_encoder, "jim_av1_nvenc");
+        assert_eq!(p.advanced_output.rec_video_encoder, "Use stream encoder");
+        assert!(p.advanced_output.rescale_enabled);
+        assert_eq!(p.advanced_output.rescale_filter, ScaleType::Lanczos);
+        assert_eq!(p.advanced_output.rescale_width, 1600);
+        assert_eq!(p.advanced_output.rescale_height, 900);
+        assert_eq!(p.advanced_output.rec_type, AdvancedRecType::CustomFfmpeg);
+        assert_eq!(p.advanced_output.ffmpeg_url, "rtmp://custom.local/live");
+        assert_eq!(p.advanced_output.ffmpeg_format, "mpegts");
+        assert!(p.advanced_output.rec_rescale_enabled);
+        assert_eq!(p.advanced_output.rec_rescale_width, 1280);
+        assert_eq!(p.advanced_output.rec_rescale_height, 720);
+
+        assert_eq!(p.stream.service, "Custom");
+        assert_eq!(p.stream.custom_server, "rtmp://my.ingest.local/app");
+        assert!(p.stream.use_auth);
+        assert_eq!(p.stream.auth_username, "alice");
+        assert_eq!(p.stream.auth_password, "pw!");
 
         let _ = fs::remove_dir_all(&dir);
     }

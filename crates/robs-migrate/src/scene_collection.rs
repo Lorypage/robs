@@ -293,6 +293,47 @@ pub fn import_scene_collection_json(json: &Value) -> MigrateResult<CollectionImp
     let (canvas_w, canvas_h) = parse_resolution(&root);
     let canvas_size = Vec2::new(canvas_w as f32, canvas_h as f32);
 
+    let mut modules = root
+        .get("modules")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    // Preserve additional OBS 32 collection-level metadata inside `modules` when present
+    // so nothing in the source scene collection is silently discarded.
+    if let Some(vcam) = root.get("virtual-camera").filter(|v| !v.is_null()) {
+        modules
+            .entry("virtual-camera".to_owned())
+            .or_insert_with(|| vcam.clone());
+    }
+    if let Some(qt) = root
+        .get("quick_transitions")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        modules
+            .entry("quick_transitions".to_owned())
+            .or_insert_with(|| Value::Array(qt.clone()));
+    }
+    if let Some(proj) = root
+        .get("saved_projectors")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        modules
+            .entry("saved_projectors".to_owned())
+            .or_insert_with(|| Value::Array(proj.clone()));
+    }
+    if let Some(canvases) = root
+        .get("canvases")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    {
+        modules
+            .entry("canvases".to_owned())
+            .or_insert_with(|| Value::Array(canvases.clone()));
+    }
+
     let mut collection = SceneCollection {
         version: SCENE_COLLECTION_VERSION,
         name,
@@ -308,11 +349,7 @@ pub fn import_scene_collection_json(json: &Value) -> MigrateResult<CollectionImp
             .and_then(Value::as_u64)
             .map(|v| v as u32)
             .unwrap_or(300),
-        modules: root
-            .get("modules")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default(),
+        modules,
     };
 
     // Lookup tables for resolving scene items and cross-references.

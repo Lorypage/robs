@@ -1,8 +1,14 @@
-//! OBS Studio Yami dark color palette and `egui` / `egui_dock` theme integration.
+//! OBS Studio 32 multi-theme color palettes, density scaling, typography, and `egui` /
+//! `egui_dock` theme integration.
 //!
-//! Defines the exact OBS Studio 28+ Yami color tokens along with [`apply_yami_theme`] for
-//! configuring global `egui` visuals, typography, and spacing, and [`yami_dock_style`]
-//! for styling `egui_dock` dock panels, tab bars, and splitters to match OBS Studio.
+//! Provides the full OBS Studio 32 theme matrix via [`ThemePalette`] (`Yami`, `Yami - Grey`,
+//! `Yami - Light`, `Yami - Classic`, `Yami - Rachni`, `Acri`, `Dark`, and `System`), live
+//! [`robs_core::UiDensity`] spacing presets, scaled native OS typography, per-context live
+//! palette storage ([`active_palette`]), and transient live-preview override slots used by the
+//! Settings dialog before Apply/Cancel.
+//!
+//! All legacy OBS Yami dark color constants (`BG_WINDOW`, `BG_BASE`, `PRIMARY`, etc.) and
+//! [`apply_yami_theme`] / [`yami_dock_style`] remain available for backwards compatibility.
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -11,6 +17,7 @@ use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Id, Margin, Stroke,
     Style, TextStyle, Visuals,
 };
+use robs_core::{AccessibilityConfig, UiConfig, UiDensity};
 
 /// Main window and outer dock background (`#1D1F26`).
 pub const BG_WINDOW: Color32 = Color32::from_rgb(0x1D, 0x1F, 0x26);
@@ -98,6 +105,575 @@ const NATIVE_PROPORTIONAL_FONT: &str = "robs_native_proportional";
 
 /// Internal `egui::FontDefinitions` key for the native OS monospace font.
 const NATIVE_MONOSPACE_FONT: &str = "robs_native_monospace";
+
+/// Temp-memory key holding the currently active [`ThemePalette`] on an `egui::Context`.
+const ACTIVE_PALETTE_KEY: &str = "robs_active_theme_palette";
+
+/// Temp-memory key holding an optional live Settings preview [`UiConfig`] override.
+const PREVIEW_THEME_OVERRIDE_KEY: &str = "robs_preview_theme_override";
+
+/// Temp-memory key holding an optional live Settings preview [`AccessibilityConfig`] override.
+const PREVIEW_ACCESSIBILITY_OVERRIDE_KEY: &str = "robs_preview_accessibility_override";
+
+/// Resolved color token palette for an OBS Studio 32 theme and style variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemePalette {
+    /// Whether this palette targets a dark (`true`) or light (`false`) UI mode.
+    pub is_dark: bool,
+    /// Main window backdrop, menu bar, status bar, and outer dock area fill.
+    pub bg_window: Color32,
+    /// Base dock card body, panel, list, and dialog background surface.
+    pub bg_base: Color32,
+    /// Recessed input well and dark surround background.
+    pub bg_preview: Color32,
+    /// Subtle lifted fill for the 26px OBS dock card title bar.
+    pub dock_header_bg: Color32,
+    /// Elevated surface, divider line, and dock card border stroke color.
+    pub grey5: Color32,
+    /// Subtle resting border stroke for flat buttons and text inputs.
+    pub subtle_border: Color32,
+    /// Interactive button and text input resting background fill.
+    pub input_bg: Color32,
+    /// Hovered button and list row highlight background fill.
+    pub button_hover: Color32,
+    /// Hovered and focused input field border stroke color.
+    pub input_border: Color32,
+    /// Primary theme accent color used for selections and primary actions.
+    pub primary: Color32,
+    /// Highlighted / hovered primary accent color.
+    pub primary_light: Color32,
+    /// Bright primary accent used for focus rings and readable hyperlinks.
+    pub primary_lighter: Color32,
+    /// Primary foreground text and icon color.
+    pub text: Color32,
+    /// Secondary / muted foreground text and label color.
+    pub text_muted: Color32,
+    /// High-contrast foreground text color placed on top of [`Self::primary`] fills.
+    pub text_on_primary: Color32,
+    /// Nominal / healthy status and audio meter green.
+    pub green: Color32,
+    /// Inactive background track green for audio meters.
+    pub green_bg: Color32,
+    /// Warning / caution status and audio meter yellow.
+    pub yellow: Color32,
+    /// Inactive background track yellow for audio meters.
+    pub yellow_bg: Color32,
+    /// Live / recording / error / clipping alert red.
+    pub red: Color32,
+    /// Inactive background track red for audio meters.
+    pub red_bg: Color32,
+    /// Secondary teal accent color.
+    pub teal: Color32,
+    /// Secondary purple accent color.
+    pub purple: Color32,
+    /// Preview selection bounding-box outline red.
+    pub select_red: Color32,
+    /// Preview hovered-item highlight blue.
+    pub hover_blue: Color32,
+    /// Preview cropped-edge dashed indicator green.
+    pub crop_green: Color32,
+    /// Preview alignment snap-guide cyan.
+    pub snap_cyan: Color32,
+    /// Neutral color for idle status bar icons and muted badges.
+    pub icon_inactive: Color32,
+}
+
+impl Default for ThemePalette {
+    fn default() -> Self {
+        Self::yami_default()
+    }
+}
+
+impl ThemePalette {
+    /// Classic OBS Studio 28+ Yami dark palette (`#1D1F26` window, `#272A33` base, `#284CB8` accent).
+    #[must_use]
+    pub const fn yami_default() -> Self {
+        Self {
+            is_dark: true,
+            bg_window: BG_WINDOW,
+            bg_base: BG_BASE,
+            bg_preview: BG_PREVIEW,
+            dock_header_bg: Color32::from_rgb(0x2C, 0x2F, 0x3A),
+            grey5: GREY5,
+            subtle_border: SUBTLE_BORDER,
+            input_bg: INPUT_BG,
+            button_hover: BUTTON_HOVER,
+            input_border: INPUT_BORDER,
+            primary: PRIMARY,
+            primary_light: PRIMARY_LIGHT,
+            primary_lighter: PRIMARY_LIGHTER,
+            text: TEXT,
+            text_muted: TEXT_MUTED,
+            text_on_primary: TEXT,
+            green: GREEN,
+            green_bg: GREEN_BG,
+            yellow: YELLOW,
+            yellow_bg: YELLOW_BG,
+            red: RED,
+            red_bg: RED_BG,
+            teal: TEAL,
+            purple: PURPLE,
+            select_red: SELECT_RED,
+            hover_blue: HOVER_BLUE,
+            crop_green: CROP_GREEN,
+            snap_cyan: SNAP_CYAN,
+            icon_inactive: Color32::from_rgb(0x78, 0x7E, 0x8F),
+        }
+    }
+
+    /// OBS Studio Yami - Grey neutral charcoal palette (`#242424` window, `#303030` base, `#3A6BD6` accent).
+    #[must_use]
+    pub const fn yami_grey() -> Self {
+        Self {
+            is_dark: true,
+            bg_window: Color32::from_rgb(0x24, 0x24, 0x24),
+            bg_base: Color32::from_rgb(0x30, 0x30, 0x30),
+            bg_preview: Color32::from_rgb(0x18, 0x18, 0x18),
+            dock_header_bg: Color32::from_rgb(0x37, 0x37, 0x37),
+            grey5: Color32::from_rgb(0x40, 0x40, 0x40),
+            subtle_border: Color32::from_rgb(0x47, 0x47, 0x47),
+            input_bg: Color32::from_rgb(0x45, 0x45, 0x45),
+            button_hover: Color32::from_rgb(0x52, 0x52, 0x52),
+            input_border: Color32::from_rgb(0x68, 0x68, 0x68),
+            primary: Color32::from_rgb(0x3A, 0x6B, 0xD6),
+            primary_light: Color32::from_rgb(0x54, 0x82, 0xE6),
+            primary_lighter: Color32::from_rgb(0x7D, 0xA4, 0xF2),
+            text: Color32::from_rgb(0xF5, 0xF5, 0xF5),
+            text_muted: Color32::from_rgb(0xA3, 0xA3, 0xA3),
+            text_on_primary: TEXT,
+            green: GREEN,
+            green_bg: GREEN_BG,
+            yellow: YELLOW,
+            yellow_bg: YELLOW_BG,
+            red: RED,
+            red_bg: RED_BG,
+            teal: TEAL,
+            purple: PURPLE,
+            select_red: SELECT_RED,
+            hover_blue: HOVER_BLUE,
+            crop_green: CROP_GREEN,
+            snap_cyan: SNAP_CYAN,
+            icon_inactive: Color32::from_rgb(0x84, 0x84, 0x84),
+        }
+    }
+
+    /// OBS Studio Yami - Light studio palette (`#E5E7EB` window, `#F3F4F6` base, `#FFFFFF` inputs, `#111827` text).
+    #[must_use]
+    pub const fn yami_light() -> Self {
+        Self {
+            is_dark: false,
+            bg_window: Color32::from_rgb(0xE5, 0xE7, 0xEB),
+            bg_base: Color32::from_rgb(0xF3, 0xF4, 0xF6),
+            bg_preview: Color32::from_rgb(0xD1, 0xD5, 0xDB),
+            dock_header_bg: Color32::from_rgb(0xEA, 0xEC, 0xF0),
+            grey5: Color32::from_rgb(0xCB, 0xD5, 0xE1),
+            subtle_border: Color32::from_rgb(0xC7, 0xCF, 0xDA),
+            input_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            button_hover: Color32::from_rgb(0xE2, 0xE8, 0xF0),
+            input_border: Color32::from_rgb(0x94, 0xA3, 0xB8),
+            primary: Color32::from_rgb(0x25, 0x63, 0xEB),
+            primary_light: Color32::from_rgb(0x3B, 0x82, 0xF6),
+            primary_lighter: Color32::from_rgb(0x1D, 0x4E, 0xD8),
+            text: Color32::from_rgb(0x11, 0x18, 0x27),
+            text_muted: Color32::from_rgb(0x4B, 0x55, 0x63),
+            text_on_primary: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            green: Color32::from_rgb(0x16, 0xA3, 0x4A),
+            green_bg: Color32::from_rgb(0xBB, 0xF7, 0xD0),
+            yellow: Color32::from_rgb(0xCA, 0x8A, 0x04),
+            yellow_bg: Color32::from_rgb(0xFE, 0xF0, 0x8A),
+            red: Color32::from_rgb(0xDC, 0x26, 0x26),
+            red_bg: Color32::from_rgb(0xFE, 0xCA, 0xCA),
+            teal: Color32::from_rgb(0x02, 0x84, 0xC7),
+            purple: Color32::from_rgb(0x7C, 0x3A, 0xED),
+            select_red: SELECT_RED,
+            hover_blue: HOVER_BLUE,
+            crop_green: CROP_GREEN,
+            snap_cyan: SNAP_CYAN,
+            icon_inactive: Color32::from_rgb(0x6B, 0x72, 0x80),
+        }
+    }
+
+    /// OBS Studio Yami - Classic deep slate palette (`#1F1E1F` window, `#2B2A2B` base, `#3B68CC` accent).
+    #[must_use]
+    pub const fn yami_classic() -> Self {
+        Self {
+            is_dark: true,
+            bg_window: Color32::from_rgb(0x1F, 0x1E, 0x1F),
+            bg_base: Color32::from_rgb(0x2B, 0x2A, 0x2B),
+            bg_preview: Color32::from_rgb(0x14, 0x13, 0x14),
+            dock_header_bg: Color32::from_rgb(0x33, 0x31, 0x33),
+            grey5: Color32::from_rgb(0x3C, 0x3A, 0x3C),
+            subtle_border: Color32::from_rgb(0x45, 0x43, 0x45),
+            input_bg: Color32::from_rgb(0x3F, 0x3D, 0x3F),
+            button_hover: Color32::from_rgb(0x4C, 0x4A, 0x4C),
+            input_border: Color32::from_rgb(0x64, 0x61, 0x64),
+            primary: Color32::from_rgb(0x3B, 0x68, 0xCC),
+            primary_light: Color32::from_rgb(0x55, 0x81, 0xDF),
+            primary_lighter: Color32::from_rgb(0x7D, 0xA2, 0xEE),
+            text: Color32::from_rgb(0xFA, 0xFA, 0xFA),
+            text_muted: Color32::from_rgb(0x9C, 0x99, 0x9C),
+            text_on_primary: TEXT,
+            green: GREEN,
+            green_bg: GREEN_BG,
+            yellow: YELLOW,
+            yellow_bg: YELLOW_BG,
+            red: RED,
+            red_bg: RED_BG,
+            teal: TEAL,
+            purple: PURPLE,
+            select_red: SELECT_RED,
+            hover_blue: HOVER_BLUE,
+            crop_green: CROP_GREEN,
+            snap_cyan: SNAP_CYAN,
+            icon_inactive: Color32::from_rgb(0x7E, 0x7B, 0x7E),
+        }
+    }
+
+    /// OBS Studio Yami - Rachni cool grey-blue palette (`#232629` window, `#31363B` base, `#3DAEE9` accent).
+    #[must_use]
+    pub const fn yami_rachni() -> Self {
+        Self {
+            is_dark: true,
+            bg_window: Color32::from_rgb(0x23, 0x26, 0x29),
+            bg_base: Color32::from_rgb(0x31, 0x36, 0x3B),
+            bg_preview: Color32::from_rgb(0x18, 0x1A, 0x1D),
+            dock_header_bg: Color32::from_rgb(0x2B, 0x30, 0x35),
+            grey5: Color32::from_rgb(0x3F, 0x46, 0x4D),
+            subtle_border: Color32::from_rgb(0x46, 0x4E, 0x56),
+            input_bg: Color32::from_rgb(0x3B, 0x41, 0x47),
+            button_hover: Color32::from_rgb(0x48, 0x50, 0x58),
+            input_border: Color32::from_rgb(0x61, 0x6B, 0x75),
+            primary: Color32::from_rgb(0x3D, 0xAE, 0xE9),
+            primary_light: Color32::from_rgb(0x5B, 0xC0, 0xF2),
+            primary_lighter: Color32::from_rgb(0x84, 0xD3, 0xF8),
+            text: Color32::from_rgb(0xEF, 0xF0, 0xF1),
+            text_muted: Color32::from_rgb(0x9A, 0xA4, 0xAE),
+            text_on_primary: Color32::from_rgb(0x10, 0x18, 0x20),
+            green: GREEN,
+            green_bg: GREEN_BG,
+            yellow: YELLOW,
+            yellow_bg: YELLOW_BG,
+            red: RED,
+            red_bg: RED_BG,
+            teal: Color32::from_rgb(0x29, 0x80, 0xB9),
+            purple: PURPLE,
+            select_red: SELECT_RED,
+            hover_blue: HOVER_BLUE,
+            crop_green: CROP_GREEN,
+            snap_cyan: SNAP_CYAN,
+            icon_inactive: Color32::from_rgb(0x7C, 0x86, 0x90),
+        }
+    }
+
+    /// OBS Studio Acri dark graphite palette with crisp violet accents (`#181819` window, `#242426` base, `#9B59B6` accent).
+    #[must_use]
+    pub const fn acri() -> Self {
+        Self {
+            is_dark: true,
+            bg_window: Color32::from_rgb(0x18, 0x18, 0x19),
+            bg_base: Color32::from_rgb(0x24, 0x24, 0x26),
+            bg_preview: Color32::from_rgb(0x10, 0x10, 0x12),
+            dock_header_bg: Color32::from_rgb(0x2B, 0x2B, 0x2E),
+            grey5: Color32::from_rgb(0x36, 0x36, 0x3B),
+            subtle_border: Color32::from_rgb(0x3E, 0x3E, 0x44),
+            input_bg: Color32::from_rgb(0x31, 0x31, 0x36),
+            button_hover: Color32::from_rgb(0x40, 0x40, 0x47),
+            input_border: Color32::from_rgb(0x63, 0x58, 0x70),
+            primary: Color32::from_rgb(0x9B, 0x59, 0xB6),
+            primary_light: Color32::from_rgb(0xB3, 0x70, 0xCF),
+            primary_lighter: Color32::from_rgb(0xCE, 0x96, 0xE6),
+            text: Color32::from_rgb(0xF6, 0xF6, 0xF8),
+            text_muted: Color32::from_rgb(0x9A, 0x9A, 0xA4),
+            text_on_primary: TEXT,
+            green: Color32::from_rgb(0x2E, 0xCC, 0x71),
+            green_bg: Color32::from_rgb(0x14, 0x5A, 0x32),
+            yellow: Color32::from_rgb(0xF1, 0xC4, 0x0F),
+            yellow_bg: Color32::from_rgb(0x6E, 0x58, 0x08),
+            red: Color32::from_rgb(0xE8, 0x43, 0x69),
+            red_bg: Color32::from_rgb(0x78, 0x18, 0x30),
+            teal: Color32::from_rgb(0x1A, 0xBC, 0x9C),
+            purple: Color32::from_rgb(0x9B, 0x59, 0xB6),
+            select_red: SELECT_RED,
+            hover_blue: HOVER_BLUE,
+            crop_green: CROP_GREEN,
+            snap_cyan: SNAP_CYAN,
+            icon_inactive: Color32::from_rgb(0x7A, 0x7A, 0x86),
+        }
+    }
+
+    /// High-contrast OBS Dark palette (`#181A1F` window, `#22252C` base, `#3A7BD5` accent).
+    #[must_use]
+    pub const fn dark() -> Self {
+        Self {
+            is_dark: true,
+            bg_window: Color32::from_rgb(0x18, 0x1A, 0x1F),
+            bg_base: Color32::from_rgb(0x22, 0x25, 0x2C),
+            bg_preview: Color32::from_rgb(0x0E, 0x10, 0x14),
+            dock_header_bg: Color32::from_rgb(0x28, 0x2C, 0x34),
+            grey5: Color32::from_rgb(0x32, 0x37, 0x42),
+            subtle_border: Color32::from_rgb(0x39, 0x3F, 0x4D),
+            input_bg: Color32::from_rgb(0x31, 0x36, 0x42),
+            button_hover: Color32::from_rgb(0x3F, 0x46, 0x56),
+            input_border: Color32::from_rgb(0x5A, 0x64, 0x78),
+            primary: Color32::from_rgb(0x3A, 0x7B, 0xD5),
+            primary_light: Color32::from_rgb(0x54, 0x92, 0xE6),
+            primary_lighter: Color32::from_rgb(0x7C, 0xB0, 0xF2),
+            text: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            text_muted: Color32::from_rgb(0x98, 0xA0, 0xB0),
+            text_on_primary: TEXT,
+            green: GREEN,
+            green_bg: GREEN_BG,
+            yellow: YELLOW,
+            yellow_bg: YELLOW_BG,
+            red: RED,
+            red_bg: RED_BG,
+            teal: TEAL,
+            purple: PURPLE,
+            select_red: SELECT_RED,
+            hover_blue: HOVER_BLUE,
+            crop_green: CROP_GREEN,
+            snap_cyan: SNAP_CYAN,
+            icon_inactive: Color32::from_rgb(0x74, 0x7D, 0x8F),
+        }
+    }
+
+    /// System theme palette adapting to an explicit OS light/dark preference.
+    #[must_use]
+    pub const fn system_for_dark_mode(dark_mode: bool) -> Self {
+        if dark_mode {
+            Self {
+                is_dark: true,
+                bg_window: Color32::from_rgb(0x1E, 0x20, 0x24),
+                bg_base: Color32::from_rgb(0x29, 0x2C, 0x32),
+                bg_preview: Color32::from_rgb(0x14, 0x16, 0x19),
+                dock_header_bg: Color32::from_rgb(0x30, 0x34, 0x3B),
+                grey5: Color32::from_rgb(0x3B, 0x40, 0x48),
+                subtle_border: Color32::from_rgb(0x43, 0x49, 0x52),
+                input_bg: Color32::from_rgb(0x38, 0x3D, 0x46),
+                button_hover: Color32::from_rgb(0x45, 0x4B, 0x56),
+                input_border: Color32::from_rgb(0x60, 0x68, 0x76),
+                primary: Color32::from_rgb(0x00, 0x78, 0xD4),
+                primary_light: Color32::from_rgb(0x26, 0x91, 0xE6),
+                primary_lighter: Color32::from_rgb(0x60, 0xB5, 0xF5),
+                text: Color32::from_rgb(0xF3, 0xF4, 0xF6),
+                text_muted: Color32::from_rgb(0x9C, 0xA3, 0xAF),
+                text_on_primary: TEXT,
+                green: GREEN,
+                green_bg: GREEN_BG,
+                yellow: YELLOW,
+                yellow_bg: YELLOW_BG,
+                red: RED,
+                red_bg: RED_BG,
+                teal: TEAL,
+                purple: PURPLE,
+                select_red: SELECT_RED,
+                hover_blue: HOVER_BLUE,
+                crop_green: CROP_GREEN,
+                snap_cyan: SNAP_CYAN,
+                icon_inactive: Color32::from_rgb(0x7B, 0x82, 0x8F),
+            }
+        } else {
+            Self {
+                is_dark: false,
+                bg_window: Color32::from_rgb(0xEC, 0xEE, 0xF2),
+                bg_base: Color32::from_rgb(0xF8, 0xF9, 0xFB),
+                bg_preview: Color32::from_rgb(0xD8, 0xDC, 0xE3),
+                dock_header_bg: Color32::from_rgb(0xEF, 0xF1, 0xF5),
+                grey5: Color32::from_rgb(0xD0, 0xD5, 0xDD),
+                subtle_border: Color32::from_rgb(0xC9, 0xCF, 0xD9),
+                input_bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                button_hover: Color32::from_rgb(0xE6, 0xEA, 0xF0),
+                input_border: Color32::from_rgb(0x98, 0xA2, 0xB3),
+                primary: Color32::from_rgb(0x00, 0x67, 0xC0),
+                primary_light: Color32::from_rgb(0x19, 0x7A, 0xCF),
+                primary_lighter: Color32::from_rgb(0x00, 0x52, 0x9B),
+                text: Color32::from_rgb(0x18, 0x1C, 0x24),
+                text_muted: Color32::from_rgb(0x52, 0x5B, 0x6B),
+                text_on_primary: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+                green: Color32::from_rgb(0x16, 0xA3, 0x4A),
+                green_bg: Color32::from_rgb(0xBB, 0xF7, 0xD0),
+                yellow: Color32::from_rgb(0xCA, 0x8A, 0x04),
+                yellow_bg: Color32::from_rgb(0xFE, 0xF0, 0x8A),
+                red: Color32::from_rgb(0xDC, 0x26, 0x26),
+                red_bg: Color32::from_rgb(0xFE, 0xCA, 0xCA),
+                teal: Color32::from_rgb(0x02, 0x84, 0xC7),
+                purple: Color32::from_rgb(0x7C, 0x3A, 0xED),
+                select_red: SELECT_RED,
+                hover_blue: HOVER_BLUE,
+                crop_green: CROP_GREEN,
+                snap_cyan: SNAP_CYAN,
+                icon_inactive: Color32::from_rgb(0x6D, 0x75, 0x85),
+            }
+        }
+    }
+
+    /// System theme palette honoring the host OS's current dark/light preference.
+    #[must_use]
+    pub fn system() -> Self {
+        Self::system_for_dark_mode(detect_os_dark_mode())
+    }
+
+    /// Resolves an OBS Studio 32 `(theme, style)` pair into its corresponding [`ThemePalette`].
+    ///
+    /// Supports both human-readable OBS names (`"Yami"`, `"Grey"`, `"Light"`, `"Classic"`,
+    /// `"Rachni"`, `"Acri"`, `"Dark"`, `"System"`) and reverse-DNS OBS 32 theme identifiers
+    /// (`"com.obsproject.Yami"`, `"com.obsproject.Yami.Grey"`, `"com.obsproject.Yami.Light"`,
+    /// `"com.obsproject.Yami.Classic"`, `"com.obsproject.Yami.Rachni"`, `"com.obsproject.Acri"`).
+    #[must_use]
+    pub fn for_obs_theme(theme: &str, style: &str) -> Self {
+        // Explicit non-default style/variant takes priority (e.g. Theme="Yami", Style="Light").
+        if let Some(from_style) = resolve_named_palette(style, false) {
+            return from_style;
+        }
+        // Otherwise resolve from the primary theme identifier.
+        if let Some(from_theme) = resolve_named_palette(theme, true) {
+            return from_theme;
+        }
+        Self::yami_default()
+    }
+}
+
+/// Normalizes an OBS theme or style token into a concrete [`ThemePalette`].
+///
+/// When `allow_default_yami` is `false`, `"default"` / `"yami"` / `""` return `None` so callers
+/// fall through to the primary theme selector.
+fn resolve_named_palette(raw: &str, allow_default_yami: bool) -> Option<ThemePalette> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let normalized = trimmed
+        .strip_prefix("com.obsproject.")
+        .unwrap_or(trimmed.as_str());
+
+    match normalized {
+        "yami.grey" | "yami - grey" | "yami_grey" | "grey" | "gray" => {
+            Some(ThemePalette::yami_grey())
+        }
+        "yami.light" | "yami - light" | "yami_light" | "light" => Some(ThemePalette::yami_light()),
+        "yami.classic" | "yami - classic" | "yami_classic" | "classic" => {
+            Some(ThemePalette::yami_classic())
+        }
+        "yami.rachni" | "yami - rachni" | "yami_rachni" | "rachni" => {
+            Some(ThemePalette::yami_rachni())
+        }
+        "acri" => Some(ThemePalette::acri()),
+        "dark" => Some(ThemePalette::dark()),
+        "system" => Some(ThemePalette::system()),
+        "yami" | "default" | "yami.default" | "yami - default" => {
+            allow_default_yami.then(ThemePalette::yami_default)
+        }
+        _ => None,
+    }
+}
+
+/// Detects whether the host OS currently prefers dark mode (`true` by default on headless or
+/// unsupported platforms).
+fn detect_os_dark_mode() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+
+        const HKEY_CURRENT_USER: isize = -2147483647_i32 as isize; // 0x8000_0001
+        const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn RegGetValueW(
+                hkey: isize,
+                lp_sub_key: *const u16,
+                lp_value: *const u16,
+                dw_flags: u32,
+                pdw_type: *mut u32,
+                pv_data: *mut c_void,
+                pcb_data: *mut u32,
+            ) -> i32;
+        }
+
+        let subkey: Vec<u16> =
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+                .encode_utf16()
+                .collect();
+        let value: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+        let mut data: u32 = 0;
+        let mut data_size: u32 = std::mem::size_of::<u32>() as u32;
+        // SAFETY: Valid null-terminated UTF-16 registry path/name and stack `u32` buffer.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                (&mut data as *mut u32).cast::<c_void>(),
+                &mut data_size,
+            )
+        };
+        if status == 0 {
+            return data == 0;
+        }
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+/// Returns the currently active [`ThemePalette`] stored on `ctx`, falling back to
+/// [`ThemePalette::yami_default`] if no theme has been applied yet.
+#[must_use]
+pub fn active_palette(ctx: &egui::Context) -> ThemePalette {
+    ctx.data(|d| d.get_temp::<ThemePalette>(Id::unique(ACTIVE_PALETTE_KEY)))
+        .unwrap_or_else(ThemePalette::yami_default)
+}
+
+/// Stores or clears a transient live-preview [`UiConfig`] override while the Settings dialog
+/// is open so Appearance edits preview immediately and revert cleanly on Cancel.
+pub fn set_preview_theme_override(ctx: &egui::Context, override_cfg: Option<UiConfig>) {
+    ctx.data_mut(|d| match override_cfg {
+        Some(cfg) => {
+            d.insert_temp(Id::unique(PREVIEW_THEME_OVERRIDE_KEY), cfg);
+        }
+        None => {
+            let _ = d.remove_temp::<UiConfig>(Id::unique(PREVIEW_THEME_OVERRIDE_KEY));
+        }
+    });
+}
+
+/// Returns the active live-preview [`UiConfig`] override set by the Settings dialog, if any.
+#[must_use]
+pub fn preview_theme_override(ctx: &egui::Context) -> Option<UiConfig> {
+    ctx.data(|d| d.get_temp::<UiConfig>(Id::unique(PREVIEW_THEME_OVERRIDE_KEY)))
+}
+
+/// Stores or clears a transient live-preview [`AccessibilityConfig`] override while the Settings
+/// dialog is open so color-preset and picker changes preview immediately on the canvas and mixer.
+pub fn set_preview_accessibility_override(
+    ctx: &egui::Context,
+    override_acc: Option<AccessibilityConfig>,
+) {
+    ctx.data_mut(|d| match override_acc {
+        Some(acc) => {
+            d.insert_temp(Id::unique(PREVIEW_ACCESSIBILITY_OVERRIDE_KEY), acc);
+        }
+        None => {
+            let _ = d.remove_temp::<AccessibilityConfig>(Id::unique(
+                PREVIEW_ACCESSIBILITY_OVERRIDE_KEY,
+            ));
+        }
+    });
+}
+
+/// Returns the active live-preview [`AccessibilityConfig`] override set by the Settings dialog,
+/// if any.
+#[must_use]
+pub fn preview_accessibility_override(ctx: &egui::Context) -> Option<AccessibilityConfig> {
+    ctx.data(|d| {
+        d.get_temp::<AccessibilityConfig>(Id::unique(PREVIEW_ACCESSIBILITY_OVERRIDE_KEY))
+    })
+}
 
 /// Cached raw font bytes loaded once from the host operating system's font directory.
 struct NativeFontBytes {
@@ -243,27 +819,50 @@ pub fn install_native_fonts(ctx: &egui::Context) {
     }
 }
 
-/// Applies the OBS Studio Yami dark theme, native OS fonts, spacing, and scaled typography to `ctx`.
+/// Applies the full OBS Studio 32 appearance configuration (theme family, style variant,
+/// spacing density, and font scale) live to `ctx` and caches the resolved [`ThemePalette`]
+/// in `ctx` temp memory for [`active_palette`] consumers.
 ///
-/// Non-finite `font_scale` values fall back to `1.0`, and finite values are clamped
-/// to `[0.5, 2.5]`.
-pub fn apply_yami_theme(ctx: &egui::Context, font_scale: f32) {
+/// Non-finite `font_scale` values fall back to `1.0`, and finite values are clamped to
+/// `[0.5, 2.5]`.
+pub fn apply_obs_theme(ctx: &egui::Context, appearance: &UiConfig) {
     install_native_fonts(ctx);
 
-    let scale = if font_scale.is_finite() {
-        font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE)
+    let scale = if appearance.font_scale.is_finite() {
+        appearance.font_scale.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE)
     } else {
         1.0
     };
 
-    ctx.set_theme(egui::Theme::Dark);
+    let palette = ThemePalette::for_obs_theme(&appearance.theme, &appearance.theme_variant);
+    ctx.data_mut(|d| d.insert_temp(Id::unique(ACTIVE_PALETTE_KEY), palette));
+
+    ctx.set_theme(if palette.is_dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
     ctx.all_styles_mut(|style| {
-        configure_yami_style(style, scale);
+        configure_obs_style(style, &palette, appearance.density, scale);
     });
 }
 
-/// Populates an [`egui::Style`] with OBS Studio 28+ Yami dark visuals, spacing, and scaled fonts.
-fn configure_yami_style(style: &mut Style, scale: f32) {
+/// Applies the OBS Studio Yami dark theme, native OS fonts, spacing, and scaled typography to `ctx`.
+///
+/// Delegates to [`apply_obs_theme`] with default Yami Dark appearance settings and the requested
+/// `font_scale`. Non-finite `font_scale` values fall back to `1.0`, and finite values are clamped
+/// to `[0.5, 2.5]`.
+pub fn apply_yami_theme(ctx: &egui::Context, font_scale: f32) {
+    let cfg = UiConfig {
+        font_scale,
+        ..UiConfig::default()
+    };
+    apply_obs_theme(ctx, &cfg);
+}
+
+/// Populates an [`egui::Style`] with the resolved [`ThemePalette`], [`UiDensity`] spacing metrics,
+/// and font-scaled typography.
+fn configure_obs_style(style: &mut Style, palette: &ThemePalette, density: UiDensity, scale: f32) {
     style
         .text_styles
         .insert(TextStyle::Small, FontId::new(11.0 * scale, FontFamily::Proportional));
@@ -282,75 +881,103 @@ fn configure_yami_style(style: &mut Style, scale: f32) {
         FontId::new(16.0 * scale, FontFamily::Proportional),
     );
 
-    style.spacing.item_spacing = egui::vec2(6.0, 4.0);
-    style.spacing.button_padding = egui::vec2(8.0, 4.0);
-    style.spacing.window_margin = Margin::same(8);
-    style.spacing.indent = 14.0;
-    style.spacing.interact_size = egui::vec2(36.0, 22.0);
+    match density {
+        UiDensity::Classic => {
+            style.spacing.item_spacing = egui::vec2(5.0, 3.0);
+            style.spacing.button_padding = egui::vec2(6.0, 2.5);
+            style.spacing.window_margin = Margin::same(6);
+            style.spacing.indent = 12.0;
+            style.spacing.interact_size = egui::vec2(32.0, 20.0);
+        }
+        UiDensity::Compact => {
+            style.spacing.item_spacing = egui::vec2(4.0, 2.5);
+            style.spacing.button_padding = egui::vec2(5.5, 2.0);
+            style.spacing.window_margin = Margin::same(5);
+            style.spacing.indent = 11.0;
+            style.spacing.interact_size = egui::vec2(30.0, 19.0);
+        }
+        UiDensity::Normal => {
+            style.spacing.item_spacing = egui::vec2(6.0, 4.0);
+            style.spacing.button_padding = egui::vec2(8.0, 4.0);
+            style.spacing.window_margin = Margin::same(8);
+            style.spacing.indent = 14.0;
+            style.spacing.interact_size = egui::vec2(36.0, 22.0);
+        }
+        UiDensity::Comfortable => {
+            style.spacing.item_spacing = egui::vec2(9.0, 6.0);
+            style.spacing.button_padding = egui::vec2(11.0, 6.0);
+            style.spacing.window_margin = Margin::same(11);
+            style.spacing.indent = 18.0;
+            style.spacing.interact_size = egui::vec2(42.0, 26.0);
+        }
+    }
     style.spacing.slider_width = 140.0;
     style.spacing.combo_width = 140.0;
 
-    let mut visuals = Visuals::dark();
+    let mut visuals = if palette.is_dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
     let radius = CornerRadius::same(4);
 
-    visuals.dark_mode = true;
+    visuals.dark_mode = palette.is_dark;
     visuals.override_text_color = None;
-    visuals.panel_fill = BG_WINDOW;
-    visuals.window_fill = BG_BASE;
-    visuals.window_stroke = Stroke::new(1.0, GREY5);
+    visuals.panel_fill = palette.bg_window;
+    visuals.window_fill = palette.bg_base;
+    visuals.window_stroke = Stroke::new(1.0, palette.grey5);
     visuals.window_corner_radius = CornerRadius::same(6);
     visuals.menu_corner_radius = radius;
-    visuals.extreme_bg_color = BG_PREVIEW;
-    visuals.faint_bg_color = GREY5;
-    visuals.hyperlink_color = PRIMARY_LIGHTER;
-    visuals.warn_fg_color = YELLOW;
-    visuals.error_fg_color = RED;
-    visuals.selection.bg_fill = PRIMARY;
-    visuals.selection.stroke = Stroke::new(1.0, PRIMARY_LIGHTER);
+    visuals.extreme_bg_color = palette.bg_preview;
+    visuals.faint_bg_color = palette.grey5;
+    visuals.hyperlink_color = palette.primary_lighter;
+    visuals.warn_fg_color = palette.yellow;
+    visuals.error_fg_color = palette.red;
+    visuals.selection.bg_fill = palette.primary;
+    visuals.selection.stroke = Stroke::new(1.0, palette.primary_lighter);
     visuals.slider_trailing_fill = true;
 
-    visuals.widgets.noninteractive.bg_fill = BG_BASE;
-    visuals.widgets.noninteractive.weak_bg_fill = BG_BASE;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, GREY5);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.noninteractive.bg_fill = palette.bg_base;
+    visuals.widgets.noninteractive.weak_bg_fill = palette.bg_base;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.grey5);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text);
     visuals.widgets.noninteractive.corner_radius = radius;
     visuals.widgets.noninteractive.expansion = 0.0;
 
-    // OBS 28+ Yami uses clean flat `#3C404D` buttons with a subtle `#383C4A` border and 4px radius.
-    visuals.widgets.inactive.bg_fill = INPUT_BG;
-    visuals.widgets.inactive.weak_bg_fill = INPUT_BG;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, SUBTLE_BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.inactive.bg_fill = palette.input_bg;
+    visuals.widgets.inactive.weak_bg_fill = palette.input_bg;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.subtle_border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text);
     visuals.widgets.inactive.corner_radius = radius;
     visuals.widgets.inactive.expansion = 0.0;
 
-    visuals.widgets.hovered.bg_fill = BUTTON_HOVER;
-    visuals.widgets.hovered.weak_bg_fill = BUTTON_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, INPUT_BORDER);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.hovered.bg_fill = palette.button_hover;
+    visuals.widgets.hovered.weak_bg_fill = palette.button_hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.input_border);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.text);
     visuals.widgets.hovered.corner_radius = radius;
     visuals.widgets.hovered.expansion = 0.0;
 
-    visuals.widgets.active.bg_fill = PRIMARY;
-    visuals.widgets.active.weak_bg_fill = PRIMARY;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, PRIMARY_LIGHTER);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.active.bg_fill = palette.primary;
+    visuals.widgets.active.weak_bg_fill = palette.primary;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.primary_lighter);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, palette.text_on_primary);
     visuals.widgets.active.corner_radius = radius;
     visuals.widgets.active.expansion = 0.0;
 
-    visuals.widgets.open.bg_fill = GREY5;
-    visuals.widgets.open.weak_bg_fill = GREY5;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0, PRIMARY_LIGHT);
-    visuals.widgets.open.fg_stroke = Stroke::new(1.0, TEXT);
+    visuals.widgets.open.bg_fill = palette.grey5;
+    visuals.widgets.open.weak_bg_fill = palette.grey5;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, palette.primary_light);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, palette.text);
     visuals.widgets.open.corner_radius = radius;
     visuals.widgets.open.expansion = 0.0;
 
     style.visuals = visuals;
 }
 
-/// Builds an [`egui_dock::Style`] styled with the OBS Studio Yami dark palette.
+/// Builds an [`egui_dock::Style`] styled with an arbitrary [`ThemePalette`].
 #[must_use]
-pub fn yami_dock_style(style: &Style) -> egui_dock::Style {
+pub fn dock_style_for_palette(style: &Style, palette: &ThemePalette) -> egui_dock::Style {
     let mut dock = egui_dock::Style::from_egui(style);
 
     let top_rounding = CornerRadius {
@@ -366,66 +993,76 @@ pub fn yami_dock_style(style: &Style) -> egui_dock::Style {
         se: 6,
     };
 
-    dock.main_surface_border_stroke = Stroke::new(1.0, GREY5);
+    dock.main_surface_border_stroke = Stroke::new(1.0, palette.grey5);
     dock.main_surface_border_rounding = CornerRadius::same(6);
 
     dock.separator.width = 4.0;
     dock.separator.extra_interact_width = 4.0;
-    dock.separator.color_idle = BG_WINDOW;
-    dock.separator.color_hovered = PRIMARY_LIGHT;
-    dock.separator.color_dragged = PRIMARY_LIGHTER;
+    dock.separator.color_idle = palette.bg_window;
+    dock.separator.color_hovered = palette.primary_light;
+    dock.separator.color_dragged = palette.primary_lighter;
 
-    dock.tab_bar.bg_fill = GREY5;
+    dock.tab_bar.bg_fill = palette.grey5;
     dock.tab_bar.height = 26.0;
     dock.tab_bar.inner_margin = Margin::ZERO;
-    dock.tab_bar.hline_color = BG_WINDOW;
+    dock.tab_bar.hline_color = palette.bg_window;
     dock.tab_bar.corner_radius = top_rounding;
 
     dock.tab.hline_below_active_tab_name = true;
     dock.tab.spacing = 2.0;
 
-    dock.tab.active.bg_fill = BG_BASE;
-    dock.tab.active.outline_color = GREY5;
-    dock.tab.active.text_color = TEXT;
+    dock.tab.active.bg_fill = palette.bg_base;
+    dock.tab.active.outline_color = palette.grey5;
+    dock.tab.active.text_color = palette.text;
     dock.tab.active.corner_radius = top_rounding;
 
-    dock.tab.focused.bg_fill = BG_BASE;
-    dock.tab.focused.outline_color = PRIMARY_LIGHT;
-    dock.tab.focused.text_color = TEXT;
+    dock.tab.focused.bg_fill = palette.bg_base;
+    dock.tab.focused.outline_color = palette.primary_light;
+    dock.tab.focused.text_color = palette.text;
     dock.tab.focused.corner_radius = top_rounding;
 
-    dock.tab.inactive.bg_fill = GREY5;
-    dock.tab.inactive.outline_color = BG_WINDOW;
-    dock.tab.inactive.text_color = TEXT_MUTED;
+    dock.tab.inactive.bg_fill = palette.grey5;
+    dock.tab.inactive.outline_color = palette.bg_window;
+    dock.tab.inactive.text_color = palette.text_muted;
     dock.tab.inactive.corner_radius = top_rounding;
 
-    dock.tab.hovered.bg_fill = INPUT_BG;
-    dock.tab.hovered.outline_color = INPUT_BORDER;
-    dock.tab.hovered.text_color = TEXT;
+    dock.tab.hovered.bg_fill = palette.input_bg;
+    dock.tab.hovered.outline_color = palette.input_border;
+    dock.tab.hovered.text_color = palette.text;
     dock.tab.hovered.corner_radius = top_rounding;
 
     dock.tab.active_with_kb_focus = dock.tab.focused.clone();
     dock.tab.focused_with_kb_focus = dock.tab.focused.clone();
     dock.tab.inactive_with_kb_focus = dock.tab.hovered.clone();
 
-    dock.tab.tab_body.bg_fill = BG_BASE;
-    dock.tab.tab_body.stroke = Stroke::new(1.0, GREY5);
+    dock.tab.tab_body.bg_fill = palette.bg_base;
+    dock.tab.tab_body.stroke = Stroke::new(1.0, palette.grey5);
     dock.tab.tab_body.inner_margin = Margin::same(6);
     dock.tab.tab_body.corner_radius = bottom_rounding;
 
-    dock.buttons.close_tab_color = TEXT_MUTED;
-    dock.buttons.close_tab_active_color = TEXT;
-    dock.buttons.close_tab_bg_fill = BUTTON_HOVER;
-    dock.buttons.add_tab_color = TEXT_MUTED;
-    dock.buttons.add_tab_active_color = TEXT;
-    dock.buttons.add_tab_bg_fill = BUTTON_HOVER;
+    dock.buttons.close_tab_color = palette.text_muted;
+    dock.buttons.close_tab_active_color = palette.text;
+    dock.buttons.close_tab_bg_fill = palette.button_hover;
+    dock.buttons.add_tab_color = palette.text_muted;
+    dock.buttons.add_tab_active_color = palette.text;
+    dock.buttons.add_tab_bg_fill = palette.button_hover;
 
-    dock.overlay.selection_color =
-        Color32::from_rgba_unmultiplied(PRIMARY.r(), PRIMARY.g(), PRIMARY.b(), 110);
-    dock.overlay.button_color = TEXT;
-    dock.overlay.button_border_stroke = Stroke::new(1.0, PRIMARY_LIGHT);
+    dock.overlay.selection_color = Color32::from_rgba_unmultiplied(
+        palette.primary.r(),
+        palette.primary.g(),
+        palette.primary.b(),
+        110,
+    );
+    dock.overlay.button_color = palette.text_on_primary;
+    dock.overlay.button_border_stroke = Stroke::new(1.0, palette.primary_light);
 
     dock
+}
+
+/// Builds an [`egui_dock::Style`] styled with the OBS Studio Yami dark palette.
+#[must_use]
+pub fn yami_dock_style(style: &Style) -> egui_dock::Style {
+    dock_style_for_palette(style, &ThemePalette::yami_default())
 }
 
 #[cfg(test)]
@@ -459,6 +1096,187 @@ mod tests {
         assert_eq!(HOVER_BLUE, Color32::from_rgb(0x00, 0x7F, 0xFF));
         assert_eq!(CROP_GREEN, Color32::from_rgb(0x00, 0xFF, 0x00));
         assert_eq!(SNAP_CYAN, Color32::from_rgb(0x00, 0xFF, 0xFF));
+    }
+
+    #[test]
+    fn obs_themes_produce_distinct_palettes_and_support_reverse_dns_ids() {
+        let yami = ThemePalette::for_obs_theme("Yami", "Default");
+        let grey = ThemePalette::for_obs_theme("Yami", "Grey");
+        let light = ThemePalette::for_obs_theme("Yami", "Light");
+        let classic = ThemePalette::for_obs_theme("Yami", "Classic");
+        let rachni = ThemePalette::for_obs_theme("Yami", "Rachni");
+        let acri = ThemePalette::for_obs_theme("Acri", "Default");
+        let dark = ThemePalette::for_obs_theme("Dark", "Default");
+        let sys_dark = ThemePalette::system_for_dark_mode(true);
+        let sys_light = ThemePalette::system_for_dark_mode(false);
+
+        // Reverse-DNS OBS 32 identifiers map identically to display names.
+        assert_eq!(
+            ThemePalette::for_obs_theme("com.obsproject.Yami", ""),
+            yami
+        );
+        assert_eq!(
+            ThemePalette::for_obs_theme("com.obsproject.Yami", "com.obsproject.Yami.Grey"),
+            grey
+        );
+        assert_eq!(
+            ThemePalette::for_obs_theme("com.obsproject.Yami", "com.obsproject.Yami.Light"),
+            light
+        );
+        assert_eq!(
+            ThemePalette::for_obs_theme("com.obsproject.Yami", "com.obsproject.Yami.Classic"),
+            classic
+        );
+        assert_eq!(
+            ThemePalette::for_obs_theme("com.obsproject.Yami", "com.obsproject.Yami.Rachni"),
+            rachni
+        );
+        assert_eq!(
+            ThemePalette::for_obs_theme("com.obsproject.Acri", "Default"),
+            acri
+        );
+        assert_eq!(ThemePalette::for_obs_theme("Light", "Default"), light);
+        assert_eq!(ThemePalette::for_obs_theme("Grey", "Default"), grey);
+
+        // Dark vs Light mode flags.
+        assert!(yami.is_dark);
+        assert!(grey.is_dark);
+        assert!(!light.is_dark);
+        assert!(classic.is_dark);
+        assert!(rachni.is_dark);
+        assert!(acri.is_dark);
+        assert!(dark.is_dark);
+        assert!(sys_dark.is_dark);
+        assert!(!sys_light.is_dark);
+
+        // Exact key colors match the OBS 32 palette specification.
+        assert_eq!(yami.bg_window, Color32::from_rgb(0x1D, 0x1F, 0x26));
+        assert_eq!(grey.bg_window, Color32::from_rgb(0x24, 0x24, 0x24));
+        assert_eq!(light.bg_window, Color32::from_rgb(0xE5, 0xE7, 0xEB));
+        assert_eq!(light.bg_base, Color32::from_rgb(0xF3, 0xF4, 0xF6));
+        assert_eq!(light.input_bg, Color32::from_rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(light.text, Color32::from_rgb(0x11, 0x18, 0x27));
+        assert_eq!(classic.bg_window, Color32::from_rgb(0x1F, 0x1E, 0x1F));
+        assert_eq!(rachni.bg_window, Color32::from_rgb(0x23, 0x26, 0x29));
+        assert_eq!(rachni.primary, Color32::from_rgb(0x3D, 0xAE, 0xE9));
+        assert_eq!(acri.bg_window, Color32::from_rgb(0x18, 0x18, 0x19));
+        assert_eq!(acri.primary, Color32::from_rgb(0x9B, 0x59, 0xB6));
+        assert_eq!(dark.bg_window, Color32::from_rgb(0x18, 0x1A, 0x1F));
+
+        // All 9 resolved palettes are pairwise visually distinct.
+        let all = [
+            yami, grey, light, classic, rachni, acri, dark, sys_dark, sys_light,
+        ];
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert_ne!(
+                    (all[i].bg_window, all[i].bg_base, all[i].primary),
+                    (all[j].bg_window, all[j].bg_base, all[j].primary),
+                    "palettes {i} and {j} should be visually distinct"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn apply_obs_theme_roundtrips_active_palette_and_switches_light_dark_visuals() {
+        let ctx = egui::Context::default();
+        // Before applying, active_palette safely falls back to Yami Default.
+        assert_eq!(active_palette(&ctx), ThemePalette::yami_default());
+
+        // Apply Yami Light -> light visuals & light palette stored in ctx.
+        let light_cfg = UiConfig {
+            theme: "Yami".to_owned(),
+            theme_variant: "Light".to_owned(),
+            density: UiDensity::Comfortable,
+            font_scale: 1.25,
+            ..UiConfig::default()
+        };
+        apply_obs_theme(&ctx, &light_cfg);
+
+        let pal = active_palette(&ctx);
+        assert_eq!(pal, ThemePalette::yami_light());
+        assert!(!pal.is_dark);
+
+        let style = ctx.global_style();
+        assert!(!style.visuals.dark_mode);
+        assert_eq!(style.visuals.panel_fill, pal.bg_window);
+        assert_eq!(style.visuals.window_fill, pal.bg_base);
+        assert_eq!(style.visuals.widgets.inactive.bg_fill, pal.input_bg);
+        assert_eq!(style.visuals.widgets.noninteractive.fg_stroke.color, pal.text);
+        assert!((style.text_styles[&TextStyle::Body].size - 13.0 * 1.25).abs() < 1e-4);
+
+        // Switch live to Acri -> dark visuals & Acri palette stored in ctx.
+        let acri_cfg = UiConfig {
+            theme: "Acri".to_owned(),
+            theme_variant: "Default".to_owned(),
+            density: UiDensity::Compact,
+            font_scale: 1.0,
+            ..UiConfig::default()
+        };
+        apply_obs_theme(&ctx, &acri_cfg);
+        assert_eq!(active_palette(&ctx), ThemePalette::acri());
+        assert!(ctx.global_style().visuals.dark_mode);
+        assert_eq!(ctx.global_style().visuals.panel_fill, ThemePalette::acri().bg_window);
+        assert_eq!(ctx.global_style().visuals.selection.bg_fill, ThemePalette::acri().primary);
+    }
+
+    #[test]
+    fn density_presets_scale_spacing_and_margins_monotonically() {
+        let ctx = egui::Context::default();
+
+        let apply_density = |density: UiDensity| {
+            apply_obs_theme(
+                &ctx,
+                &UiConfig {
+                    density,
+                    ..UiConfig::default()
+                },
+            );
+            ctx.global_style().spacing.clone()
+        };
+
+        let compact = apply_density(UiDensity::Compact);
+        let classic = apply_density(UiDensity::Classic);
+        let normal = apply_density(UiDensity::Normal);
+        let comfortable = apply_density(UiDensity::Comfortable);
+
+        assert!(compact.item_spacing.x < normal.item_spacing.x);
+        assert!(compact.item_spacing.y < normal.item_spacing.y);
+        assert!(normal.item_spacing.x < comfortable.item_spacing.x);
+        assert!(normal.item_spacing.y < comfortable.item_spacing.y);
+
+        assert!(compact.button_padding.x < normal.button_padding.x);
+        assert!(normal.button_padding.x < comfortable.button_padding.x);
+
+        assert!(compact.window_margin.left < normal.window_margin.left);
+        assert!(normal.window_margin.left < comfortable.window_margin.left);
+
+        assert!(classic.item_spacing.y < normal.item_spacing.y);
+        assert!(classic.interact_size.y < normal.interact_size.y);
+        assert!(normal.interact_size.y < comfortable.interact_size.y);
+    }
+
+    #[test]
+    fn preview_override_slots_roundtrip_and_clear_cleanly() {
+        let ctx = egui::Context::default();
+        assert!(preview_theme_override(&ctx).is_none());
+        assert!(preview_accessibility_override(&ctx).is_none());
+
+        let cfg = UiConfig {
+            theme: "Acri".to_owned(),
+            ..UiConfig::default()
+        };
+        set_preview_theme_override(&ctx, Some(cfg.clone()));
+        assert_eq!(preview_theme_override(&ctx), Some(cfg));
+        set_preview_theme_override(&ctx, None);
+        assert!(preview_theme_override(&ctx).is_none());
+
+        let acc = AccessibilityConfig::color_blind_preset();
+        set_preview_accessibility_override(&ctx, Some(acc.clone()));
+        assert_eq!(preview_accessibility_override(&ctx), Some(acc));
+        set_preview_accessibility_override(&ctx, None);
+        assert!(preview_accessibility_override(&ctx).is_none());
     }
 
     #[test]

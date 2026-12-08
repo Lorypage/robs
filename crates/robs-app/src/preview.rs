@@ -33,9 +33,9 @@ use std::time::{Duration, Instant};
 use glam::{Mat4, Vec2, Vec3};
 use robs_capture::{CaptureKind, CaptureTarget};
 use robs_core::{
-    Aabb, AccessibilityConfig, BlendMethod, BlendMode, BoundsType, DeinterlaceMode, HandleKind,
-    OrderMove, ScaleType, SceneId, SceneItem, SceneItemId, SnapGuide, SourceCaps, SourceId,
-    SourceKind, StudioEngine, TBarReleaseOutcome, Transform2D, compute_snap,
+    Aabb, AccessibilityConfig, AccessibilityPreset, BlendMethod, BlendMode, BoundsType,
+    DeinterlaceMode, HandleKind, OrderMove, ScaleType, SceneId, SceneItem, SceneItemId, SnapGuide,
+    SourceCaps, SourceId, SourceKind, StudioEngine, TBarReleaseOutcome, Transform2D, compute_snap,
 };
 use robs_sources::SourceRegistry;
 
@@ -47,9 +47,11 @@ use crate::icons::{Icon, icon_for_source_type, inline_icon_button, paint_icon};
 use crate::runtime::StudioRuntime;
 use crate::state::{PreviewDrag, PreviewScaleMode, PreviewState, UiState};
 use crate::theme::{
-    BG_BASE, BG_WINDOW, BUTTON_HOVER, CROP_GREEN, GREY5, HOVER_BLUE, INPUT_BG, INPUT_BORDER,
-    PRIMARY, PRIMARY_LIGHT, PRIMARY_LIGHTER, SELECT_RED, SNAP_CYAN, TEXT, TEXT_MUTED,
+    CROP_GREEN, HOVER_BLUE, SELECT_RED, SNAP_CYAN, ThemePalette, active_palette,
+    preview_accessibility_override,
 };
+#[cfg(test)]
+use crate::theme::{BG_BASE, BG_WINDOW, GREY5};
 
 /// Minimum discrete preview zoom step (`8^(-32/32) = 0.125×`, i.e. 12.5%).
 pub const MIN_ZOOM_LEVEL: i32 = -32;
@@ -150,14 +152,16 @@ pub struct PreviewOverlayColors {
 
 /// Resolves preview selection, crop, and hover border colors from `accessibility`.
 ///
-/// When `accessibility.override_colors` is `true`, uses `select_red`, `select_green`, and
-/// `select_blue`; otherwise returns the standard OBS Studio Yami palette constants
-/// ([`SELECT_RED`], [`CROP_GREEN`], [`HOVER_BLUE`]).
+/// When `accessibility.override_colors` is `true` or `accessibility.preset != Default`, uses
+/// `select_red`, `select_green`, and `select_blue`; otherwise returns the standard OBS Studio
+/// palette constants ([`SELECT_RED`], [`CROP_GREEN`], [`HOVER_BLUE`]).
 #[must_use]
 pub const fn resolve_preview_overlay_colors(
     accessibility: &AccessibilityConfig,
 ) -> PreviewOverlayColors {
-    if accessibility.override_colors {
+    if accessibility.override_colors
+        || !matches!(accessibility.preset, AccessibilityPreset::Default)
+    {
         PreviewOverlayColors {
             select: egui::Color32::from_rgb(
                 accessibility.select_red[0],
@@ -487,8 +491,9 @@ fn render_disabled_preview_overlay(
         egui::Sense::hover(),
     );
 
+    let pal = active_palette(ui.ctx());
     let painter = ui.painter().with_clip_rect(viewport_rect);
-    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, BG_WINDOW);
+    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, pal.bg_window);
 
     let bg_resp = ui.interact(
         viewport_rect,
@@ -520,14 +525,16 @@ fn render_disabled_preview_overlay(
     center_ui.vertical_centered(|ui| {
         ui.label(
             egui::RichText::new("Preview is currently disabled")
-                .color(TEXT_MUTED)
+                .color(pal.text_muted)
                 .size(14.0),
         );
         ui.add_space(10.0);
         let enable_btn = egui::Button::new(
-            egui::RichText::new("Enable Preview").color(TEXT).strong(),
+            egui::RichText::new("Enable Preview")
+                .color(pal.text_on_primary)
+                .strong(),
         )
-        .fill(PRIMARY)
+        .fill(pal.primary)
         .min_size(egui::vec2(132.0, 28.0));
         if ui.add(enable_btn).clicked() {
             runtime.engine.write().global.ui.preview_enabled = true;
@@ -653,21 +660,22 @@ fn render_studio_mode_viewports(
 
 /// Renders a compact OBS Studio Mode viewport header strip (`Preview: ...` or `Program: ...`).
 fn render_pane_header(ui: &mut egui::Ui, title: &str, live_dot: bool, height: f32) {
+    let pal = active_palette(ui.ctx());
     let strip_w = ui.available_width().max(16.0);
     let strip_h = height.max(18.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(strip_w, strip_h), egui::Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, BG_BASE);
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, pal.bg_base);
         painter.hline(
             rect.min.x..=rect.max.x,
             rect.max.y - 0.5,
-            egui::Stroke::new(1.0, GREY5),
+            egui::Stroke::new(1.0, pal.grey5),
         );
         let mut x = rect.min.x + 8.0;
         let cy = rect.center().y;
         if live_dot {
-            painter.circle_filled(egui::pos2(x + 4.0, cy), 4.0, SELECT_RED);
+            painter.circle_filled(egui::pos2(x + 4.0, cy), 4.0, pal.red);
             x += 14.0;
         }
         painter.text(
@@ -675,7 +683,7 @@ fn render_pane_header(ui: &mut egui::Ui, title: &str, live_dot: bool, height: f3
             egui::Align2::LEFT_CENTER,
             title,
             egui::FontId::proportional(12.0),
-            TEXT,
+            pal.text,
         );
     }
 }
@@ -688,6 +696,7 @@ fn render_studio_transition_controls(
     ui_state: &mut UiState,
     horizontal_strip: bool,
 ) {
+    let pal = active_palette(ui.ctx());
     let tbar_mem_id = egui::Id::unique("robs_studio_tbar_value");
     let (active_progress, has_manual_tbar) = {
         let eng = runtime.engine.read();
@@ -706,17 +715,19 @@ fn render_studio_transition_controls(
     };
 
     egui::Frame::new()
-        .fill(BG_BASE)
-        .stroke(egui::Stroke::new(1.0, GREY5))
+        .fill(pal.bg_base)
+        .stroke(egui::Stroke::new(1.0, pal.grey5))
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(egui::Margin::same(6))
         .show(ui, |ui| {
             if horizontal_strip {
                 ui.horizontal_centered(|ui| {
                     let tr_btn = egui::Button::new(
-                        egui::RichText::new("Transition").color(TEXT).strong(),
+                        egui::RichText::new("Transition")
+                            .color(pal.text_on_primary)
+                            .strong(),
                     )
-                    .fill(PRIMARY);
+                    .fill(pal.primary);
                     if ui.add(tr_btn).clicked() {
                         trigger_transition_with_swap(runtime, ui_state.studio_swap_scenes);
                     }
@@ -736,16 +747,18 @@ fn render_studio_transition_controls(
                     }
 
                     ui.separator();
-                    ui.label(egui::RichText::new("T-Bar").color(TEXT_MUTED).size(11.0));
+                    ui.label(egui::RichText::new("T-Bar").color(pal.text_muted).size(11.0));
                     render_tbar_slider(ui, runtime, ui_state, &mut tbar_value, tbar_mem_id, false);
                 });
             } else {
                 ui.vertical_centered_justified(|ui| {
                     ui.add_space(4.0);
                     let tr_btn = egui::Button::new(
-                        egui::RichText::new("Transition").color(TEXT).strong(),
+                        egui::RichText::new("Transition")
+                            .color(pal.text_on_primary)
+                            .strong(),
                     )
-                    .fill(PRIMARY)
+                    .fill(pal.primary)
                     .min_size(egui::vec2(ui.available_width(), 28.0));
                     if ui.add(tr_btn).clicked() {
                         trigger_transition_with_swap(runtime, ui_state.studio_swap_scenes);
@@ -759,7 +772,7 @@ fn render_studio_transition_controls(
                         ui.separator();
                         ui.label(
                             egui::RichText::new("Quick Transitions")
-                                .color(TEXT_MUTED)
+                                .color(pal.text_muted)
                                 .size(11.0),
                         );
                         let quick_list = ui_state.quick_transitions.clone();
@@ -790,7 +803,7 @@ fn render_studio_transition_controls(
                     let pct = (display_progress * 100.0).round() as i32;
                     ui.label(
                         egui::RichText::new(format!("T-Bar ({pct}%)"))
-                            .color(TEXT_MUTED)
+                            .color(pal.text_muted)
                             .size(11.0),
                     );
                     render_tbar_slider(ui, runtime, ui_state, &mut tbar_value, tbar_mem_id, false);
@@ -934,8 +947,9 @@ fn render_readonly_program_canvas(
         egui::Vec2::ZERO,
     );
 
+    let pal = active_palette(ui.ctx());
     let painter = ui.painter().with_clip_rect(viewport_rect);
-    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, BG_WINDOW);
+    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, pal.bg_window);
     draw_canvas_surface(&painter, &eng, program_scene_id, &vp, tex_id);
 
     if eng.global.ui.show_safe_areas {
@@ -1105,12 +1119,17 @@ pub fn render_interactive_canvas(
     );
     ui_state.preview.last_canvas_rect = Some(vp.canvas_rect);
 
-    // Draw clean dark #1D1F26 surround, pure #000000 canvas surface, and all OBS overlays.
+    // Draw themed preview surround, pure #000000 canvas surface, and all OBS overlays.
+    let pal = active_palette(ui.ctx());
+    let acc_override = preview_accessibility_override(ui.ctx());
     let painter = ui.painter().with_clip_rect(viewport_rect);
-    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, BG_WINDOW);
+    painter.rect_filled(viewport_rect, egui::CornerRadius::ZERO, pal.bg_window);
     let overlay_colors = {
         let eng = runtime.engine.read();
-        let colors = resolve_preview_overlay_colors(&eng.global.accessibility);
+        let active_acc = acc_override
+            .as_ref()
+            .unwrap_or(&eng.global.accessibility);
+        let colors = resolve_preview_overlay_colors(active_acc);
         draw_canvas_surface(&painter, &eng, scene_id, &vp, tex_id);
 
         if eng.global.ui.show_safe_areas {
@@ -1118,7 +1137,16 @@ pub fn render_interactive_canvas(
         }
 
         if let Some(sid) = scene_id {
-            draw_item_overlays(&painter, &eng, &ui_state.preview, sid, &vp, canvas_size);
+            draw_item_overlays(
+                &painter,
+                &eng,
+                &ui_state.preview,
+                sid,
+                &vp,
+                canvas_size,
+                colors,
+                &pal,
+            );
         }
         colors
     };
@@ -2212,8 +2240,9 @@ fn render_mini_zoom_bar(
         )
     };
 
+    let pal = active_palette(ui.ctx());
     egui::Frame::new()
-        .fill(BG_WINDOW)
+        .fill(pal.bg_window)
         .inner_margin(egui::Margin::symmetric(8, 1))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -2224,7 +2253,9 @@ fn render_mini_zoom_bar(
 
             ui.horizontal_centered(|ui| {
                 let btn_size = egui::vec2(18.0, 18.0);
-                if inline_icon_button(ui, btn_size, Icon::Minus, TEXT_MUTED, "Zoom Out").clicked() {
+                if inline_icon_button(ui, btn_size, Icon::Minus, pal.text_muted, "Zoom Out")
+                    .clicked()
+                {
                     ui_state.preview.zoom_level =
                         (ui_state.preview.zoom_level - CONTEXT_MENU_ZOOM_STEP).max(MIN_ZOOM_LEVEL);
                 }
@@ -2238,7 +2269,7 @@ fn render_mini_zoom_bar(
                     .add(
                         egui::Label::new(
                             egui::RichText::new(format!("{pct}%"))
-                                .color(TEXT_MUTED)
+                                .color(pal.text_muted)
                                 .size(11.0),
                         )
                         .sense(egui::Sense::click()),
@@ -2249,7 +2280,9 @@ fn render_mini_zoom_bar(
                     ui_state.preview.pan_offset = egui::Vec2::ZERO;
                 }
 
-                if inline_icon_button(ui, btn_size, Icon::Plus, TEXT_MUTED, "Zoom In").clicked() {
+                if inline_icon_button(ui, btn_size, Icon::Plus, pal.text_muted, "Zoom In")
+                    .clicked()
+                {
                     ui_state.preview.zoom_level =
                         (ui_state.preview.zoom_level + CONTEXT_MENU_ZOOM_STEP).min(MAX_ZOOM_LEVEL);
                 }
@@ -2259,19 +2292,19 @@ fn render_mini_zoom_bar(
                 // Compact flat scaling-mode dropdown (no bulky resting border).
                 ui.scope(|ui| {
                     let visuals = ui.visuals_mut();
-                    visuals.widgets.inactive.bg_fill = BG_WINDOW;
-                    visuals.widgets.inactive.weak_bg_fill = BG_WINDOW;
+                    visuals.widgets.inactive.bg_fill = pal.bg_window;
+                    visuals.widgets.inactive.weak_bg_fill = pal.bg_window;
                     visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_MUTED);
-                    visuals.widgets.hovered.bg_fill = BUTTON_HOVER;
-                    visuals.widgets.hovered.weak_bg_fill = BUTTON_HOVER;
+                    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, pal.text_muted);
+                    visuals.widgets.hovered.bg_fill = pal.button_hover;
+                    visuals.widgets.hovered.weak_bg_fill = pal.button_hover;
                     visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-                    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, TEXT);
-                    visuals.widgets.active.bg_fill = INPUT_BG;
-                    visuals.widgets.active.weak_bg_fill = INPUT_BG;
+                    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, pal.text);
+                    visuals.widgets.active.bg_fill = pal.input_bg;
+                    visuals.widgets.active.weak_bg_fill = pal.input_bg;
                     visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
-                    visuals.widgets.open.bg_fill = INPUT_BG;
-                    visuals.widgets.open.weak_bg_fill = INPUT_BG;
+                    visuals.widgets.open.bg_fill = pal.input_bg;
+                    visuals.widgets.open.weak_bg_fill = pal.input_bg;
                     visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
 
                     let current_label = match ui_state.preview.scale_mode {
@@ -2284,7 +2317,7 @@ fn render_mini_zoom_bar(
                         .selected_text(
                             egui::RichText::new(current_label)
                                 .size(11.0)
-                                .color(TEXT_MUTED),
+                                .color(pal.text_muted),
                         )
                         .width(126.0)
                         .show_ui(ui, |ui| {
@@ -2323,17 +2356,23 @@ fn context_bar_button(
     label: &str,
     enabled: bool,
 ) -> egui::Response {
+    let pal = active_palette(ui.ctx());
     let effective_enabled = enabled && ui.is_enabled();
-    let fg_color = if effective_enabled {
-        TEXT
+    let base_fg = if effective_enabled {
+        pal.text
     } else {
-        egui::Color32::from_rgba_unmultiplied(TEXT_MUTED.r(), TEXT_MUTED.g(), TEXT_MUTED.b(), 145)
+        egui::Color32::from_rgba_unmultiplied(
+            pal.text_muted.r(),
+            pal.text_muted.g(),
+            pal.text_muted.b(),
+            145,
+        )
     };
 
     let font_id = egui::TextStyle::Button.resolve(ui.style());
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font_id, fg_color);
+        .layout_no_wrap(label.to_owned(), font_id, base_fg);
 
     let icon_side = 14.0;
     let icon_gap = 5.0;
@@ -2353,22 +2392,33 @@ fn context_bar_button(
     let (rect, response) = ui.allocate_exact_size(size, sense);
 
     if ui.is_rect_visible(rect) {
+        let is_pressed = effective_enabled && response.is_pointer_button_down_on();
         let (fill, border) = if !effective_enabled {
             (
                 egui::Color32::from_rgba_unmultiplied(
-                    INPUT_BG.r(),
-                    INPUT_BG.g(),
-                    INPUT_BG.b(),
+                    pal.input_bg.r(),
+                    pal.input_bg.g(),
+                    pal.input_bg.b(),
                     110,
                 ),
-                egui::Color32::from_rgba_unmultiplied(GREY5.r(), GREY5.g(), GREY5.b(), 190),
+                egui::Color32::from_rgba_unmultiplied(
+                    pal.grey5.r(),
+                    pal.grey5.g(),
+                    pal.grey5.b(),
+                    190,
+                ),
             )
-        } else if response.is_pointer_button_down_on() {
-            (PRIMARY, PRIMARY_LIGHTER)
+        } else if is_pressed {
+            (pal.primary, pal.primary_lighter)
         } else if response.hovered() || response.has_focus() {
-            (BUTTON_HOVER, PRIMARY_LIGHT)
+            (pal.button_hover, pal.primary_light)
         } else {
-            (INPUT_BG, INPUT_BORDER)
+            (pal.input_bg, pal.input_border)
+        };
+        let fg_color = if is_pressed {
+            pal.text_on_primary
+        } else {
+            base_fg
         };
 
         let rounding = egui::CornerRadius::same(4);
@@ -2479,7 +2529,8 @@ fn render_context_target_combo(
     empty_label: &str,
     width: f32,
 ) {
-    ui.label(egui::RichText::new(label).color(TEXT_MUTED));
+    let pal = active_palette(ui.ctx());
+    ui.label(egui::RichText::new(label).color(pal.text_muted));
     let mut current_val =
         read_setting_with_fallback(runtime, source_id, primary_key, compat_key);
     if include_default_option && current_val.is_empty() {
@@ -2530,7 +2581,7 @@ fn render_context_target_combo(
             }
 
             if live_targets.is_empty() && !include_default_option && current_val.is_empty() {
-                ui.label(egui::RichText::new(empty_label).color(TEXT_MUTED));
+                ui.label(egui::RichText::new(empty_label).color(pal.text_muted));
             }
         });
 
@@ -2588,8 +2639,9 @@ pub fn render_context_bar(
         )
     };
 
+    let pal = active_palette(ui.ctx());
     let frame_resp = egui::Frame::new()
-        .fill(BG_BASE)
+        .fill(pal.bg_base)
         .inner_margin(egui::Margin::symmetric(6, 4))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -2609,9 +2661,9 @@ pub fn render_context_bar(
                         } else {
                             icon_for_source_type(&type_id)
                         },
-                        TEXT,
+                        pal.text,
                     );
-                    ui.label(egui::RichText::new(&source_name).color(TEXT).strong());
+                    ui.label(egui::RichText::new(&source_name).color(pal.text).strong());
                     ui.separator();
 
                     if context_bar_button(
@@ -2633,7 +2685,7 @@ pub fn render_context_bar(
                         // 1. Game Capture: Mode dropdown + conditional Window dropdown.
                         "game_capture" => {
                             ui.separator();
-                            ui.label(egui::RichText::new("Mode:").color(TEXT_MUTED));
+                            ui.label(egui::RichText::new("Mode:").color(pal.text_muted));
                             let cur_mode = {
                                 let eng = runtime.engine.read();
                                 let m = eng
@@ -2738,7 +2790,7 @@ pub fn render_context_bar(
                         // 4. Image Source: compact 160px read-only path box + Browse button.
                         "image_source" => {
                             ui.separator();
-                            ui.label(egui::RichText::new("Image File:").color(TEXT_MUTED));
+                            ui.label(egui::RichText::new("Image File:").color(pal.text_muted));
                             let mut file_path = {
                                 let eng = runtime.engine.read();
                                 eng.get_source(source_id)
@@ -2801,7 +2853,7 @@ pub fn render_context_bar(
                             ui.label(
                                 egui::RichText::new(hex_label)
                                     .monospace()
-                                    .color(TEXT_MUTED)
+                                    .color(pal.text_muted)
                                     .size(11.5),
                             );
                             if ui.color_edit_button_srgba(&mut color32).changed() {
@@ -2847,7 +2899,7 @@ pub fn render_context_bar(
                             let mut color32 = egui::Color32::from_rgba_unmultiplied(
                                 rgba[0], rgba[1], rgba[2], rgba[3],
                             );
-                            ui.label(egui::RichText::new("Select Color").color(TEXT_MUTED));
+                            ui.label(egui::RichText::new("Select Color").color(pal.text_muted));
                             if ui.color_edit_button_srgba(&mut color32).changed() {
                                 let new_packed =
                                     pack_color(color32.to_srgba_unmultiplied(), color_order);
@@ -2862,7 +2914,7 @@ pub fn render_context_bar(
 
                             if should_show_inline_text_input(read_from_file, &text) {
                                 ui.separator();
-                                ui.label(egui::RichText::new("Text:").color(TEXT_MUTED));
+                                ui.label(egui::RichText::new("Text:").color(pal.text_muted));
                                 let edit = egui::TextEdit::singleline(&mut text)
                                     .desired_width(170.0)
                                     .hint_text("Enter text...");
@@ -2930,7 +2982,7 @@ pub fn render_context_bar(
                                     format_media_time_ms(duration_ms),
                                 ))
                                 .monospace()
-                                .color(TEXT_MUTED)
+                                .color(pal.text_muted)
                                 .size(11.5),
                             );
                         }
@@ -2970,7 +3022,7 @@ pub fn render_context_bar(
                             ui.label(
                                 egui::RichText::new(slide_readout)
                                     .monospace()
-                                    .color(TEXT_MUTED)
+                                    .color(pal.text_muted)
                                     .size(11.5),
                             );
                         }
@@ -3053,7 +3105,7 @@ pub fn render_context_bar(
                             };
                             if !url_preview.is_empty() {
                                 let mut display_url = url_preview.clone();
-                                ui.label(egui::RichText::new("URL:").color(TEXT_MUTED));
+                                ui.label(egui::RichText::new("URL:").color(pal.text_muted));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut display_url)
                                         .desired_width(180.0)
@@ -3096,7 +3148,7 @@ pub fn render_context_bar(
                         _ => {}
                     }
                 } else {
-                    ui.label(egui::RichText::new("No source selected").color(TEXT_MUTED));
+                    ui.label(egui::RichText::new("No source selected").color(pal.text_muted));
                     ui.separator();
                     let _ = context_bar_button(ui, Some(Icon::Gear), "Properties", false);
                     let _ = context_bar_button(ui, Some(Icon::Filters), "Filters", false);
@@ -3117,14 +3169,14 @@ pub fn render_context_bar(
                             egui::RichText::new(format!(
                                 "{base_w}x{base_h} @ {fps:.2} fps{zoom_suffix}"
                             ))
-                            .color(TEXT_MUTED)
+                            .color(pal.text_muted)
                             .size(11.0),
                         );
 
                         if preview_locked && ui.available_width() >= 72.0 {
                             ui.label(
                                 egui::RichText::new("LOCKED")
-                                    .color(SELECT_RED)
+                                    .color(pal.red)
                                     .strong()
                                     .size(11.0),
                             );
@@ -3132,16 +3184,16 @@ pub fn render_context_bar(
                                 egui::vec2(12.0, 12.0),
                                 egui::Sense::hover(),
                             );
-                            paint_icon(ui.painter(), lock_rect, Icon::LockClosed, SELECT_RED);
+                            paint_icon(ui.painter(), lock_rect, Icon::LockClosed, pal.red);
                         }
                     });
                 }
             });
         });
 
-    // Crisp 1px #323540 top & bottom horizontal dividers framing the Source Context Bar.
+    // Crisp 1px themed top & bottom horizontal dividers framing the Source Context Bar.
     let rect = frame_resp.response.rect;
-    let divider = egui::Stroke::new(1.0, GREY5);
+    let divider = egui::Stroke::new(1.0, pal.grey5);
     let painter = ui.painter();
     painter.line_segment(
         [
@@ -3299,6 +3351,7 @@ fn draw_safe_areas(painter: &egui::Painter, vp: &CanvasViewport) {
 /// Draws hover outline, selection boxes, green dashed crop edges, 8 square resize handles,
 /// rotation stem + circle handle, and optional spacing helpers, honoring
 /// [`AccessibilityConfig`] color overrides when enabled.
+#[allow(clippy::too_many_arguments)]
 fn draw_item_overlays(
     painter: &egui::Painter,
     engine: &StudioEngine,
@@ -3306,12 +3359,13 @@ fn draw_item_overlays(
     scene_id: SceneId,
     vp: &CanvasViewport,
     canvas_size: Vec2,
+    colors: PreviewOverlayColors,
+    palette: &ThemePalette,
 ) {
     let Some(scene) = engine.get_scene(scene_id) else {
         return;
     };
     let preview_locked = engine.global.ui.preview_locked;
-    let colors = resolve_preview_overlay_colors(&engine.global.accessibility);
 
     // 1. Hover outline on non-selected hovered item.
     if let Some(hovered_id) = preview.hovered_item {
@@ -3401,7 +3455,7 @@ fn draw_item_overlays(
     // 3. Pixel spacing helpers when enabled and exactly 1 visible item is selected.
     if engine.global.ui.show_spacing_helpers && selected_visible_count == 1 {
         if let Some(aabb) = single_selected_aabb {
-            draw_spacing_helpers(painter, aabb, canvas_size, vp, colors.select);
+            draw_spacing_helpers(painter, aabb, canvas_size, vp, colors.select, palette);
         }
     }
 }
@@ -3413,6 +3467,7 @@ fn draw_spacing_helpers(
     canvas_size: Vec2,
     vp: &CanvasViewport,
     accent_color: egui::Color32,
+    palette: &ThemePalette,
 ) {
     let line_stroke = egui::Stroke::new(1.0, accent_color);
     let mid_x = aabb.center().x.clamp(0.0, canvas_size.x);
@@ -3456,12 +3511,12 @@ fn draw_spacing_helpers(
         let mid = egui::pos2((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
         let label = format!("{} px", dist_px.round() as i32);
         let font = egui::FontId::proportional(10.5);
-        let galley = painter.layout_no_wrap(label, font, TEXT);
+        let galley = painter.layout_no_wrap(label, font, palette.text);
         let bg_rect = egui::Rect::from_center_size(
             mid,
             galley.size() + egui::vec2(8.0, 4.0),
         );
-        painter.rect_filled(bg_rect, egui::CornerRadius::same(3), INPUT_BG);
+        painter.rect_filled(bg_rect, egui::CornerRadius::same(3), palette.input_bg);
         painter.rect_stroke(
             bg_rect,
             egui::CornerRadius::same(3),
@@ -3471,7 +3526,7 @@ fn draw_spacing_helpers(
         painter.galley(
             bg_rect.center() - galley.size() * 0.5,
             galley,
-            TEXT,
+            palette.text,
         );
     }
 }
@@ -4137,12 +4192,15 @@ mod tests {
         assert_eq!(custom.crop, egui::Color32::from_rgb(0x44, 0x55, 0x66));
         assert_eq!(custom.hover, egui::Color32::from_rgb(0x77, 0x88, 0x99));
 
-        // Color-blind preset resolves cleanly to its palette.
-        let cb = AccessibilityConfig::color_blind_preset();
+        // Color-blind preset resolves cleanly to its palette (even if override_colors is false).
+        let mut cb = AccessibilityConfig::color_blind_preset();
         let cb_colors = resolve_preview_overlay_colors(&cb);
         assert_eq!(cb_colors.select, egui::Color32::from_rgb(0xFF, 0x80, 0x00));
         assert_eq!(cb_colors.crop, egui::Color32::from_rgb(0x00, 0xB8, 0xFF));
         assert_eq!(cb_colors.hover, egui::Color32::from_rgb(0xCC, 0x79, 0xA7));
+
+        cb.override_colors = false;
+        assert_eq!(resolve_preview_overlay_colors(&cb), cb_colors);
     }
 
     #[test]

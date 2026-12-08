@@ -31,16 +31,15 @@ use robs_core::engine::StudioEngine;
 use robs_core::ids::{SceneId, SourceId};
 use robs_core::scene::SceneItem;
 use robs_core::source::SourceRecord;
-use robs_core::{AccessibilityConfig, MonitoringType, SourceKind};
+use robs_core::{AccessibilityConfig, AccessibilityPreset, MonitoringType, SourceKind};
 
 use crate::icons::{Icon, flat_icon_button};
 use crate::menubar::{copy_source_filters, paste_source_filters};
 use crate::runtime::StudioRuntime;
 use crate::state::UiState;
-use crate::theme::{
-    BG_BASE, GREEN, GREEN_BG, GREY5, INPUT_BG, PRIMARY_LIGHT, RED, RED_BG, TEXT, TEXT_MUTED,
-    YELLOW, YELLOW_BG,
-};
+use crate::theme::{ThemePalette, active_palette, preview_accessibility_override};
+#[cfg(test)]
+use crate::theme::{GREEN, GREEN_BG, RED};
 
 /// Minimum display floor of the audio volume meter in decibels (`-60.0 dBFS`).
 pub const METER_MIN_DB: f32 = -60.0;
@@ -230,22 +229,47 @@ struct MeterPalette {
 }
 
 /// Resolves the 3-zone volume meter color palette taking mute/inactive state and
-/// [`AccessibilityConfig`] overrides into account.
+/// [`AccessibilityConfig`] overrides (including non-default presets) into account.
+#[cfg(test)]
 #[must_use]
 fn resolve_meter_palette(
     accessibility: &AccessibilityConfig,
     muted_palette: bool,
 ) -> MeterPalette {
+    resolve_meter_palette_with_theme(accessibility, muted_palette, &ThemePalette::yami_default())
+}
+
+/// Resolves the 3-zone volume meter color palette against the active [`ThemePalette`] and
+/// [`AccessibilityConfig`] overrides (honoring both `override_colors` and non-default presets).
+#[must_use]
+fn resolve_meter_palette_with_theme(
+    accessibility: &AccessibilityConfig,
+    muted_palette: bool,
+    theme: &ThemePalette,
+) -> MeterPalette {
     if muted_palette {
-        MeterPalette {
-            bg_nom: MUTED_BG_NOMINAL,
-            bg_warn: MUTED_BG_WARNING,
-            bg_err: MUTED_BG_ERROR,
-            fg_nom: MUTED_FG_NOMINAL,
-            fg_warn: MUTED_FG_WARNING,
-            fg_err: MUTED_FG_ERROR,
+        if theme.is_dark {
+            MeterPalette {
+                bg_nom: MUTED_BG_NOMINAL,
+                bg_warn: MUTED_BG_WARNING,
+                bg_err: MUTED_BG_ERROR,
+                fg_nom: MUTED_FG_NOMINAL,
+                fg_warn: MUTED_FG_WARNING,
+                fg_err: MUTED_FG_ERROR,
+            }
+        } else {
+            MeterPalette {
+                bg_nom: Color32::from_rgb(0xD1, 0xD5, 0xDB),
+                bg_warn: Color32::from_rgb(0xC4, 0xC9, 0xD1),
+                bg_err: Color32::from_rgb(0xB8, 0xBE, 0xC8),
+                fg_nom: Color32::from_rgb(0x6B, 0x72, 0x80),
+                fg_warn: Color32::from_rgb(0x52, 0x5B, 0x6B),
+                fg_err: Color32::from_rgb(0x4B, 0x55, 0x63),
+            }
         }
-    } else if accessibility.override_colors {
+    } else if accessibility.override_colors
+        || accessibility.preset != AccessibilityPreset::Default
+    {
         let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
         MeterPalette {
             bg_nom: rgb(accessibility.mixer_green),
@@ -257,12 +281,12 @@ fn resolve_meter_palette(
         }
     } else {
         MeterPalette {
-            bg_nom: GREEN_BG,
-            bg_warn: YELLOW_BG,
-            bg_err: RED_BG,
-            fg_nom: GREEN,
-            fg_warn: YELLOW,
-            fg_err: RED,
+            bg_nom: theme.green_bg,
+            bg_warn: theme.yellow_bg,
+            bg_err: theme.red_bg,
+            fg_nom: theme.green,
+            fg_warn: theme.yellow,
+            fg_err: theme.red,
         }
     }
 }
@@ -536,7 +560,7 @@ pub fn render_audio_mixer_dock(
     runtime: &mut StudioRuntime,
     ui_state: &mut UiState,
 ) {
-    let (entries, hidden_count, mixer_vertical, show_dock_toolbars, accessibility) = {
+    let (entries, hidden_count, mixer_vertical, show_dock_toolbars, saved_accessibility) = {
         let engine = runtime.engine.read();
         let (entries, hidden_count) =
             collect_mixer_entries_for_engine(&engine, ui_state.show_hidden_mixer_sources);
@@ -548,6 +572,9 @@ pub fn render_audio_mixer_dock(
             engine.global.accessibility.clone(),
         )
     };
+    let accessibility =
+        preview_accessibility_override(ui.ctx()).unwrap_or(saved_accessibility);
+    let pal = active_palette(ui.ctx());
 
     let rename_state_id = ui.scope_id().with("robs_mixer_inline_rename");
     let mut rename_state: Option<MixerRenameState> =
@@ -565,7 +592,7 @@ pub fn render_audio_mixer_dock(
             .show_separator_line(true)
             .frame(
                 Frame::new()
-                    .fill(BG_BASE)
+                    .fill(pal.bg_base)
                     .inner_margin(Margin::symmetric(4, 2)),
             )
             .show(ui, |ui| {
@@ -645,12 +672,13 @@ fn render_empty_state(
     } else {
         "No audio sources in the current scene collection.".to_owned()
     };
+    let pal = active_palette(ui.ctx());
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         msg,
         FontId::proportional(12.5),
-        TEXT_MUTED,
+        pal.text_muted,
     );
     attach_mixer_background_menu(&bg_resp, hidden_count, mixer_vertical, show_hidden, actions);
 }
@@ -748,11 +776,14 @@ fn render_horizontal_source_strip(
                     }
                 } else {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let pal = active_palette(ui.ctx());
                         let db_text = format_db_readout(entry.volume);
                         let db_color = if entry.muted || entry.volume <= 0.0 {
-                            TEXT_MUTED
-                        } else {
+                            pal.text_muted
+                        } else if pal.is_dark {
                             DB_READOUT_COLOR
+                        } else {
+                            pal.text_muted
                         };
                         let db_resp = ui
                             .add(
@@ -774,9 +805,11 @@ fn render_horizontal_source_strip(
 
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let name_color = if entry.hidden_in_mixer {
-                                TEXT_MUTED
-                            } else {
+                                pal.text_muted
+                            } else if pal.is_dark {
                                 SOURCE_TEXT_COLOR
+                            } else {
+                                pal.text
                             };
                             let max_name_w = ui.available_width().max(32.0);
                             ui.scope(|ui| {
@@ -879,8 +912,10 @@ fn render_vertical_mixer(
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (idx, entry) in entries.iter().enumerate() {
                     if idx > 0 {
+                        let pal = active_palette(ui.ctx());
                         let sep_rect = ui.allocate_space(vec2(1.0, meter_height + 80.0)).1;
-                        ui.painter().rect_filled(sep_rect, CornerRadius::ZERO, GREY5);
+                        ui.painter()
+                            .rect_filled(sep_rect, CornerRadius::ZERO, pal.grey5);
                     }
                     let snapshot = runtime.volmeter_for(entry.id);
                     render_vertical_source_column(
@@ -957,10 +992,13 @@ fn render_vertical_source_column(
                         }
                     }
                 } else {
+                    let pal = active_palette(ui.ctx());
                     let name_color = if entry.hidden_in_mixer {
-                        TEXT_MUTED
-                    } else {
+                        pal.text_muted
+                    } else if pal.is_dark {
                         SOURCE_TEXT_COLOR
+                    } else {
+                        pal.text
                     };
                     ui.add(
                         egui::Label::new(
@@ -974,11 +1012,14 @@ fn render_vertical_source_column(
                 }
 
                 // Live dB readout directly below source name.
+                let pal = active_palette(ui.ctx());
                 let db_text = format_db_readout(entry.volume);
                 let db_color = if entry.muted || entry.volume <= 0.0 {
-                    TEXT_MUTED
-                } else {
+                    pal.text_muted
+                } else if pal.is_dark {
                     DB_READOUT_COLOR
+                } else {
+                    pal.text_muted
                 };
                 let db_resp = ui
                     .add(
@@ -1092,6 +1133,7 @@ fn paint_obs_volume_slider(
     }
 
     if ui.is_rect_visible(rect) {
+        let pal = active_palette(ui.ctx());
         let painter = ui.painter();
         let cy = rect.center().y;
         let rail_half_h = 2.0;
@@ -1100,17 +1142,22 @@ fn paint_obs_volume_slider(
             pos2(track_right, cy + rail_half_h),
         );
 
-        // Dark rail background (#3C404D).
-        painter.rect_filled(rail_rect, CornerRadius::same(2), INPUT_BG);
+        // Rail background adapts to active light/dark theme.
+        let rail_bg = if pal.is_dark { pal.input_bg } else { pal.grey5 };
+        painter.rect_filled(rail_rect, CornerRadius::same(2), rail_bg);
 
         let frac = value.clamp(0.0, 1.0);
         let handle_x = track_left + frac * track_span;
 
-        // Blue active fill (#476BD7), desaturated when muted or locked.
+        // Primary accent active fill, desaturated when muted or locked.
         let fill_color = if !enabled || muted {
-            MUTED_FG_NOMINAL
+            if pal.is_dark {
+                MUTED_FG_NOMINAL
+            } else {
+                pal.text_muted
+            }
         } else {
-            PRIMARY_LIGHT
+            pal.primary_light
         };
         if handle_x > track_left {
             let active_rect = Rect::from_min_max(
@@ -1120,20 +1167,25 @@ fn paint_obs_volume_slider(
             painter.rect_filled(active_rect, CornerRadius::same(2), fill_color);
         }
 
-        // Crisp white circular handle.
+        // Crisp circular fader handle.
         let radius = if enabled && (response.hovered() || response.dragged()) {
             handle_radius + 0.75
         } else {
             handle_radius
         };
-        let handle_fill = if enabled { TEXT } else { TEXT_MUTED };
+        let handle_fill = if enabled {
+            if pal.is_dark { pal.text } else { Color32::WHITE }
+        } else {
+            pal.text_muted
+        };
+        let handle_stroke = if pal.is_dark {
+            pal.bg_window
+        } else {
+            pal.input_border
+        };
         let handle_center = pos2(handle_x, cy);
         painter.circle_filled(handle_center, radius, handle_fill);
-        painter.circle_stroke(
-            handle_center,
-            radius,
-            Stroke::new(1.0, Color32::from_rgb(0x1D, 0x1F, 0x26)),
-        );
+        painter.circle_stroke(handle_center, radius, Stroke::new(1.0, handle_stroke));
     }
 
     response
@@ -1171,6 +1223,7 @@ fn paint_obs_volume_slider_vertical(
     }
 
     if ui.is_rect_visible(rect) {
+        let pal = active_palette(ui.ctx());
         let painter = ui.painter();
         let cx = rect.center().x;
         let rail_half_w = 2.0;
@@ -1178,14 +1231,19 @@ fn paint_obs_volume_slider_vertical(
             pos2(cx - rail_half_w, track_top),
             pos2(cx + rail_half_w, track_bottom),
         );
-        painter.rect_filled(rail_rect, CornerRadius::same(2), INPUT_BG);
+        let rail_bg = if pal.is_dark { pal.input_bg } else { pal.grey5 };
+        painter.rect_filled(rail_rect, CornerRadius::same(2), rail_bg);
 
         let frac = value.clamp(0.0, 1.0);
         let handle_y = track_bottom - frac * track_span;
         let fill_color = if !enabled || muted {
-            MUTED_FG_NOMINAL
+            if pal.is_dark {
+                MUTED_FG_NOMINAL
+            } else {
+                pal.text_muted
+            }
         } else {
-            PRIMARY_LIGHT
+            pal.primary_light
         };
         if handle_y < track_bottom {
             let active_rect = Rect::from_min_max(
@@ -1200,14 +1258,19 @@ fn paint_obs_volume_slider_vertical(
         } else {
             handle_radius
         };
-        let handle_fill = if enabled { TEXT } else { TEXT_MUTED };
+        let handle_fill = if enabled {
+            if pal.is_dark { pal.text } else { Color32::WHITE }
+        } else {
+            pal.text_muted
+        };
+        let handle_stroke = if pal.is_dark {
+            pal.bg_window
+        } else {
+            pal.input_border
+        };
         let handle_center = pos2(cx, handle_y);
         painter.circle_filled(handle_center, radius, handle_fill);
-        painter.circle_stroke(
-            handle_center,
-            radius,
-            Stroke::new(1.0, Color32::from_rgb(0x1D, 0x1F, 0x26)),
-        );
+        painter.circle_stroke(handle_center, radius, Stroke::new(1.0, handle_stroke));
     }
 
     response
@@ -1215,10 +1278,11 @@ fn paint_obs_volume_slider_vertical(
 
 /// Renders the flat borderless Mute toggle button (`SpeakerOn` / `SpeakerMuted` / `SpeakerWarn`).
 fn render_mute_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<MixerAction>) {
+    let pal = active_palette(ui.ctx());
     let (icon, icon_color, tooltip) = if entry.muted {
         (
             Icon::SpeakerMuted,
-            RED,
+            pal.red,
             if entry.is_unassigned() {
                 "Muted (Warning: not assigned to any output track) - click to unmute"
             } else {
@@ -1228,11 +1292,15 @@ fn render_mute_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<MixerAc
     } else if entry.is_unassigned() {
         (
             Icon::SpeakerWarn,
-            YELLOW,
+            pal.yellow,
             "Warning: not assigned to any audio track - click to mute",
         )
     } else {
-        (Icon::SpeakerOn, SOURCE_TEXT_COLOR, "Click to mute source")
+        (
+            Icon::SpeakerOn,
+            if pal.is_dark { SOURCE_TEXT_COLOR } else { pal.text },
+            "Click to mute source",
+        )
     };
 
     if flat_icon_button(ui, vec2(22.0, 22.0), icon, icon_color, tooltip).clicked() {
@@ -1242,17 +1310,22 @@ fn render_mute_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<MixerAc
 
 /// Renders the flat borderless Audio Monitoring quick-toggle button (`Icon::Headphones`).
 fn render_monitoring_button(ui: &mut Ui, entry: &MixerEntry, actions: &mut Vec<MixerAction>) {
+    let pal = active_palette(ui.ctx());
     let (icon_color, tooltip) = match entry.monitoring {
         MonitoringType::None => (
-            DB_READOUT_COLOR,
+            if pal.is_dark {
+                DB_READOUT_COLOR
+            } else {
+                pal.text_muted
+            },
             "Audio Monitoring: Monitor Off — click to switch to Monitor Only",
         ),
         MonitoringType::MonitorOnly => (
-            YELLOW,
+            pal.yellow,
             "Audio Monitoring: Monitor Only (mute output) — click to switch to Monitor and Output",
         ),
         MonitoringType::MonitorAndOutput => (
-            GREEN,
+            pal.green,
             "Audio Monitoring: Monitor and Output — click to turn monitoring off",
         ),
     };
@@ -1273,11 +1346,16 @@ fn render_more_menu_button(
     has_copied_filters: bool,
     actions: &mut Vec<MixerAction>,
 ) {
+    let pal = active_palette(ui.ctx());
     let more_resp = flat_icon_button(
         ui,
         vec2(22.0, 22.0),
         Icon::MoreVert,
-        DB_READOUT_COLOR,
+        if pal.is_dark {
+            DB_READOUT_COLOR
+        } else {
+            pal.text_muted
+        },
         "Source mixer options",
     );
 
@@ -1451,6 +1529,12 @@ fn render_bottom_toolbar(
     actions: &mut Vec<MixerAction>,
 ) {
     ui.horizontal_centered(|ui| {
+        let pal = active_palette(ui.ctx());
+        let icon_color = if pal.is_dark {
+            SOURCE_TEXT_COLOR
+        } else {
+            pal.text
+        };
         ui.spacing_mut().item_spacing.x = 2.0;
         let btn_size = vec2(24.0, 22.0);
 
@@ -1458,7 +1542,7 @@ fn render_bottom_toolbar(
             ui,
             btn_size,
             Icon::Gear,
-            SOURCE_TEXT_COLOR,
+            icon_color,
             "Advanced Audio Properties",
         )
         .clicked()
@@ -1470,7 +1554,7 @@ fn render_bottom_toolbar(
             ui,
             btn_size,
             Icon::MoreVert,
-            SOURCE_TEXT_COLOR,
+            icon_color,
             "Audio Mixer Options",
         );
 
@@ -1617,9 +1701,9 @@ fn push_unique(list: &mut Vec<SourceId>, id: SourceId) {
 ///
 /// Renders each channel bar (`4px` thickness, `1px` gap -> `9px` total for stereo) over OBS's
 /// three dB zones:
-/// - Nominal (`-60..=-20 dB`): [`GREEN_BG`] background / [`GREEN`] foreground
-/// - Warning (`-20..=-9 dB`): [`YELLOW_BG`] background / [`YELLOW`] foreground
-/// - Error (`-9..=0 dB`): [`RED_BG`] background / [`RED`] foreground
+/// - Nominal (`-60..=-20 dB`): [`crate::theme::GREEN_BG`] background / [`crate::theme::GREEN`] foreground
+/// - Warning (`-20..=-9 dB`): [`crate::theme::YELLOW_BG`] background / [`crate::theme::YELLOW`] foreground
+/// - Error (`-9..=0 dB`): [`crate::theme::RED_BG`] background / [`crate::theme::RED`] foreground
 ///
 /// When `muted` is `true` or `active` is `false`, bars render in desaturated grey
 /// while retaining peak-hold, RMS magnitude, and scale geometry. Each channel also
@@ -1686,10 +1770,17 @@ fn paint_volume_meter_sized(
     let bars_cross_span = (nr_channels as f32) * CHANNEL_BAR_THICKNESS
         + (nr_channels.saturating_sub(1) as f32) * CHANNEL_BAR_GAP;
 
+    let theme = active_palette(ui.ctx());
     let muted_palette = muted || !active;
-    let palette = resolve_meter_palette(accessibility, muted_palette);
+    let palette = resolve_meter_palette_with_theme(accessibility, muted_palette, &theme);
     let (bg_nom, bg_warn, bg_err) = (palette.bg_nom, palette.bg_warn, palette.bg_err);
     let (fg_nom, fg_warn, fg_err) = (palette.fg_nom, palette.fg_warn, palette.fg_err);
+    let scale_tick_color = theme.grey5;
+    let scale_label_color = if theme.is_dark {
+        DB_READOUT_COLOR
+    } else {
+        theme.text_muted
+    };
 
     let warn_frac = db_to_meter_fraction(METER_WARNING_DB);
     let err_frac = db_to_meter_fraction(METER_ERROR_DB);
@@ -1835,7 +1926,7 @@ fn paint_volume_meter_sized(
             let y = y_for_frac(db_to_meter_fraction(db));
             painter.line_segment(
                 [pos2(tick_x0, y), pos2(tick_x1, y)],
-                Stroke::new(1.0, GREY5),
+                Stroke::new(1.0, scale_tick_color),
             );
             let label_y = y.clamp(label_min_y, label_max_y);
             painter.text(
@@ -1843,7 +1934,7 @@ fn paint_volume_meter_sized(
                 Align2::LEFT_CENTER,
                 format!("{}", db as i32),
                 font.clone(),
-                DB_READOUT_COLOR,
+                scale_label_color,
             );
         }
     } else {
@@ -1971,7 +2062,7 @@ fn paint_volume_meter_sized(
             let x = x_for_frac(db_to_meter_fraction(db_i as f32));
             painter.line_segment(
                 [pos2(x, tick_y0), pos2(x, tick_y1)],
-                Stroke::new(1.0, GREY5),
+                Stroke::new(1.0, scale_tick_color),
             );
         }
 
@@ -1990,7 +2081,7 @@ fn paint_volume_meter_sized(
                 align,
                 format!("{db_i}"),
                 font.clone(),
-                DB_READOUT_COLOR,
+                scale_label_color,
             );
         }
     }
@@ -2229,6 +2320,12 @@ mod tests {
                 cb.mixer_red_active[2]
             )
         );
+
+        // Non-default preset applies accessibility colors even when override_colors is false.
+        let mut cb_preset_only = AccessibilityConfig::color_blind_preset();
+        cb_preset_only.override_colors = false;
+        let cb_preset_pal = resolve_meter_palette(&cb_preset_only, false);
+        assert_eq!(cb_preset_pal, cb_pal);
 
         // Muted / inactive strips always render desaturated grey regardless of overrides.
         let muted_cb = resolve_meter_palette(&cb, true);

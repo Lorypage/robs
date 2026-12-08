@@ -16,7 +16,9 @@ use tracing::{info, warn};
 use crate::detect::{detect_obs_installation, inspect_obs_dir};
 use crate::error::{MigrateError, MigrateResult};
 use crate::ini::ObsIni;
-use crate::profile::{import_global_config, import_profile_dir};
+use crate::profile::{
+    apply_obs_global_overrides_to_profile, import_global_config, import_profile_dir,
+};
 use crate::scene_collection::{CollectionImportStats, import_scene_collection_file};
 
 /// Configuration options controlling a legacy OBS Studio migration run.
@@ -99,6 +101,52 @@ impl ObsMigrator {
             warnings: Vec::new(),
         };
 
+        // Read `global.ini` and `user.ini` once so both `global.toml` and migrated profiles
+        // (for `[Video] Renderer`, `[Audio] DisableAudioDucking`, `[Audio] LowLatencyAudioBuffering`,
+        // and `[OBSWebSocket]`) share the exact same parsed values.
+        let global_ini = if (options.import_global || options.import_profiles) && install.has_global_ini {
+            match ObsIni::from_file(&options.obs_config_root.join("global.ini")) {
+                Ok(ini) => Some(ini),
+                Err(err) => {
+                    report
+                        .warnings
+                        .push(format!("failed to read OBS global.ini: {err}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let user_ini = if (options.import_global || options.import_profiles) && install.has_user_ini {
+            match ObsIni::from_file(&options.obs_config_root.join("user.ini")) {
+                Ok(ini) => Some(ini),
+                Err(err) => {
+                    report
+                        .warnings
+                        .push(format!("failed to read OBS user.ini: {err}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut global_cfg = import_global_config(global_ini.as_ref(), user_ini.as_ref());
+
+        // If active profile/collection were unset in INI files, select the first
+        // discovered entry when available.
+        if global_cfg.active_profile == "Untitled" {
+            if let Some(first_profile) = install.profiles.first() {
+                global_cfg.active_profile = first_profile.display_name.clone();
+            }
+        }
+        if global_cfg.active_collection == "Untitled" {
+            if let Some(first_col) = install.collections.first() {
+                global_cfg.active_collection = first_col.display_name.clone();
+            }
+        }
+
         // 1. Global configuration (`global.ini` / `user.ini` -> `global.toml`).
         if options.import_global {
             let global_target = options.robs_config_root.join("global.toml");
@@ -108,53 +156,22 @@ impl ObsMigrator {
                     global_target.display()
                 ));
             } else {
-                let global_ini = if install.has_global_ini {
-                    match ObsIni::from_file(&options.obs_config_root.join("global.ini")) {
-                        Ok(ini) => Some(ini),
-                        Err(err) => {
-                            report
-                                .warnings
-                                .push(format!("failed to read OBS global.ini: {err}"));
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                let user_ini = if install.has_user_ini {
-                    match ObsIni::from_file(&options.obs_config_root.join("user.ini")) {
-                        Ok(ini) => Some(ini),
-                        Err(err) => {
-                            report
-                                .warnings
-                                .push(format!("failed to read OBS user.ini: {err}"));
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-
-                let mut global_cfg = import_global_config(global_ini.as_ref(), user_ini.as_ref());
-
-                // If active profile/collection were unset in INI files, select the first
-                // discovered entry when available.
-                if global_cfg.active_profile == "Untitled" {
-                    if let Some(first_profile) = install.profiles.first() {
-                        global_cfg.active_profile = first_profile.display_name.clone();
-                    }
-                }
-                if global_cfg.active_collection == "Untitled" {
-                    if let Some(first_col) = install.collections.first() {
-                        global_cfg.active_collection = first_col.display_name.clone();
-                    }
-                }
-
                 save_toml_atomic(&global_target, &global_cfg)?;
                 report.global_migrated = true;
             }
         }
+
+        // Extract global audio channel device IDs (`DesktopAudioDevice1..2`, `AuxAudioDevice1..4`)
+        // from the active OBS scene collection so migrated profiles inherit exact global audio routing.
+        let active_collection_path = install
+            .collections
+            .iter()
+            .find(|c| {
+                c.display_name == global_cfg.active_collection
+                    || c.file_stem == global_cfg.active_collection
+            })
+            .or_else(|| install.collections.first())
+            .map(|c| c.path.as_path());
 
         // 2. Profiles (`basic/profiles/<dir>` -> `profiles/<dir>.toml`).
         if options.import_profiles && !install.profiles.is_empty() {
@@ -173,7 +190,15 @@ impl ObsMigrator {
                 }
 
                 match import_profile_dir(&discovered.path) {
-                    Ok(result) => {
+                    Ok(mut result) => {
+                        apply_obs_global_overrides_to_profile(
+                            &mut result.profile,
+                            global_ini.as_ref(),
+                            user_ini.as_ref(),
+                            Some(&options.obs_config_root),
+                            active_collection_path,
+                            &mut result.warnings,
+                        );
                         for w in result.warnings {
                             report
                                 .warnings
@@ -523,5 +548,91 @@ mod tests {
         assert!(result.is_none());
 
         let _ = fs::remove_dir_all(&robs_root);
+    }
+
+    #[test]
+    fn migrate_applies_global_renderer_audio_ducking_websocket_and_global_audio_devices() {
+        let sandbox = unique_temp_dir("obs32_overrides");
+        let obs_root = sandbox.join("obs-studio");
+        let robs_root = sandbox.join("robs");
+        fs::create_dir_all(obs_root.join("basic/profiles/Senza titolo")).unwrap();
+        fs::create_dir_all(obs_root.join("basic/scenes")).unwrap();
+        fs::create_dir_all(obs_root.join("plugin_config/obs-websocket")).unwrap();
+
+        fs::write(
+            obs_root.join("global.ini"),
+            "[General]\nProcessPriority=Normal\n[Video]\nRenderer=OpenGL\n[Audio]\nDisableAudioDucking=false\n",
+        )
+        .unwrap();
+        fs::write(
+            obs_root.join("user.ini"),
+            "[General]\nProcessPriority=High\n[Video]\nRenderer=Direct3D 11\n\
+             [Audio]\nDisableAudioDucking=true\nLowLatencyAudioBuffering=true\n\
+             [Basic]\nProfile=Senza titolo\nSceneCollection=Senza titolo\n",
+        )
+        .unwrap();
+        fs::write(
+            obs_root.join("plugin_config/obs-websocket/config.json"),
+            r#"{"server_enabled":true,"server_port":4466,"auth_required":true,"server_password":"secret_ws_pw"}"#,
+        )
+        .unwrap();
+        fs::write(
+            obs_root.join("basic/profiles/Senza titolo/basic.ini"),
+            "[General]\nName=Senza titolo\n[SimpleOutput]\nFilePath=C:\\\\Users\\\\ucioc\\\\Videos\n",
+        )
+        .unwrap();
+        fs::write(
+            obs_root.join("basic/scenes/Senza titolo.json"),
+            r#"{
+                "name": "Senza titolo",
+                "DesktopAudioDevice1": {
+                    "id": "wasapi_output_capture",
+                    "name": "Desktop Audio",
+                    "settings": { "device_id": "default" }
+                },
+                "AuxAudioDevice1": {
+                    "id": "wasapi_input_capture",
+                    "name": "Mic/Aux",
+                    "settings": { "device_id": "{0.0.1.00000000}.{mic-uuid}" }
+                },
+                "virtual-camera": { "type2": 2, "source": "Webcam" },
+                "sources": []
+            }"#,
+        )
+        .unwrap();
+
+        let opts = MigrationOptions {
+            obs_config_root: obs_root.clone(),
+            robs_config_root: robs_root.clone(),
+            import_global: true,
+            import_profiles: true,
+            import_collections: true,
+            overwrite_existing: true,
+        };
+        ObsMigrator::migrate(&opts).expect("migration succeeds");
+
+        let profile: ProfileConfig =
+            load_toml(robs_root.join("profiles/Senza titolo.toml")).expect("load profile");
+        assert_eq!(profile.video.renderer, "Direct3D 11");
+        assert!(profile.audio_devices.disable_audio_ducking);
+        assert!(profile.audio_devices.low_latency_buffering);
+        assert_eq!(profile.audio_devices.desktop_audio_1, "default");
+        assert_eq!(profile.audio_devices.desktop_audio_2, "disabled");
+        assert_eq!(
+            profile.audio_devices.mic_aux_1,
+            "{0.0.1.00000000}.{mic-uuid}"
+        );
+        assert_eq!(profile.audio_devices.mic_aux_2, "disabled");
+        assert_eq!(profile.simple_output.recording_path, r"C:\Users\ucioc\Videos");
+        assert!(profile.websocket.enabled);
+        assert_eq!(profile.websocket.port, 4466);
+        assert!(profile.websocket.auth_enabled);
+        assert_eq!(profile.websocket.password, "secret_ws_pw");
+
+        let col: SceneCollection =
+            load_json(robs_root.join("scenes/Senza titolo.json")).expect("load collection");
+        assert!(col.modules.contains_key("virtual-camera"));
+
+        let _ = fs::remove_dir_all(&sandbox);
     }
 }
