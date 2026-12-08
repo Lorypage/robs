@@ -36,19 +36,10 @@ const MIN_WINDOW_HEIGHT: f32 = 600.0;
 /// Application window title displayed in the OS title bar.
 const APP_TITLE: &str = "ROBS Studio";
 
-/// Embedded 256×256 transparent RGBA PNG bytes for the ROBS application icon.
-const APP_ICON_PNG: &[u8] = include_bytes!("../../../docs/robs-logo-icon.png");
-
 /// Decodes the embedded ROBS application icon PNG into an [`egui::IconData`] buffer
 /// for the native window title bar and OS taskbar.
 fn load_app_icon() -> Option<egui::IconData> {
-    let rgba_image = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
-    let (width, height) = rgba_image.dimensions();
-    Some(egui::IconData {
-        rgba: rgba_image.into_raw(),
-        width,
-        height,
-    })
+    robs_app::app::build_app_icon(robs_app::app::AppIconStatus::Idle)
 }
 
 /// Builds the native `eframe` window and `wgpu` surface options.

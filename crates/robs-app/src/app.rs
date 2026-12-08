@@ -74,8 +74,265 @@ const UI_PREVIEW_DISABLED_REPAINT_INTERVAL: Duration = Duration::from_millis(100
 const IDLE_UNFOCUSED_VIDEO_PERIOD: Duration = Duration::from_millis(33);
 
 /// Video-thread tick cadence when ROBS is completely hidden/minimized AND idle (no active
-/// recording, streaming, replay buffer, or virtual cam) so games suffer zero FPS loss.
-const IDLE_HIDDEN_VIDEO_PERIOD: Duration = Duration::from_millis(250);
+/// recording, streaming, replay buffer, or virtual cam) so games suffer zero FPS loss while
+/// background global hotkeys still respond within ~100 ms.
+const IDLE_HIDDEN_VIDEO_PERIOD: Duration = Duration::from_millis(100);
+
+/// Embedded 256×256 transparent RGBA PNG bytes for the ROBS Studio application icon.
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../docs/robs-logo-icon.png");
+
+/// Visual output status reflected on the native window titlebar and OS taskbar icon
+/// (matching OBS Studio's idle / active-recording-or-live / paused-recording icon states).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AppIconStatus {
+    /// No active recording or live stream — displays the clean ROBS Studio logo.
+    #[default]
+    Idle,
+    /// Recording (unpaused) or streaming live — overlays a bold red recording dot in the top-right corner.
+    Active,
+    /// Recording is paused (and not streaming) — overlays an amber badge with white pause bars `||`.
+    Paused,
+}
+
+impl AppIconStatus {
+    /// Derives the OBS-equivalent taskbar/window icon state from engine output flags.
+    #[must_use]
+    pub const fn from_output_state(recording: bool, recording_paused: bool, streaming: bool) -> Self {
+        if streaming || (recording && !recording_paused) {
+            Self::Active
+        } else if recording && recording_paused {
+            Self::Paused
+        } else {
+            Self::Idle
+        }
+    }
+}
+
+/// Decodes the embedded ROBS Studio icon PNG and optionally composites an OBS-style
+/// top-right status badge (`Active` red recording dot or `Paused` amber pause badge).
+#[must_use]
+pub fn build_app_icon(status: AppIconStatus) -> Option<egui::IconData> {
+    let mut img = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    if width > 0 && height > 0 && status != AppIconStatus::Idle {
+        composite_icon_badge(img.as_mut(), width, height, status);
+    }
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
+/// Alpha-composites a crisp, anti-aliased top-right status badge onto a straight-alpha RGBA8 icon.
+fn composite_icon_badge(rgba: &mut [u8], width: u32, height: u32, status: AppIconStatus) {
+    let wf = width as f32;
+    let hf = height as f32;
+    let cx = wf * 0.72;
+    let cy = hf * 0.28;
+    let radius = wf.min(hf) * 0.255;
+    let aa = (wf.min(hf) / 160.0).max(1.0);
+
+    // Subtle outer drop shadow for clean separation over both orange logo teeth and dark/light taskbars.
+    let shadow_r = radius + wf.min(hf) * 0.025;
+
+    for y in 0..height {
+        let dy = (y as f32 + 0.5) - cy;
+        if dy.abs() > shadow_r + aa + 1.0 {
+            continue;
+        }
+        for x in 0..width {
+            let dx = (x as f32 + 0.5) - cx;
+            if dx.abs() > shadow_r + aa + 1.0 {
+                continue;
+            }
+            let dist = (dx * dx + dy * dy).sqrt();
+            let idx = ((y * width + x) as usize) * 4;
+
+            // 1. Soft drop shadow underneath badge.
+            if dist < shadow_r + aa {
+                let s_cov = ((shadow_r - dist) / (aa * 2.0) + 0.5).clamp(0.0, 1.0);
+                if s_cov > 0.0 {
+                    blend_rgba_over(&mut rgba[idx..idx + 4], 12, 12, 16, s_cov * 0.42);
+                }
+            }
+
+            // 2. Main circular badge fill with subtle crimson/amber rim polish.
+            if dist < radius + aa {
+                let cov = ((radius - dist) / aa + 0.5).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let norm_r = (dist / radius).clamp(0.0, 1.0);
+                    let (mut r, mut g, mut b) = match status {
+                        AppIconStatus::Active => {
+                            // Rich OBS recording red with subtle inner glow + crisp rim.
+                            let rim = ((norm_r - 0.78) / 0.22).clamp(0.0, 1.0);
+                            let cr = 248.0 - rim * 34.0;
+                            let cg = 54.0 - rim * 20.0;
+                            let cb = 54.0 - rim * 20.0;
+                            (cr, cg, cb)
+                        }
+                        AppIconStatus::Paused => {
+                            // Crisp OBS amber/gold pause circle.
+                            let rim = ((norm_r - 0.78) / 0.22).clamp(0.0, 1.0);
+                            let cr = 245.0 - rim * 25.0;
+                            let cg = 176.0 - rim * 35.0;
+                            let cb = 38.0 - rim * 18.0;
+                            (cr, cg, cb)
+                        }
+                        AppIconStatus::Idle => (0.0, 0.0, 0.0),
+                    };
+
+                    // 3. For Paused state, draw two crisp anti-aliased white vertical bars `||`.
+                    if status == AppIconStatus::Paused {
+                        let bar_half_w = radius * 0.145;
+                        let bar_half_h = radius * 0.43;
+                        let bar_offset_x = radius * 0.27;
+                        let in_y = ((bar_half_h - dy.abs()) / aa + 0.5).clamp(0.0, 1.0);
+                        let left_x =
+                            ((bar_half_w - (dx + bar_offset_x).abs()) / aa + 0.5).clamp(0.0, 1.0);
+                        let right_x =
+                            ((bar_half_w - (dx - bar_offset_x).abs()) / aa + 0.5).clamp(0.0, 1.0);
+                        let bar_cov = (left_x.max(right_x) * in_y).clamp(0.0, 1.0);
+                        if bar_cov > 0.0 {
+                            r = r * (1.0 - bar_cov) + 255.0 * bar_cov;
+                            g = g * (1.0 - bar_cov) + 255.0 * bar_cov;
+                            b = b * (1.0 - bar_cov) + 255.0 * bar_cov;
+                        }
+                    }
+
+                    blend_rgba_over(
+                        &mut rgba[idx..idx + 4],
+                        r.round().clamp(0.0, 255.0) as u8,
+                        g.round().clamp(0.0, 255.0) as u8,
+                        b.round().clamp(0.0, 255.0) as u8,
+                        cov,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Porter-Duff `SrcOver` compositing of straight-alpha `(sr, sg, sb, sa)` onto `dst` RGBA8 pixel.
+#[inline]
+fn blend_rgba_over(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: f32) {
+    let sa = sa.clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return;
+    }
+    let da = f32::from(dst[3]) / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 1e-6 {
+        dst[0] = 0;
+        dst[1] = 0;
+        dst[2] = 0;
+        dst[3] = 0;
+        return;
+    }
+    let inv_sa = 1.0 - sa;
+    dst[0] = ((f32::from(sr) * sa + f32::from(dst[0]) * da * inv_sa) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[1] = ((f32::from(sg) * sa + f32::from(dst[1]) * da * inv_sa) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[2] = ((f32::from(sb) * sa + f32::from(dst[2]) * da * inv_sa) / out_a)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+/// Pre-rendered set of ROBS application icons (`Idle`, `Active`, `Paused`) for zero-allocation
+/// taskbar and titlebar icon switching on output state transitions.
+struct AppIconSet {
+    idle: Option<Arc<egui::IconData>>,
+    active: Option<Arc<egui::IconData>>,
+    paused: Option<Arc<egui::IconData>>,
+    #[cfg(target_os = "windows")]
+    win_idle: isize,
+    #[cfg(target_os = "windows")]
+    win_active: isize,
+    #[cfg(target_os = "windows")]
+    win_paused: isize,
+}
+
+impl AppIconSet {
+    fn new() -> Self {
+        let idle = build_app_icon(AppIconStatus::Idle).map(Arc::new);
+        let active = build_app_icon(AppIconStatus::Active).map(Arc::new);
+        let paused = build_app_icon(AppIconStatus::Paused).map(Arc::new);
+
+        #[cfg(target_os = "windows")]
+        let (win_idle, win_active, win_paused) = (
+            idle.as_deref()
+                .map(win_timer::create_hicon_from_rgba)
+                .unwrap_or(0),
+            active
+                .as_deref()
+                .map(win_timer::create_hicon_from_rgba)
+                .unwrap_or(0),
+            paused
+                .as_deref()
+                .map(win_timer::create_hicon_from_rgba)
+                .unwrap_or(0),
+        );
+
+        Self {
+            idle,
+            active,
+            paused,
+            #[cfg(target_os = "windows")]
+            win_idle,
+            #[cfg(target_os = "windows")]
+            win_active,
+            #[cfg(target_os = "windows")]
+            win_paused,
+        }
+    }
+
+    /// Updates both the cross-platform `egui` viewport icon and (on Windows) the native
+    /// `WM_SETICON` `ICON_BIG` (taskbar) & `ICON_SMALL` (titlebar) handles immediately.
+    fn apply(&self, hwnd: isize, ctx: &egui::Context, status: AppIconStatus) {
+        let egui_icon = match status {
+            AppIconStatus::Idle => self.idle.as_ref(),
+            AppIconStatus::Active => self.active.as_ref(),
+            AppIconStatus::Paused => self.paused.as_ref(),
+        };
+        if let Some(icon) = egui_icon {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::clone(icon))));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let hicon = match status {
+                AppIconStatus::Idle => self.win_idle,
+                AppIconStatus::Active => self.win_active,
+                AppIconStatus::Paused => self.win_paused,
+            };
+            if hicon != 0 {
+                let target_hwnd = if hwnd != 0 {
+                    hwnd
+                } else {
+                    win_timer::find_own_main_hwnd()
+                };
+                if target_hwnd != 0 {
+                    win_timer::set_window_taskbar_and_title_icon(target_hwnd, hicon);
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = hwnd;
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for AppIconSet {
+    fn drop(&mut self) {
+        win_timer::destroy_hicon(self.win_idle);
+        win_timer::destroy_hicon(self.win_active);
+        win_timer::destroy_hicon(self.win_paused);
+    }
+}
 
 /// Interval between lightweight Win32 occlusion probes (~4 Hz, ~2 µs each).
 const OCCLUSION_CHECK_INTERVAL: Duration = Duration::from_millis(250);
@@ -232,8 +489,13 @@ mod win_timer {
     /// `THREAD_PRIORITY_NORMAL` (`0`) when idle so ROBS never preempts foreground games.
     pub const THREAD_PRIORITY_NORMAL: i32 = 0;
 
-    /// `THREAD_PRIORITY_ABOVE_NORMAL` (`1`) only while actively recording or streaming.
-    pub const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+    /// `THREAD_PRIORITY_HIGHEST` (`2`) only while actively recording/streaming so games never starve 240 FPS encode.
+    pub const THREAD_PRIORITY_HIGHEST: i32 = 2;
+
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const GW_OWNER: u32 = 4;
 
     /// Win32 `RECT` for occlusion checks.
     #[repr(C)]
@@ -253,6 +515,104 @@ mod win_timer {
         pub fn IsWindowVisible(hwnd: Handle) -> i32;
         pub fn IsIconic(hwnd: Handle) -> i32;
         pub fn GetWindowThreadProcessId(hwnd: Handle, lpdw_process_id: *mut u32) -> u32;
+        pub fn GetWindow(hwnd: Handle, u_cmd: u32) -> Handle;
+        pub fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(Handle, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        pub fn CreateIcon(
+            h_instance: Handle,
+            n_width: i32,
+            n_height: i32,
+            c_planes: u8,
+            c_bits_pixel: u8,
+            lpb_and_bits: *const u8,
+            lpb_xor_bits: *const u8,
+        ) -> Handle;
+        pub fn DestroyIcon(h_icon: Handle) -> i32;
+        pub fn SendNotifyMessageW(
+            hwnd: Handle,
+            msg: u32,
+            w_param: usize,
+            l_param: isize,
+        ) -> i32;
+    }
+
+    /// Creates a 32-bit BGRA Win32 `HICON` from straight-alpha RGBA8 [`egui::IconData`].
+    pub fn create_hicon_from_rgba(icon: &egui::IconData) -> isize {
+        let pixel_count = (icon.width as usize).saturating_mul(icon.height as usize);
+        if pixel_count == 0 || icon.rgba.len() != pixel_count * 4 {
+            return 0;
+        }
+        let mut bgra = icon.rgba.clone();
+        let mut and_mask = Vec::with_capacity(pixel_count);
+        for px in bgra.chunks_exact_mut(4) {
+            and_mask.push(px[3].wrapping_sub(u8::MAX));
+            px.swap(0, 2);
+        }
+        // SAFETY: Valid 32-bit BGRA XOR buffer and matching AND mask for `CreateIcon`.
+        let hicon = unsafe {
+            CreateIcon(
+                std::ptr::null_mut(),
+                icon.width as i32,
+                icon.height as i32,
+                1,
+                32,
+                and_mask.as_ptr(),
+                bgra.as_ptr(),
+            )
+        };
+        hicon as isize
+    }
+
+    /// Destroys a Win32 `HICON` handle created by [`create_hicon_from_rgba`].
+    pub fn destroy_hicon(hicon: isize) {
+        if hicon != 0 {
+            // SAFETY: Handle was returned by `CreateIcon` and owned exclusively by `AppIconSet`.
+            unsafe {
+                let _ = DestroyIcon(hicon as Handle);
+            }
+        }
+    }
+
+    /// Updates both `ICON_BIG` (Windows taskbar) and `ICON_SMALL` (title bar) asynchronously
+    /// via `SendNotifyMessageW` so it works cleanly even while minimized or behind a game.
+    pub fn set_window_taskbar_and_title_icon(hwnd: isize, hicon: isize) {
+        if hwnd == 0 || hicon == 0 {
+            return;
+        }
+        // SAFETY: Valid HWND and HICON; `SendNotifyMessageW` never deadlocks across threads.
+        unsafe {
+            let h = hwnd as Handle;
+            if IsWindow(h) != 0 {
+                let _ = SendNotifyMessageW(h, WM_SETICON, ICON_BIG, hicon);
+                let _ = SendNotifyMessageW(h, WM_SETICON, ICON_SMALL, hicon);
+            }
+        }
+    }
+
+    /// Finds ROBS Studio's primary top-level unowned HWND via `EnumWindows` even when unfocused.
+    pub fn find_own_main_hwnd() -> isize {
+        unsafe extern "system" fn enum_cb(hwnd: Handle, l_param: isize) -> i32 {
+            let out = unsafe { &mut *(l_param as *mut isize) };
+            let mut pid: u32 = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid == std::process::id() {
+                let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+                let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+                if owner.is_null() && visible {
+                    *out = hwnd as isize;
+                    return 0;
+                }
+            }
+            1
+        }
+        let mut found: isize = 0;
+        // SAFETY: Callback writes only into stack `found` pointer during synchronous `EnumWindows`.
+        unsafe {
+            let _ = EnumWindows(enum_cb, (&mut found as *mut isize) as isize);
+        }
+        found
     }
 
     /// Captures ROBS's main window handle when focused so background occlusion checks can tell
@@ -444,6 +804,7 @@ impl FrameWakeupThread {
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicIsize::new(0)),
+            None,
         )
     }
 
@@ -458,6 +819,7 @@ impl FrameWakeupThread {
         ui_focused: Arc<AtomicBool>,
         ui_minimized: Arc<AtomicBool>,
         robs_hwnd: Arc<AtomicIsize>,
+        app_icons: Arc<AppIconSet>,
     ) -> Self {
         Self::spawn_internal(
             ctx,
@@ -467,6 +829,7 @@ impl FrameWakeupThread {
             ui_focused,
             ui_minimized,
             robs_hwnd,
+            Some(app_icons),
         )
     }
 
@@ -479,6 +842,7 @@ impl FrameWakeupThread {
         ui_focused: Arc<AtomicBool>,
         ui_minimized: Arc<AtomicBool>,
         robs_hwnd: Arc<AtomicIsize>,
+        app_icons: Option<Arc<AppIconSet>>,
     ) -> Self {
         let epoch = Instant::now();
         let target_period_ns = Arc::new(AtomicU64::new(clamp_wakeup_period_ns(initial_period)));
@@ -507,6 +871,8 @@ impl FrameWakeupThread {
             .spawn(move || {
                 #[cfg(target_os = "windows")]
                 let mut elevated_priority = false;
+                let mut active_timer_res: Option<HighResTimerGuard> = None;
+                let mut last_bg_icon_status = AppIconStatus::Idle;
 
                 #[cfg(target_os = "windows")]
                 let _timer_guard = {
@@ -628,17 +994,26 @@ impl FrameWakeupThread {
                         let mut video_gen_now = last_painted_video_gen;
                         if let Some(mut rt) = rt_arc.try_lock_for(Duration::from_millis(12)) {
                             // Keep video thread target FPS synchronized with profile even while unfocused/minimized.
-                            let (desired_fps, any_output, preview_enabled) = {
+                            let (desired_fps, mut any_output, preview_enabled, mut icon_status) = {
                                 let eng = rt.engine.read();
                                 let rec = eng.recording && !eng.recording_paused;
                                 let out = rec
                                     || eng.streaming
                                     || eng.replay_buffer_active
                                     || eng.virtual_cam_active;
-                                (eng.profile.video.fps(), out, eng.global.ui.preview_enabled)
+                                let icon = AppIconStatus::from_output_state(
+                                    eng.recording,
+                                    eng.recording_paused,
+                                    eng.streaming,
+                                );
+                                (
+                                    eng.profile.video.fps(),
+                                    out,
+                                    eng.global.ui.preview_enabled,
+                                    icon,
+                                )
                             };
                             desired_fps_now = desired_fps;
-                            output_active_last = any_output;
                             preview_enabled_now = preview_enabled;
                             let desired_period = FramePacer::target_period(desired_fps);
                             period_clone.store(
@@ -655,22 +1030,6 @@ impl FrameWakeupThread {
                                 );
                             }
 
-                            // Only elevate thread priority while actually recording/streaming so
-                            // idle ROBS never preempts foreground games.
-                            #[cfg(target_os = "windows")]
-                            if any_output != elevated_priority {
-                                elevated_priority = any_output;
-                                unsafe {
-                                    let cur = win_timer::GetCurrentThread();
-                                    let prio = if elevated_priority {
-                                        win_timer::THREAD_PRIORITY_ABOVE_NORMAL
-                                    } else {
-                                        win_timer::THREAD_PRIORITY_NORMAL
-                                    };
-                                    let _ = win_timer::SetThreadPriority(cur, prio);
-                                }
-                            }
-
                             rt.set_preview_hidden(is_hidden || !preview_enabled);
                             rt.tick_and_render(dt_sec, None);
                             video_gen_now = rt.video_frame_generation();
@@ -684,6 +1043,70 @@ impl FrameWakeupThread {
                                     if let Some(mut hk) = hk_arc.try_lock() {
                                         hk.poll_background(&mut rt);
                                     }
+                                }
+                                // Immediately re-read output & icon state after background hotkey
+                                // dispatch so starting 240 FPS recording from inside a game takes
+                                // effect on this exact tick with zero extra sleep latency.
+                                let (post_out, post_icon) = {
+                                    let eng = rt.engine.read();
+                                    let rec = eng.recording && !eng.recording_paused;
+                                    let out = rec
+                                        || eng.streaming
+                                        || eng.replay_buffer_active
+                                        || eng.virtual_cam_active;
+                                    let icon = AppIconStatus::from_output_state(
+                                        eng.recording,
+                                        eng.recording_paused,
+                                        eng.streaming,
+                                    );
+                                    (out, icon)
+                                };
+                                if post_out && !any_output {
+                                    rt.set_capture_period_override_ns(
+                                        desired_period.as_nanos() as u64,
+                                    );
+                                    next_wake = tick_now;
+                                }
+                                any_output = post_out;
+                                icon_status = post_icon;
+                            }
+
+                            output_active_last = any_output;
+
+                            // Hold 1 ms Windows timer resolution and HIGHEST thread priority ONLY
+                            // while actively recording/streaming/replay so background 240 FPS
+                            // recording never drops frames and idle ROBS never competes with games.
+                            if any_output {
+                                if active_timer_res.is_none() {
+                                    active_timer_res = Some(HighResTimerGuard::acquire());
+                                }
+                            } else if active_timer_res.is_some() {
+                                active_timer_res = None;
+                            }
+                            #[cfg(target_os = "windows")]
+                            if any_output != elevated_priority {
+                                elevated_priority = any_output;
+                                unsafe {
+                                    let cur = win_timer::GetCurrentThread();
+                                    let prio = if elevated_priority {
+                                        win_timer::THREAD_PRIORITY_HIGHEST
+                                    } else {
+                                        win_timer::THREAD_PRIORITY_NORMAL
+                                    };
+                                    let _ = win_timer::SetThreadPriority(cur, prio);
+                                }
+                            }
+
+                            // Update OS taskbar & window icon immediately on recording/pause/live
+                            // transitions even when ROBS is minimized or behind a fullscreen game.
+                            if icon_status != last_bg_icon_status {
+                                last_bg_icon_status = icon_status;
+                                if let Some(ref icons) = app_icons {
+                                    icons.apply(
+                                        robs_hwnd.load(Ordering::Relaxed),
+                                        &ctx,
+                                        icon_status,
+                                    );
                                 }
                             }
                         }
@@ -958,6 +1381,12 @@ pub struct RobsApp {
     ui_minimized: Arc<AtomicBool>,
     /// Cached native Win32 HWND of ROBS Studio for occlusion detection behind fullscreen games.
     robs_hwnd: Arc<AtomicIsize>,
+    /// Pre-built idle / recording-active / recording-paused taskbar & window icons.
+    app_icons: Arc<AppIconSet>,
+    /// Most recently applied taskbar/window icon status to avoid redundant `WM_SETICON` calls.
+    last_icon_status: AppIconStatus,
+    /// Last HWND onto which `last_icon_status` was applied so frame-1 HWND discovery syncs immediately.
+    last_icon_hwnd: isize,
     /// Timestamp of the previous fallback runtime frame tick (only used if video thread unavailable).
     last_frame: Instant,
     /// Non-blocking FPS pacer enforcing the configured `profile.video.fps()` ceiling.
@@ -1068,6 +1497,7 @@ impl RobsApp {
         let ui_focused = Arc::new(AtomicBool::new(true));
         let ui_minimized = Arc::new(AtomicBool::new(false));
         let robs_hwnd = Arc::new(AtomicIsize::new(0));
+        let app_icons = Arc::new(AppIconSet::new());
         let wakeup_thread = FrameWakeupThread::spawn_video_loop(
             cc.egui_ctx.clone(),
             initial_target_period,
@@ -1076,6 +1506,7 @@ impl RobsApp {
             Arc::clone(&ui_focused),
             Arc::clone(&ui_minimized),
             Arc::clone(&robs_hwnd),
+            Arc::clone(&app_icons),
         );
 
         Self {
@@ -1085,6 +1516,9 @@ impl RobsApp {
             ui_focused,
             ui_minimized,
             robs_hwnd,
+            app_icons,
+            last_icon_status: AppIconStatus::Idle,
+            last_icon_hwnd: 0,
             last_frame: Instant::now(),
             frame_pacer: if wakeup_thread.worker.is_some() {
                 FramePacer::new_passive()
@@ -1276,10 +1710,17 @@ impl eframe::App for RobsApp {
         self.ui_focused.store(focused, Ordering::Relaxed);
         self.ui_minimized.store(minimized, Ordering::Relaxed);
         #[cfg(target_os = "windows")]
-        if focused {
-            let hwnd = win_timer::current_foreground_if_owned();
-            if hwnd != 0 {
-                self.robs_hwnd.store(hwnd, Ordering::Relaxed);
+        {
+            if focused {
+                let hwnd = win_timer::current_foreground_if_owned();
+                if hwnd != 0 {
+                    self.robs_hwnd.store(hwnd, Ordering::Relaxed);
+                }
+            } else if self.robs_hwnd.load(Ordering::Relaxed) == 0 {
+                let hwnd = win_timer::find_own_main_hwnd();
+                if hwnd != 0 {
+                    self.robs_hwnd.store(hwnd, Ordering::Relaxed);
+                }
             }
         }
 
@@ -1345,6 +1786,20 @@ impl eframe::App for RobsApp {
                 self.last_window_title = desired_title.clone();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title));
             }
+        }
+
+        // Keep native taskbar and titlebar icon badge synchronized with recording/pause/live state.
+        let desired_icon_status = {
+            let eng = runtime.engine.read();
+            AppIconStatus::from_output_state(eng.recording, eng.recording_paused, eng.streaming)
+        };
+        let current_hwnd = self.robs_hwnd.load(Ordering::Relaxed);
+        if desired_icon_status != self.last_icon_status
+            || (current_hwnd != 0 && current_hwnd != self.last_icon_hwnd)
+        {
+            self.last_icon_status = desired_icon_status;
+            self.last_icon_hwnd = current_hwnd;
+            self.app_icons.apply(current_hwnd, &ctx, desired_icon_status);
         }
 
         // Reapply OBS theme whenever Theme, Style, Density, or Font Scale changes (including live
@@ -2410,5 +2865,38 @@ mod tests {
                 "panel height drifted on frame {frame_idx}: first={first}, current={h}"
             );
         }
+    }
+
+    #[test]
+    fn app_icon_status_and_recording_pause_badges_render_crisply() {
+        assert_eq!(AppIconStatus::from_output_state(false, false, false), AppIconStatus::Idle);
+        assert_eq!(AppIconStatus::from_output_state(true, false, false), AppIconStatus::Active);
+        assert_eq!(AppIconStatus::from_output_state(true, true, false), AppIconStatus::Paused);
+        assert_eq!(AppIconStatus::from_output_state(false, false, true), AppIconStatus::Active);
+        assert_eq!(AppIconStatus::from_output_state(true, true, true), AppIconStatus::Active);
+
+        let idle = build_app_icon(AppIconStatus::Idle).expect("idle icon");
+        let active = build_app_icon(AppIconStatus::Active).expect("active icon");
+        let paused = build_app_icon(AppIconStatus::Paused).expect("paused icon");
+        assert_eq!((idle.width, idle.height), (active.width, active.height));
+        assert_eq!((idle.width, idle.height), (paused.width, paused.height));
+
+        // Sample center of top-right badge `(0.72 * W, 0.28 * H)`:
+        let cx = (active.width as f32 * 0.72) as usize;
+        let cy = (active.height as f32 * 0.28) as usize;
+        let idx = (cy * active.width as usize + cx) * 4;
+        // Active badge center must be vibrant opaque recording red.
+        assert!(active.rgba[idx] > 220, "active red channel too low: {}", active.rgba[idx]);
+        assert!(active.rgba[idx + 1] < 80, "active green channel too high: {}", active.rgba[idx + 1]);
+        assert!(active.rgba[idx + 2] < 80, "active blue channel too high: {}", active.rgba[idx + 2]);
+        assert_eq!(active.rgba[idx + 3], 255);
+
+        // Paused badge must have amber background at center and crisp white pause bar offset left/right.
+        assert!(paused.rgba[idx] > 210);
+        assert!(paused.rgba[idx + 1] > 140);
+        assert_eq!(paused.rgba[idx + 3], 255);
+        let bar_x = (paused.width as f32 * (0.72 - 0.255 * 0.27)) as usize;
+        let bar_idx = (cy * paused.width as usize + bar_x) * 4;
+        assert!(paused.rgba[bar_idx] > 240 && paused.rgba[bar_idx + 1] > 240 && paused.rgba[bar_idx + 2] > 240);
     }
 }
