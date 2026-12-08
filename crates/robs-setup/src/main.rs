@@ -16,7 +16,16 @@ use robs_setup::{
 };
 use tracing_subscriber::EnvFilter;
 
-/// Resolves the target directory when `--uninstall` is invoked without `--install-dir`.
+/// Returns `true` when the currently running binary is named `uninstall.exe` (case-insensitive).
+fn is_running_as_uninstaller() -> bool {
+    std::env::current_exe().ok().is_some_and(|exe| {
+        exe.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("uninstall.exe"))
+    })
+}
+
+/// Resolves the target directory when uninstalling without `--install-dir`.
 ///
 /// If running from an installed `uninstall.exe`, defaults to the directory containing
 /// `uninstall.exe`; otherwise falls back to [`default_install_dir`].
@@ -25,12 +34,8 @@ fn resolve_uninstall_dir(explicit: Option<PathBuf>) -> PathBuf {
         return dir;
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        let is_installed_uninstaller = exe
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("uninstall.exe"));
-        if is_installed_uninstaller {
+    if is_running_as_uninstaller() {
+        if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
                 return parent.to_path_buf();
             }
@@ -38,6 +43,74 @@ fn resolve_uninstall_dir(explicit: Option<PathBuf>) -> PathBuf {
     }
 
     default_install_dir()
+}
+
+/// Displays a native Win32 MessageBox (no console window required) returning the Win32 button ID.
+#[cfg(windows)]
+fn show_windows_message_box(title: &str, message: &str, flags: u32) -> i32 {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut std::ffi::c_void,
+            lp_text: *const u16,
+            lp_caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+
+    let mut title_w: Vec<u16> = title.encode_utf16().collect();
+    title_w.push(0);
+    let mut msg_w: Vec<u16> = message.encode_utf16().collect();
+    msg_w.push(0);
+
+    // SAFETY: Both pointers reference NUL-terminated UTF-16 buffers alive across the call.
+    unsafe { MessageBoxW(std::ptr::null_mut(), msg_w.as_ptr(), title_w.as_ptr(), flags) }
+}
+
+/// Prompts the user to confirm uninstallation on Windows (returns `true` to proceed).
+#[cfg(windows)]
+fn confirm_uninstall_dialog(install_dir: &std::path::Path) -> bool {
+    const MB_YESNO: u32 = 0x0000_0004;
+    const MB_ICONQUESTION: u32 = 0x0000_0020;
+    const MB_DEFBUTTON2: u32 = 0x0000_0100;
+    const IDYES: i32 = 6;
+
+    let msg = format!(
+        "Are you sure you want to uninstall ROBS Studio from:\n{}\n\n\
+         Your profiles, settings, and scene collections in %APPDATA%\\robs will be preserved.",
+        install_dir.display()
+    );
+    show_windows_message_box(
+        "Uninstall ROBS Studio",
+        &msg,
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+    ) == IDYES
+}
+
+/// Displays the uninstall outcome dialog on Windows.
+#[cfg(windows)]
+fn show_uninstall_result_dialog(result: &Result<Vec<String>, String>) {
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONINFORMATION: u32 = 0x0000_0040;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+
+    match result {
+        Ok(_) => {
+            show_windows_message_box(
+                "ROBS Studio Uninstalled",
+                "ROBS Studio has been completely removed from your computer.\n\n\
+                 Your user configuration and scenes in %APPDATA%\\robs were preserved.",
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+        Err(err) => {
+            show_windows_message_box(
+                "ROBS Studio Uninstall Failed",
+                &format!("Could not finish uninstalling ROBS Studio:\n\n{err}"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -61,9 +134,21 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if args.uninstall {
+    if args.uninstall || is_running_as_uninstaller() {
         let install_dir = resolve_uninstall_dir(args.install_dir);
-        return match execute_uninstall(&install_dir) {
+        #[cfg(windows)]
+        if !args.silent && !confirm_uninstall_dialog(&install_dir) {
+            return ExitCode::SUCCESS;
+        }
+
+        let outcome = execute_uninstall(&install_dir);
+
+        #[cfg(windows)]
+        if !args.silent {
+            show_uninstall_result_dialog(&outcome);
+        }
+
+        return match outcome {
             Ok(log) => {
                 println!("=== ROBS Studio Uninstall ===");
                 for line in log {

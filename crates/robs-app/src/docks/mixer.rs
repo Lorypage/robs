@@ -18,6 +18,8 @@
 //!   `Gear` (Advanced Audio Properties) and `MoreVert` (Vertical/Horizontal Layout toggle,
 //!   Unhide All, Show Hidden Sources).
 
+use std::collections::HashSet;
+
 use egui::{
     Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Popup,
     PopupCloseBehavior, Rect, Response, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui,
@@ -25,9 +27,11 @@ use egui::{
 };
 use robs_audio::fader::{FaderCurve, db_to_mul, mul_to_db};
 use robs_audio::volmeter::{ChannelMeter, VolmeterSnapshot};
-use robs_core::ids::SourceId;
+use robs_core::engine::StudioEngine;
+use robs_core::ids::{SceneId, SourceId};
+use robs_core::scene::SceneItem;
 use robs_core::source::SourceRecord;
-use robs_core::{AccessibilityConfig, MonitoringType};
+use robs_core::{AccessibilityConfig, MonitoringType, SourceKind};
 
 use crate::icons::{Icon, flat_icon_button};
 use crate::menubar::{copy_source_filters, paste_source_filters};
@@ -320,9 +324,146 @@ impl MixerEntry {
     }
 }
 
+/// Returns `true` if `source` effectively produces OBS Studio 32.0.2 Audio Mixer output.
+///
+/// - `"browser_source"` produces mixer audio only when `settings.reroute_audio` is `true`
+///   ("Control audio via OBS").
+/// - `"game_capture"` produces mixer audio when `settings.capture_audio` is `true`
+///   ("Capture Audio (BETA)"), even if an older migrated JSON lacked `SourceCaps::AUDIO`.
+/// - All other sources produce mixer audio when [`SourceRecord::has_audio`] is `true`.
+#[must_use]
+fn source_has_effective_mixer_audio(source: &SourceRecord) -> bool {
+    match source.type_id.as_str() {
+        "browser_source" => source.settings.get_bool("reroute_audio"),
+        "game_capture" => source.settings.get_bool("capture_audio"),
+        _ => source.has_audio(),
+    }
+}
+
+/// Recursively collects every [`SourceId`] referenced by `items` and nested `group_children`.
+fn collect_referenced_source_ids(items: &[SceneItem], out: &mut HashSet<SourceId>) {
+    for item in items {
+        out.insert(item.source_id);
+        if let Some(children) = &item.group_children {
+            collect_referenced_source_ids(children, out);
+        }
+    }
+}
+
+/// Recursively collects every [`SourceId`] referenced by visible items, visible groups,
+/// and visible nested scenes.
+fn collect_visible_scene_source_ids(
+    engine: &StudioEngine,
+    items: &[SceneItem],
+    visited_scenes: &mut HashSet<SceneId>,
+    out: &mut HashSet<SourceId>,
+) {
+    for item in items {
+        if !item.visible {
+            continue;
+        }
+        out.insert(item.source_id);
+        if let Some(children) = &item.group_children {
+            collect_visible_scene_source_ids(engine, children, visited_scenes, out);
+        }
+        let target_scene_id = SceneId::from_uuid(item.source_id.as_uuid());
+        let nested_scene = engine.get_scene(target_scene_id).or_else(|| {
+            let is_scene_source = engine
+                .get_source(item.source_id)
+                .is_some_and(|rec| rec.kind == SourceKind::Scene || rec.type_id == "scene");
+            if is_scene_source {
+                engine.collection.scenes.iter().find(|s| s.name == item.name)
+            } else {
+                None
+            }
+        });
+        if let Some(nested) = nested_scene {
+            if visited_scenes.insert(nested.id) {
+                collect_visible_scene_source_ids(engine, &nested.items, visited_scenes, out);
+            }
+        }
+    }
+}
+
+/// Extracts audio-capable mixer entries following exact OBS Studio 32.0.2 visibility rules.
+///
+/// A source appears in the Audio Mixer iff:
+/// 1. It effectively produces OBS mixer audio (`browser_source` only when `reroute_audio` is
+///    `true`, `game_capture` when `capture_audio` is `true`, and otherwise `source.has_audio()`).
+/// 2. It is either a Global Audio Channel (`obs_global_channel` non-empty or unreferenced by any
+///    scene/group) OR currently visible in the active Program scene or active Transition scenes
+///    (recursing into visible groups and visible nested scenes).
+///
+/// Counts hidden audio sources, excludes hidden entries unless `show_hidden` is `true`, and
+/// orders pinned sources first while preserving relative collection order.
+fn collect_mixer_entries_for_engine(
+    engine: &StudioEngine,
+    show_hidden: bool,
+) -> (Vec<MixerEntry>, usize) {
+    let mut all_scene_referenced = HashSet::new();
+    for scene in &engine.collection.scenes {
+        collect_referenced_source_ids(&scene.items, &mut all_scene_referenced);
+    }
+
+    let mut active_scene_sources = HashSet::new();
+    let mut visited_scenes = HashSet::new();
+    let mut active_scene_ids = Vec::with_capacity(3);
+    if let Some(program_id) = engine.collection.current_scene {
+        active_scene_ids.push(program_id);
+    }
+    if let Some(tr) = &engine.active_transition {
+        if !active_scene_ids.contains(&tr.from_scene) {
+            active_scene_ids.push(tr.from_scene);
+        }
+        if !active_scene_ids.contains(&tr.to_scene) {
+            active_scene_ids.push(tr.to_scene);
+        }
+    }
+    for scene_id in active_scene_ids {
+        if visited_scenes.insert(scene_id) {
+            if let Some(scene) = engine.get_scene(scene_id) {
+                collect_visible_scene_source_ids(
+                    engine,
+                    &scene.items,
+                    &mut visited_scenes,
+                    &mut active_scene_sources,
+                );
+            }
+        }
+    }
+
+    let mut hidden_count = 0usize;
+    let mut entries = Vec::new();
+
+    for source in &engine.collection.sources {
+        if !source_has_effective_mixer_audio(source) {
+            continue;
+        }
+        let is_global = !source.settings.get_str("obs_global_channel").is_empty()
+            || !all_scene_referenced.contains(&source.id);
+        let is_active_in_scene = active_scene_sources.contains(&source.id);
+        if !is_global && !is_active_in_scene {
+            continue;
+        }
+
+        if source.audio.hidden_in_mixer {
+            hidden_count += 1;
+            if !show_hidden {
+                continue;
+            }
+        }
+        entries.push(MixerEntry::from_source(source));
+    }
+
+    // Stable sort keeps pinned sources at the front while preserving order within each group.
+    entries.sort_by_key(|entry| !entry.pinned_in_mixer);
+    (entries, hidden_count)
+}
+
 /// Extracts audio-capable mixer entries, counts hidden audio sources, filters
 /// hidden entries unless `show_hidden` is `true`, and orders pinned sources first
 /// while preserving relative collection order.
+#[cfg_attr(not(test), allow(dead_code))]
 fn collect_mixer_entries(sources: &[SourceRecord], show_hidden: bool) -> (Vec<MixerEntry>, usize) {
     let mut hidden_count = 0usize;
     let mut entries = Vec::new();
@@ -397,10 +538,8 @@ pub fn render_audio_mixer_dock(
 ) {
     let (entries, hidden_count, mixer_vertical, show_dock_toolbars, accessibility) = {
         let engine = runtime.engine.read();
-        let (entries, hidden_count) = collect_mixer_entries(
-            &engine.collection.sources,
-            ui_state.show_hidden_mixer_sources,
-        );
+        let (entries, hidden_count) =
+            collect_mixer_entries_for_engine(&engine, ui_state.show_hidden_mixer_sources);
         (
             entries,
             hidden_count,
@@ -2095,5 +2234,208 @@ mod tests {
         let muted_cb = resolve_meter_palette(&cb, true);
         assert_eq!(muted_cb.bg_nom, MUTED_BG_NOMINAL);
         assert_eq!(muted_cb.fg_nom, MUTED_FG_NOMINAL);
+    }
+
+    #[test]
+    fn collect_mixer_entries_for_engine_matches_obs_32_visibility_rules() {
+        use robs_core::ActiveTransition;
+
+        let mut engine = StudioEngine::new_default();
+        let main_scene_id = engine.collection.current_scene.expect("default scene");
+        let brb_scene_id = engine.create_scene("BRB").expect("BRB scene");
+        let nested_scene_id = engine.create_scene("Nested Audio").expect("Nested scene");
+
+        // 1. Global audio channels: one explicitly tagged, one unreferenced legacy global.
+        let global_desktop_id = engine
+            .create_source(
+                "audio_output_capture",
+                "Desktop Audio",
+                SourceKind::Input,
+                SourceCaps::AUDIO,
+            )
+            .unwrap();
+        engine
+            .get_source_mut(global_desktop_id)
+            .unwrap()
+            .settings
+            .set_str("obs_global_channel", "DesktopAudioDevice1");
+
+        let legacy_global_mic_id = engine
+            .create_source(
+                "audio_input_capture",
+                "Legacy Global Mic",
+                SourceKind::Input,
+                SourceCaps::AUDIO,
+            )
+            .unwrap();
+
+        // 2. Active scene visible audio source vs hidden audio source.
+        let visible_media_id = engine
+            .create_source(
+                "media_source",
+                "Visible Video",
+                SourceKind::Input,
+                SourceCaps::VIDEO | SourceCaps::AUDIO,
+            )
+            .unwrap();
+        engine
+            .add_source_to_scene(main_scene_id, visible_media_id)
+            .unwrap();
+
+        let hidden_media_id = engine
+            .create_source(
+                "media_source",
+                "Hidden Video",
+                SourceKind::Input,
+                SourceCaps::VIDEO | SourceCaps::AUDIO,
+            )
+            .unwrap();
+        let hidden_item_id = engine
+            .add_source_to_scene(main_scene_id, hidden_media_id)
+            .unwrap();
+        engine
+            .set_item_visible(main_scene_id, hidden_item_id, false)
+            .unwrap();
+
+        // 3. Inactive scene audio source must NOT appear while BRB is not active.
+        let brb_music_id = engine
+            .create_source(
+                "media_source",
+                "BRB Music",
+                SourceKind::Input,
+                SourceCaps::AUDIO,
+            )
+            .unwrap();
+        engine
+            .add_source_to_scene(brb_scene_id, brb_music_id)
+            .unwrap();
+
+        // 4. Visible `game_capture` with `capture_audio: true` MUST appear even without
+        //    `SourceCaps::AUDIO` persisted on `caps`.
+        let game_with_audio_id = engine
+            .create_source(
+                "game_capture",
+                "Game With Audio",
+                SourceKind::Input,
+                SourceCaps::VIDEO,
+            )
+            .unwrap();
+        engine
+            .get_source_mut(game_with_audio_id)
+            .unwrap()
+            .settings
+            .set_bool("capture_audio", true);
+        engine
+            .add_source_to_scene(main_scene_id, game_with_audio_id)
+            .unwrap();
+
+        let game_no_audio_id = engine
+            .create_source(
+                "game_capture",
+                "Game Silent",
+                SourceKind::Input,
+                SourceCaps::VIDEO,
+            )
+            .unwrap();
+        engine
+            .add_source_to_scene(main_scene_id, game_no_audio_id)
+            .unwrap();
+
+        // 5. `browser_source`: only appears when `reroute_audio: true`, even if `SourceCaps::AUDIO`
+        //    was set on `caps`.
+        let browser_no_reroute_id = engine
+            .create_source(
+                "browser_source",
+                "Browser Default",
+                SourceKind::Input,
+                SourceCaps::VIDEO | SourceCaps::AUDIO,
+            )
+            .unwrap();
+        engine
+            .add_source_to_scene(main_scene_id, browser_no_reroute_id)
+            .unwrap();
+
+        let browser_rerouted_id = engine
+            .create_source(
+                "browser_source",
+                "Browser Alerts",
+                SourceKind::Input,
+                SourceCaps::VIDEO,
+            )
+            .unwrap();
+        engine
+            .get_source_mut(browser_rerouted_id)
+            .unwrap()
+            .settings
+            .set_bool("reroute_audio", true);
+        engine
+            .add_source_to_scene(main_scene_id, browser_rerouted_id)
+            .unwrap();
+
+        // 6. Visible nested scene audio source MUST appear.
+        let nested_audio_id = engine
+            .create_source(
+                "process_audio_capture",
+                "Nested Discord",
+                SourceKind::Input,
+                SourceCaps::AUDIO,
+            )
+            .unwrap();
+        engine
+            .add_source_to_scene(nested_scene_id, nested_audio_id)
+            .unwrap();
+        let nested_scene_source_id = SourceId::from_uuid(nested_scene_id.as_uuid());
+        let mut nested_rec = SourceRecord::new(
+            "scene",
+            "Nested Audio",
+            SourceKind::Scene,
+            SourceCaps::VIDEO | SourceCaps::COMPOSITE,
+        );
+        nested_rec.id = nested_scene_source_id;
+        engine.collection.sources.push(nested_rec);
+        engine
+            .add_source_to_scene(main_scene_id, nested_scene_source_id)
+            .unwrap();
+
+        let (entries, hidden_count) = collect_mixer_entries_for_engine(&engine, false);
+        assert_eq!(hidden_count, 0);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"Desktop Audio"));
+        assert!(names.contains(&"Legacy Global Mic"));
+        assert!(names.contains(&"Visible Video"));
+        assert!(names.contains(&"Game With Audio"));
+        assert!(names.contains(&"Browser Alerts"));
+        assert!(names.contains(&"Nested Discord"));
+
+        assert!(!names.contains(&"Hidden Video"));
+        assert!(!names.contains(&"BRB Music"));
+        assert!(!names.contains(&"Game Silent"));
+        assert!(!names.contains(&"Browser Default"));
+
+        // 7. During an active transition Main -> BRB, BRB Music also becomes visible in mixer.
+        let tr_id = engine
+            .collection
+            .current_transition
+            .expect("default transition");
+        engine.active_transition = Some(ActiveTransition::new_auto(
+            tr_id,
+            main_scene_id,
+            brb_scene_id,
+            300,
+        ));
+        let (tr_entries, _) = collect_mixer_entries_for_engine(&engine, false);
+        let tr_names: Vec<&str> = tr_entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(tr_names.contains(&"BRB Music"));
+        assert!(tr_names.contains(&"Visible Video"));
+        assert!(tr_names.contains(&"Desktop Audio"));
+        assert!(tr_names.contains(&"Legacy Global Mic"));
+        assert!(!tr_names.contains(&"Browser Default"));
+        assert!(!tr_names.contains(&"Hidden Video"));
+        let _ = (
+            global_desktop_id,
+            legacy_global_mic_id,
+            game_no_audio_id,
+            browser_no_reroute_id,
+        );
     }
 }

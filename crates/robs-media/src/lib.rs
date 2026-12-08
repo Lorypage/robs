@@ -13,6 +13,7 @@ pub mod encoder;
 pub mod error;
 pub mod flv_mux;
 pub mod interleaver;
+pub mod mf_recorder;
 pub mod mp4_mux;
 pub mod output;
 pub mod packet;
@@ -28,6 +29,9 @@ pub use crate::encoder::{
 pub use crate::error::{MediaError, MediaResult};
 pub use crate::flv_mux::{FlvMuxer, encode_audio_tag_payload, encode_video_tag_payload};
 pub use crate::interleaver::PacketInterleaver;
+pub use crate::mf_recorder::{
+    MfMp4Recorder, MfRecorderConfig, MfRecorderStats, format_obs_filename, rgba_to_nv12,
+};
 pub use crate::mp4_mux::{
     HybridMp4Config, HybridMp4Muxer, Mp4AudioTrackConfig, Mp4FinalStats, Mp4Flavor,
     Mp4VideoTrackConfig,

@@ -36,16 +36,19 @@ use robs_core::{
 use robs_gpu::{GpuContext, SceneCompositor};
 use robs_media::{
     AudioCodec, AudioEncoder, AudioEncoderConfig, EncoderPacket, HybridMp4Config, HybridMp4Muxer,
-    MjpegVideoEncoder, MonotonicTimer, Mp4AudioTrackConfig, Mp4Flavor, Mp4VideoTrackConfig,
-    NalPriority, PacketKind, PcmS16AudioEncoder, RecordingSession, ReplayBuffer,
-    ReplayBufferConfig, ServiceRegistry, SyntheticH264Encoder, VideoCodec, VideoEncoder,
-    VideoEncoderConfig,
+    MfMp4Recorder, MfRecorderConfig, MjpegVideoEncoder, MonotonicTimer, Mp4AudioTrackConfig,
+    Mp4Flavor, Mp4VideoTrackConfig, NalPriority, PacketKind, PcmS16AudioEncoder, RecordingSession,
+    ReplayBuffer, ReplayBufferConfig, ServiceRegistry, SyntheticH264Encoder, VideoCodec,
+    VideoEncoder, VideoEncoderConfig, format_obs_filename,
 };
 use robs_migrate::{
     MigrationOptions, MigrationReport, ObsMigrator, default_robs_config_dir,
 };
 use robs_sources::{SourceRegistry, SourceRuntime};
-use robs_websocket::{WebSocketServerHandle, WsServerConfig, start_server};
+use robs_websocket::{
+    McpRuntimeCommand, McpServerConfig, McpServerHandle, WebSocketServerHandle, WsServerConfig,
+    start_mcp_server, start_server,
+};
 use sysinfo::{ProcessesToUpdate, System, get_current_pid};
 use tracing::{debug, info, warn};
 
@@ -346,6 +349,10 @@ pub struct StudioRuntime {
     pub websocket_running: bool,
     /// Bound socket address string of the running WebSocket server, if active.
     pub websocket_addr: Option<String>,
+    /// Whether the embedded MCP (Model Context Protocol) HTTP server for AI editing is listening.
+    pub mcp_running: bool,
+    /// Bound socket address string of the running MCP HTTP server, if active.
+    pub mcp_addr: Option<String>,
     /// Current memory footprint of packets cached in the replay buffer, in bytes.
     pub replay_buffer_bytes: usize,
     /// Report from automatic first-run or manual OBS Studio migration, if any.
@@ -358,6 +365,12 @@ pub struct StudioRuntime {
     audio_captures: HashMap<SourceId, Box<dyn AudioCaptureSession>>,
     source_showing: HashMap<SourceId, bool>,
     recording_session: Option<RecordingSession>,
+    mf_recorder: Option<MfMp4Recorder>,
+    mf_output_path: Option<PathBuf>,
+    mf_video_fps: u32,
+    mf_video_frame_idx: u64,
+    mf_video_accum_sec: f64,
+    mf_audio_sample_idx: u64,
     video_encoder: Option<ActiveVideoEncoder>,
     audio_encoder: Option<PcmS16AudioEncoder>,
     encode_rgba_scratch: Vec<u8>,
@@ -372,6 +385,7 @@ pub struct StudioRuntime {
     elapsed_sec: f32,
     tokio_rt: tokio::runtime::Runtime,
     ws_handle: Option<WebSocketServerHandle>,
+    mcp_handle: Option<McpServerHandle>,
 }
 
 impl Default for StudioRuntime {
@@ -408,6 +422,11 @@ impl StudioRuntime {
             if let Err(err) = runtime.toggle_websocket_server() {
                 warn!(error = %err, "failed to autostart embedded WebSocket server");
             }
+        }
+
+        // Start the embedded local-only MCP HTTP server (127.0.0.1:4456/mcp) for AI control.
+        if let Err(err) = runtime.toggle_mcp_server() {
+            debug!(error = %err, "embedded MCP server autostart skipped");
         }
 
         runtime
@@ -460,6 +479,8 @@ impl StudioRuntime {
             config_dir: dir,
             websocket_running: false,
             websocket_addr: None,
+            mcp_running: false,
+            mcp_addr: None,
             replay_buffer_bytes: 0,
             auto_migrated_report: None,
             capture_backend: default_platform_backend(),
@@ -469,6 +490,12 @@ impl StudioRuntime {
             audio_captures: HashMap::new(),
             source_showing: HashMap::new(),
             recording_session: None,
+            mf_recorder: None,
+            mf_output_path: None,
+            mf_video_fps: 60,
+            mf_video_frame_idx: 0,
+            mf_video_accum_sec: 0.0,
+            mf_audio_sample_idx: 0,
             video_encoder: None,
             audio_encoder: None,
             encode_rgba_scratch: Vec::new(),
@@ -483,6 +510,7 @@ impl StudioRuntime {
             elapsed_sec: 0.0,
             tokio_rt,
             ws_handle: None,
+            mcp_handle: None,
         };
 
         runtime.rebuild_all_runtimes();
@@ -577,18 +605,25 @@ impl StudioRuntime {
         };
         self.elapsed_sec += dt;
 
-        // 0. Ensure GPU targets track any resolution changes made in Settings -> Video.
+        // 0. Drain any queued MCP AI control commands and sync compositor dimensions.
+        self.process_mcp_commands();
         self.sync_compositor_dimensions(render_state);
 
         // 1. Collect sources referenced by visible items in the active Program scene,
-        //    Preview scene (when Studio Mode is enabled), and active Transition scenes.
-        let active_video_sources = {
+        //    Preview scene (when Studio Mode is enabled), and active Transition scenes,
+        //    plus the exact OBS 32 active audio source set (global audio channels +
+        //    visible sources in active Program/Transition scenes).
+        let (active_video_sources, active_audio_sources) = {
             let eng = self.engine.read();
-            collect_active_video_sources(&eng)
+            (
+                collect_active_video_sources(&eng),
+                collect_active_audio_sources(&eng),
+            )
         };
 
         // 2. Sync showing lifecycle and tick built-in SourceRuntimes: always notify
-        //    `set_showing` on visibility transitions, always tick & drain audio sources,
+        //    `set_showing` on visibility transitions, always tick & drain audio sources
+        //    (pushing into AudioMixer only when active in Program/Transition or global),
         //    and only tick/upload video frames for sources visible in active scenes.
         self.source_showing
             .retain(|id, _| self.source_runtimes.contains_key(id));
@@ -629,8 +664,9 @@ impl StudioRuntime {
             }
 
             if has_audio {
+                let is_active_audio = active_audio_sources.contains(&id);
                 for pkt in runtime.drain_audio() {
-                    if pkt.is_valid() && pkt.frames > 0 {
+                    if is_active_audio && pkt.is_valid() && pkt.frames > 0 {
                         let audio_frame = AudioFrame {
                             planes: pkt.planes,
                             frames: pkt.frames,
@@ -691,11 +727,18 @@ impl StudioRuntime {
             }
         }
 
-        // 4. Poll active audio capture sessions and push captured chunks into AudioMixer.
+        // 4. Poll active audio capture sessions, draining every queue so stale audio never
+        //    accumulates while inactive, and push captured chunks into AudioMixer ONLY for
+        //    currently active audio sources (global channels + visible Program/Transition items).
         let mut capture_chunks: Vec<CapturedAudioChunk> = Vec::new();
         for (&id, session) in &mut self.audio_captures {
+            let is_active_audio = active_audio_sources.contains(&id);
             capture_chunks.clear();
             if session.drain_chunks(&mut capture_chunks).is_ok() {
+                if !is_active_audio {
+                    capture_chunks.clear();
+                    continue;
+                }
                 for chunk in capture_chunks.drain(..) {
                     if chunk.frames > 0 && !chunk.planes.is_empty() {
                         let audio_frame = AudioFrame {
@@ -749,7 +792,8 @@ impl StudioRuntime {
         self.audio_tick_accum_sec += f64::from(dt);
 
         let need_encoded_packets = (recording_active && !recording_paused) || replay_active;
-        if need_encoded_packets {
+        let mf_recording_live = recording_active && !recording_paused && self.mf_recorder.is_some();
+        if need_encoded_packets && (self.recording_session.is_some() || replay_active) {
             self.ensure_encoders();
         }
 
@@ -759,7 +803,22 @@ impl StudioRuntime {
             quanta_ran += 1;
             let mixed = self.audio_mixer.mix_tick();
 
-            if need_encoded_packets {
+            if mf_recording_live {
+                if let Some(mf) = &self.mf_recorder {
+                    let ts_hns = (i128::from(self.mf_audio_sample_idx) * 10_000_000
+                        / i128::from(sample_rate)) as i64;
+                    self.mf_audio_sample_idx = self
+                        .mf_audio_sample_idx
+                        .saturating_add(mixed.tracks[0].frames as u64);
+                    mf.try_push_audio_planar(
+                        &mixed.tracks[0].planes,
+                        mixed.tracks[0].frames,
+                        ts_hns,
+                    );
+                }
+            }
+
+            if need_encoded_packets && (self.recording_session.is_some() || replay_active) {
                 if let Some(audio_enc) = &mut self.audio_encoder {
                     let pts = self.audio_sample_pts;
                     let ts_usec = (i128::from(pts) * 1_000_000 / i128::from(sample_rate)) as i64;
@@ -768,7 +827,11 @@ impl StudioRuntime {
                         .saturating_add(mixed.tracks[0].frames as i64);
                     if let Ok(pkts) = audio_enc.encode_planar(&mixed.tracks[0].planes, pts, ts_usec)
                     {
-                        self.dispatch_encoded_packets(pkts, recording_active && !recording_paused, replay_active);
+                        self.dispatch_encoded_packets(
+                            pkts,
+                            recording_active && !recording_paused && self.recording_session.is_some(),
+                            replay_active,
+                        );
                     }
                 }
             }
@@ -777,10 +840,27 @@ impl StudioRuntime {
             self.audio_mixer.tick_idle_meters(dt);
         }
 
-        // 8. Encode video frame for active recording and/or replay buffer.
-        if need_encoded_packets {
+        // 8. Encode video frame for active hardware MF recorder, Hybrid MP4 recorder, and/or replay buffer.
+        if mf_recording_live {
+            let mf_period = 1.0 / f64::from(self.mf_video_fps.max(1));
+            self.mf_video_accum_sec += f64::from(dt);
+            if self.mf_video_accum_sec >= mf_period {
+                // Keep accumulator bounded to avoid burst-readback stalls after hiccups.
+                self.mf_video_accum_sec = (self.mf_video_accum_sec - mf_period).min(mf_period);
+                if let (Some(compositor), Some(mf)) = (&self.compositor, &self.mf_recorder) {
+                    if let Ok((w, h, rgba)) = compositor.readback_output_rgba() {
+                        let fps = i128::from(self.mf_video_fps.max(1));
+                        let ts_hns = (i128::from(self.mf_video_frame_idx) * 10_000_000 / fps) as i64;
+                        let dur_hns = (10_000_000 / fps) as i64;
+                        self.mf_video_frame_idx = self.mf_video_frame_idx.saturating_add(1);
+                        mf.try_push_video_rgba(rgba, w, h, ts_hns, dur_hns);
+                    }
+                }
+            }
+        }
+        if need_encoded_packets && (self.recording_session.is_some() || replay_active) {
             self.encode_and_dispatch_video_frame(
-                recording_active && !recording_paused,
+                recording_active && !recording_paused && self.recording_session.is_some(),
                 replay_active,
             );
         }
@@ -798,6 +878,7 @@ impl StudioRuntime {
         let sys_metrics = self.sysinfo_monitor.try_read();
 
         let rec_stats = self.recording_session.as_ref().map(RecordingSession::stats);
+        let mf_stats = self.mf_recorder.as_ref().map(MfMp4Recorder::stats);
         let stream_elapsed_secs = self.streaming_timer.elapsed().as_secs();
 
         {
@@ -810,7 +891,21 @@ impl StudioRuntime {
                 eng.telemetry.memory_usage_mb = mem;
             }
 
-            if let Some(rs) = rec_stats {
+            if let Some(ms) = mf_stats {
+                eng.telemetry.record.active = ms.active;
+                eng.telemetry.record.paused = ms.paused;
+                eng.telemetry.record.total_frames = ms.frames_encoded;
+                eng.telemetry.record.dropped_frames = ms.frames_dropped;
+                eng.telemetry.record.total_bytes = ms.bytes_written;
+                eng.telemetry.record.active_duration_secs = self.recording_timer.elapsed().as_secs();
+                eng.telemetry.record.bitrate_kbps = if eng.telemetry.record.active_duration_secs > 0
+                {
+                    (ms.bytes_written as f64 * 8.0)
+                        / (eng.telemetry.record.active_duration_secs as f64 * 1000.0)
+                } else {
+                    0.0
+                };
+            } else if let Some(rs) = rec_stats {
                 eng.telemetry.record.active = rs.active;
                 eng.telemetry.record.paused = rs.paused;
                 eng.telemetry.record.total_frames = rs.total_frames;
@@ -1277,6 +1372,124 @@ impl StudioRuntime {
         self.audio_mixer.volmeter_snapshot(id).unwrap_or_default()
     }
 
+    /// Synchronizes `engine.profile.audio_devices` (`desktop_audio_1..2`, `mic_aux_1..4`)
+    /// from the 6 OBS Global Audio Device slots present in `engine.collection.sources`.
+    ///
+    /// Matches sources explicitly tagged with `settings.obs_global_channel`
+    /// (`DesktopAudioDevice1..2`, `AuxAudioDevice1..4`) first, and falls back to
+    /// unreferenced `audio_output_capture` / `audio_input_capture` sources in collection
+    /// order so collections migrated prior to channel tagging populate Settings -> Audio 1:1.
+    pub fn sync_global_audio_devices_from_collection(&mut self) {
+        let mut eng = self.engine.write();
+        let all_referenced = collect_all_scene_referenced_sources(&eng);
+        let slot_ids = find_global_audio_slot_sources(&eng, &all_referenced);
+
+        let resolve_slot_device = |slot_id: Option<SourceId>| -> String {
+            match slot_id.and_then(|id| eng.get_source(id)) {
+                Some(src) => {
+                    let dev = src.settings.get_str("device_id").trim();
+                    if dev.is_empty() {
+                        "default".to_owned()
+                    } else {
+                        dev.to_owned()
+                    }
+                }
+                None => "disabled".to_owned(),
+            }
+        };
+
+        let values = [
+            resolve_slot_device(slot_ids[0]),
+            resolve_slot_device(slot_ids[1]),
+            resolve_slot_device(slot_ids[2]),
+            resolve_slot_device(slot_ids[3]),
+            resolve_slot_device(slot_ids[4]),
+            resolve_slot_device(slot_ids[5]),
+        ];
+
+        let dev_cfg = &mut eng.profile.audio_devices;
+        dev_cfg.desktop_audio_1 = values[0].clone();
+        dev_cfg.desktop_audio_2 = values[1].clone();
+        dev_cfg.mic_aux_1 = values[2].clone();
+        dev_cfg.mic_aux_2 = values[3].clone();
+        dev_cfg.mic_aux_3 = values[4].clone();
+        dev_cfg.mic_aux_4 = values[5].clone();
+    }
+
+    /// Applies `engine.profile.audio_devices` (`desktop_audio_1..2`, `mic_aux_1..4`)
+    /// back into `engine.collection.sources`, live audio capture sessions, and
+    /// [`Self::audio_mixer`].
+    ///
+    /// - Slots set to `"disabled"` or empty remove any matching global audio source,
+    ///   drop its active capture session, and unregister it from [`Self::audio_mixer`].
+    /// - Slots set to `"default"` or a specific device ID update the matching global
+    ///   source (or create a new global `audio_output_capture`/`audio_input_capture`
+    ///   source tagged with `obs_global_channel`), re-open its capture session, and
+    ///   synchronize it with [`Self::audio_mixer`].
+    pub fn apply_global_audio_devices_to_collection(&mut self) {
+        let mut removed_ids: Vec<SourceId> = Vec::new();
+        let mut active_ids: Vec<SourceId> = Vec::new();
+
+        {
+            let mut eng = self.engine.write();
+            let desired_devices = [
+                eng.profile.audio_devices.desktop_audio_1.clone(),
+                eng.profile.audio_devices.desktop_audio_2.clone(),
+                eng.profile.audio_devices.mic_aux_1.clone(),
+                eng.profile.audio_devices.mic_aux_2.clone(),
+                eng.profile.audio_devices.mic_aux_3.clone(),
+                eng.profile.audio_devices.mic_aux_4.clone(),
+            ];
+
+            let all_referenced = collect_all_scene_referenced_sources(&eng);
+            let slot_ids = find_global_audio_slot_sources(&eng, &all_referenced);
+
+            for (idx, slot) in OBS_GLOBAL_AUDIO_SLOTS.iter().enumerate() {
+                let desired = desired_devices[idx].trim();
+                let is_disabled = desired.is_empty() || desired.eq_ignore_ascii_case("disabled");
+
+                if is_disabled {
+                    if let Some(existing_id) = slot_ids[idx] {
+                        eng.collection.sources.retain(|s| s.id != existing_id);
+                        removed_ids.push(existing_id);
+                    }
+                } else if let Some(existing_id) = slot_ids[idx] {
+                    if let Some(rec) = eng.get_source_mut(existing_id) {
+                        rec.settings.set_str("device_id", desired);
+                        rec.settings.set_str("obs_global_channel", slot.channel_key);
+                        rec.caps.insert(SourceCaps::AUDIO);
+                    }
+                    active_ids.push(existing_id);
+                } else {
+                    let unique_name = make_unique_source_name(&eng, slot.default_name);
+                    let mut rec = SourceRecord::new(
+                        slot.type_id,
+                        unique_name,
+                        SourceKind::Input,
+                        SourceCaps::AUDIO | SourceCaps::DO_NOT_DUPLICATE,
+                    );
+                    rec.settings.set_str("device_id", desired);
+                    rec.settings.set_bool("use_device_timing", false);
+                    rec.settings.set_str("obs_global_channel", slot.channel_key);
+                    let new_id = rec.id;
+                    eng.collection.sources.push(rec);
+                    active_ids.push(new_id);
+                }
+            }
+        }
+
+        for id in removed_ids {
+            self.audio_captures.remove(&id);
+            self.audio_mixer.remove_source(id);
+        }
+
+        for id in active_ids {
+            self.open_capture_for_source(id);
+            self.sync_source_audio(id);
+            self.sync_source_filters(id);
+        }
+    }
+
     /// Starts a crash-safe Hybrid MP4 (or MOV/FLV) local recording session in the
     /// configured recording directory and returns the output file path.
     ///
@@ -1285,16 +1498,40 @@ impl StudioRuntime {
     /// Returns a descriptive error string if recording is already active, the output
     /// directory cannot be created, or the container muxer fails to open.
     pub fn start_recording(&mut self) -> Result<PathBuf, String> {
-        if self.recording_session.is_some() {
+        if self.recording_session.is_some() || self.mf_recorder.is_some() {
             return Err("Recording is already active".to_owned());
         }
 
-        let (out_dir, format_str, split_bytes, split_secs) = {
+        let (
+            out_dir,
+            format_str,
+            filename_pattern,
+            split_bytes,
+            split_secs,
+            out_w,
+            out_h,
+            fps_num,
+            fps_den,
+            video_bitrate_kbps,
+            audio_bitrate_kbps,
+            sample_rate,
+            channels,
+        ) = {
             let eng = self.engine.read();
             let dir = resolve_recording_dir(&eng.profile, &self.config_dir);
-            let fmt = match eng.profile.output_mode {
-                OutputMode::Simple => eng.profile.simple_output.recording_format.clone(),
-                OutputMode::Advanced => eng.profile.advanced_output.record_format.clone(),
+            let (fmt, pattern, v_kbps, a_kbps) = match eng.profile.output_mode {
+                OutputMode::Simple => (
+                    eng.profile.simple_output.recording_format.clone(),
+                    eng.profile.advanced_output.filename_formatting.clone(),
+                    eng.profile.simple_output.video_bitrate_kbps.max(2500),
+                    eng.profile.simple_output.audio_bitrate_kbps.max(96),
+                ),
+                OutputMode::Advanced => (
+                    eng.profile.advanced_output.record_format.clone(),
+                    eng.profile.advanced_output.filename_formatting.clone(),
+                    eng.profile.advanced_output.rec_bitrate_kbps.max(6000),
+                    eng.profile.advanced_output.track_bitrates[0].max(96),
+                ),
             };
             let split_bytes = if eng.profile.output_mode == OutputMode::Advanced {
                 eng.profile
@@ -1312,15 +1549,26 @@ impl StudioRuntime {
             } else {
                 None
             };
-            (dir, fmt, split_bytes, split_secs)
+            (
+                dir,
+                fmt,
+                pattern,
+                split_bytes,
+                split_secs,
+                eng.profile.video.output_width.max(16),
+                eng.profile.video.output_height.max(16),
+                eng.profile.video.fps_num.max(1),
+                eng.profile.video.fps_den.max(1),
+                v_kbps,
+                a_kbps,
+                eng.profile.audio.sample_rate.max(44_100),
+                eng.profile.audio.speakers.channels().min(2) as u16,
+            )
         };
 
         fs::create_dir_all(&out_dir)
             .map_err(|e| format!("Failed to create recording directory {}: {e}", out_dir.display()))?;
 
-        self.ensure_encoders();
-
-        let stamp = unix_timestamp_secs();
         let (ext, flavor) = match format_str.to_ascii_lowercase().as_str() {
             "mov" | "hybrid_mov" => ("mov", Some(Mp4Flavor::HybridMov)),
             "fragmented_mp4" | "fmp4" => ("mp4", Some(Mp4Flavor::FragmentedMp4)),
@@ -1328,18 +1576,64 @@ impl StudioRuntime {
             _ => ("mp4", Some(Mp4Flavor::HybridMp4)),
         };
 
-        let out_path = unique_output_path(&out_dir, &format!("robs-recording-{stamp}"), ext);
-
-        let session = if let Some(mp4_flavor) = flavor {
-            let mp4_cfg = self.build_mp4_config(mp4_flavor, split_bytes, split_secs);
-            RecordingSession::start_mp4(&out_path, mp4_cfg)
-                .map_err(|e| format!("Failed to start MP4 recording: {e}"))?
+        let stem = if filename_pattern.trim().is_empty() {
+            format_obs_filename("%CCYY-%MM-%DD %hh-%mm-%ss")
         } else {
-            RecordingSession::start_flv(&out_path, true, true)
-                .map_err(|e| format!("Failed to start FLV recording: {e}"))?
+            format_obs_filename(&filename_pattern)
         };
+        let out_path = unique_output_path(&out_dir, &stem, ext);
 
-        self.recording_session = Some(session);
+        // On Windows desktop sessions with a live GPU compositor, prefer hardware-accelerated
+        // Windows Media Foundation H.264 (NVENC/QSV/AMF) + AAC MP4 recording so output files
+        // are 100% real playable MP4s encoded on a non-blocking background thread.
+        let use_mf = cfg!(target_os = "windows")
+            && self.compositor.is_some()
+            && flavor.is_some()
+            && ext == "mp4";
+
+        let mut started_mf = false;
+        if use_mf {
+            let eff_fps = ((f64::from(fps_num) / f64::from(fps_den)).round() as u32).clamp(1, 60);
+            let mf_cfg = MfRecorderConfig {
+                output_path: out_path.clone(),
+                width: out_w,
+                height: out_h,
+                fps_num: eff_fps,
+                fps_den: 1,
+                video_bitrate_bps: video_bitrate_kbps.saturating_mul(1000).clamp(2_000_000, 85_000_000),
+                audio_sample_rate: sample_rate,
+                audio_channels: channels.max(1),
+                audio_bitrate_bps: audio_bitrate_kbps.saturating_mul(1000),
+            };
+            match MfMp4Recorder::start(mf_cfg) {
+                Ok(rec) => {
+                    self.mf_recorder = Some(rec);
+                    self.mf_output_path = Some(out_path.clone());
+                    self.mf_video_fps = eff_fps;
+                    self.mf_video_frame_idx = 0;
+                    self.mf_video_accum_sec = 0.0;
+                    self.mf_audio_sample_idx = 0;
+                    started_mf = true;
+                }
+                Err(err) => {
+                    warn!(error = %err, "Media Foundation hardware MP4 recorder unavailable; falling back to HybridMp4Muxer");
+                }
+            }
+        }
+
+        if !started_mf {
+            self.ensure_encoders();
+            let session = if let Some(mp4_flavor) = flavor {
+                let mp4_cfg = self.build_mp4_config(mp4_flavor, split_bytes, split_secs);
+                RecordingSession::start_mp4(&out_path, mp4_cfg)
+                    .map_err(|e| format!("Failed to start MP4 recording: {e}"))?
+            } else {
+                RecordingSession::start_flv(&out_path, true, true)
+                    .map_err(|e| format!("Failed to start FLV recording: {e}"))?
+            };
+            self.recording_session = Some(session);
+        }
+
         self.recording_timer.start();
 
         {
@@ -1359,7 +1653,7 @@ impl StudioRuntime {
             });
         }
 
-        info!(path = %out_path.display(), "started recording session");
+        info!(path = %out_path.display(), hardware_mf = started_mf, "started recording session");
         Ok(out_path)
     }
 
@@ -1369,6 +1663,39 @@ impl StudioRuntime {
     ///
     /// Returns an error string if no recording is active or finalizing the container fails.
     pub fn stop_recording(&mut self) -> Result<String, String> {
+        if let Some(mf) = self.mf_recorder.take() {
+            let stats_before = mf.stats();
+            self.recording_timer.stop();
+            let out_path = mf.stop()?;
+            self.mf_output_path = None;
+            let path_str = out_path.display().to_string();
+            let size_bytes = fs::metadata(&out_path).map_or(0, |m| m.len());
+            {
+                let mut eng = self.engine.write();
+                eng.recording = false;
+                eng.recording_paused = false;
+                eng.telemetry.record.active = false;
+                eng.telemetry.record.paused = false;
+                eng.events.publish(EngineEvent::RecordStateChanged {
+                    active: false,
+                    paused: false,
+                    output_path: Some(path_str.clone()),
+                });
+            }
+            info!(
+                path = %path_str,
+                frames = stats_before.frames_encoded,
+                bytes = size_bytes,
+                "stopped hardware Media Foundation recording session"
+            );
+            return Ok(format!(
+                "Saved recording: {} ({} frames, {:.1} MB)",
+                path_str,
+                stats_before.frames_encoded,
+                size_bytes as f64 / (1024.0 * 1024.0)
+            ));
+        }
+
         let Some(mut session) = self.recording_session.take() else {
             return Err("No active recording".to_owned());
         };
@@ -1423,6 +1750,31 @@ impl StudioRuntime {
 
     /// Toggles pause/resume on the active recording session without introducing timer drift.
     pub fn toggle_pause_recording(&mut self) {
+        if let Some(mf) = &self.mf_recorder {
+            let now_paused = if mf.is_paused() {
+                mf.set_paused(false);
+                self.recording_timer.resume();
+                false
+            } else {
+                mf.set_paused(true);
+                self.recording_timer.pause();
+                true
+            };
+            let output_path = self
+                .mf_output_path
+                .as_ref()
+                .map(|p| p.display().to_string());
+            let mut eng = self.engine.write();
+            eng.recording_paused = now_paused;
+            eng.telemetry.record.paused = now_paused;
+            eng.events.publish(EngineEvent::RecordStateChanged {
+                active: true,
+                paused: now_paused,
+                output_path,
+            });
+            return;
+        }
+
         let Some(session) = &mut self.recording_session else {
             return;
         };
@@ -1446,6 +1798,106 @@ impl StudioRuntime {
             paused: now_paused,
             output_path,
         });
+    }
+
+    /// Starts or stops the embedded local-only MCP (Model Context Protocol) HTTP server
+    /// (`http://127.0.0.1:4456/mcp`) so AI assistants can live-edit and test ROBS Studio.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if binding the local TCP port fails.
+    pub fn toggle_mcp_server(&mut self) -> Result<bool, String> {
+        if let Some(handle) = self.mcp_handle.take() {
+            self.tokio_rt.block_on(handle.shutdown());
+            self.mcp_running = false;
+            self.mcp_addr = None;
+            info!("stopped embedded MCP HTTP server");
+            return Ok(false);
+        }
+
+        let engine_arc = Arc::clone(&self.engine);
+        let handle = self
+            .tokio_rt
+            .block_on(start_mcp_server(engine_arc, McpServerConfig::default()))?;
+        let bound = handle.local_addr().to_string();
+        self.mcp_handle = Some(handle);
+        self.mcp_running = true;
+        self.mcp_addr = Some(bound.clone());
+        info!(addr = %bound, "started embedded MCP HTTP server");
+        Ok(true)
+    }
+
+    /// Executes any pending [`McpRuntimeCommand`]s queued by remote AI MCP tool calls.
+    fn process_mcp_commands(&mut self) {
+        let cmds = match &self.mcp_handle {
+            Some(handle) => handle.drain_commands(),
+            None => return,
+        };
+        for cmd in cmds {
+            match cmd {
+                McpRuntimeCommand::StartRecording => {
+                    let _ = self.start_recording();
+                }
+                McpRuntimeCommand::StopRecording => {
+                    let _ = self.stop_recording();
+                }
+                McpRuntimeCommand::PauseRecording => {
+                    let is_rec_unpaused = {
+                        let eng = self.engine.read();
+                        eng.recording && !eng.recording_paused
+                    };
+                    if is_rec_unpaused {
+                        self.toggle_pause_recording();
+                    }
+                }
+                McpRuntimeCommand::ResumeRecording => {
+                    let is_paused = {
+                        let eng = self.engine.read();
+                        eng.recording && eng.recording_paused
+                    };
+                    if is_paused {
+                        self.toggle_pause_recording();
+                    }
+                }
+                McpRuntimeCommand::StartStreaming => {
+                    let _ = self.start_streaming();
+                }
+                McpRuntimeCommand::StopStreaming => {
+                    self.stop_streaming();
+                }
+                McpRuntimeCommand::StartReplayBuffer => {
+                    if !self.engine.read().replay_buffer_active {
+                        self.toggle_replay_buffer();
+                    }
+                }
+                McpRuntimeCommand::StopReplayBuffer => {
+                    if self.engine.read().replay_buffer_active {
+                        self.toggle_replay_buffer();
+                    }
+                }
+                McpRuntimeCommand::SaveReplayBuffer => {
+                    let _ = self.save_replay_buffer();
+                }
+                McpRuntimeCommand::TakeScreenshot => {
+                    let _ = self.save_preview_screenshot();
+                }
+                McpRuntimeCommand::SaveConfig => {
+                    let _ = self.save_all();
+                }
+                McpRuntimeCommand::RebuildRuntimes => {
+                    self.rebuild_all_runtimes();
+                }
+                McpRuntimeCommand::SyncSourceAudio(id) => {
+                    self.sync_source_audio(id);
+                }
+                McpRuntimeCommand::SyncSourceFilters(id) => {
+                    self.sync_source_filters(id);
+                }
+                McpRuntimeCommand::ReloadSource(id) => {
+                    self.sync_source_settings(id);
+                }
+            }
+        }
     }
 
     /// Validates the configured streaming service and stream key, activates streaming state,
@@ -2752,7 +3204,12 @@ impl StudioRuntime {
             self.websocket_running = false;
             self.websocket_addr = None;
         }
-        if self.recording_session.is_some() {
+        if let Some(handle) = self.mcp_handle.take() {
+            self.tokio_rt.block_on(handle.shutdown());
+            self.mcp_running = false;
+            self.mcp_addr = None;
+        }
+        if self.recording_session.is_some() || self.mf_recorder.is_some() {
             let _ = self.stop_recording();
         }
         let is_streaming = self.engine.read().streaming;
@@ -2791,6 +3248,9 @@ impl StudioRuntime {
         self.audio_captures.clear();
         self.source_showing.clear();
 
+        // Populate Settings -> Audio -> Global Audio Devices from the active scene collection.
+        self.sync_global_audio_devices_from_collection();
+
         let (audio_info, sources, active_video_sources) = {
             let eng = self.engine.read();
             (
@@ -2802,7 +3262,7 @@ impl StudioRuntime {
 
         self.audio_mixer = AudioMixer::new(audio_info);
 
-        for rec in sources {
+        for mut rec in sources {
             if let Some(canonical) = canonical_builtin_type_id(&rec.type_id) {
                 if let Some(rt) = SourceRegistry::create_with_settings(canonical, &rec.settings) {
                     if let Some(frame) = rt.video_frame() {
@@ -2830,9 +3290,36 @@ impl StudioRuntime {
                 && active_video_sources.contains(&rec.id)
             {
                 self.open_capture_for_source(rec.id);
+                if rec.type_id == "game_capture" && rec.settings.get_bool("capture_audio") {
+                    rec.caps.insert(SourceCaps::AUDIO);
+                }
+            } else if rec.type_id == "game_capture" && rec.settings.get_bool("capture_audio") {
+                // Ensure companion per-process audio capture and `SourceCaps::AUDIO` are
+                // active even for previously migrated JSONs or inactive scenes without
+                // eagerly opening the video capture worker.
+                if let Some(src_mut) = self.engine.write().get_source_mut(rec.id) {
+                    src_mut.caps.insert(SourceCaps::AUDIO);
+                }
+                rec.caps.insert(SourceCaps::AUDIO);
+                let raw_window = resolve_setting_str(&rec.settings, "window", "target_id");
+                let audio_target = if !raw_window.is_empty() {
+                    CaptureTargetId::new(raw_window)
+                } else {
+                    CaptureTargetId::new("any_fullscreen")
+                };
+                let priority = resolve_window_priority(&rec.settings);
+                match self.open_process_audio_capture(audio_target, priority, false) {
+                    Ok(session) => {
+                        self.audio_captures.insert(rec.id, session);
+                    }
+                    Err(err) => {
+                        warn!(id = ?rec.id, error = %err, "failed to open game capture companion audio");
+                    }
+                }
             } else if rec.type_id == "browser_source" {
                 let w = rec.settings.get_i64("width");
                 let h = rec.settings.get_i64("height");
+                let reroute_audio = rec.settings.get_bool("reroute_audio");
                 if let Some(src_mut) = self.engine.write().get_source_mut(rec.id) {
                     if src_mut.width == 0 {
                         src_mut.width = if w > 0 { w as u32 } else { 800 };
@@ -2840,6 +3327,16 @@ impl StudioRuntime {
                     if src_mut.height == 0 {
                         src_mut.height = if h > 0 { h as u32 } else { 600 };
                     }
+                    if reroute_audio {
+                        src_mut.caps.insert(SourceCaps::AUDIO);
+                    } else {
+                        src_mut.caps.remove(SourceCaps::AUDIO);
+                    }
+                }
+                if reroute_audio {
+                    rec.caps.insert(SourceCaps::AUDIO);
+                } else {
+                    rec.caps.remove(SourceCaps::AUDIO);
                 }
             }
 
@@ -3543,6 +4040,201 @@ impl StudioRuntime {
     }
 }
 
+/// Descriptor for one of the 6 OBS Studio Global Audio Device slots.
+struct ObsGlobalAudioSlot {
+    channel_key: &'static str,
+    default_name: &'static str,
+    type_id: &'static str,
+}
+
+/// Canonical 6 OBS Studio Global Audio Device slots in exact profile order.
+const OBS_GLOBAL_AUDIO_SLOTS: [ObsGlobalAudioSlot; 6] = [
+    ObsGlobalAudioSlot {
+        channel_key: "DesktopAudioDevice1",
+        default_name: "Desktop Audio",
+        type_id: "audio_output_capture",
+    },
+    ObsGlobalAudioSlot {
+        channel_key: "DesktopAudioDevice2",
+        default_name: "Desktop Audio 2",
+        type_id: "audio_output_capture",
+    },
+    ObsGlobalAudioSlot {
+        channel_key: "AuxAudioDevice1",
+        default_name: "Mic/Aux",
+        type_id: "audio_input_capture",
+    },
+    ObsGlobalAudioSlot {
+        channel_key: "AuxAudioDevice2",
+        default_name: "Mic/Aux 2",
+        type_id: "audio_input_capture",
+    },
+    ObsGlobalAudioSlot {
+        channel_key: "AuxAudioDevice3",
+        default_name: "Mic/Aux 3",
+        type_id: "audio_input_capture",
+    },
+    ObsGlobalAudioSlot {
+        channel_key: "AuxAudioDevice4",
+        default_name: "Mic/Aux 4",
+        type_id: "audio_input_capture",
+    },
+];
+
+/// Recursively collects every [`SourceId`] referenced across all scenes and nested groups.
+fn collect_all_scene_referenced_sources(engine: &StudioEngine) -> HashSet<SourceId> {
+    fn visit(items: &[SceneItem], out: &mut HashSet<SourceId>) {
+        for item in items {
+            out.insert(item.source_id);
+            if let Some(children) = &item.group_children {
+                visit(children, out);
+            }
+        }
+    }
+
+    let mut out = HashSet::new();
+    for scene in &engine.collection.scenes {
+        visit(&scene.items, &mut out);
+    }
+    out
+}
+
+/// Resolves the [`SourceId`] occupying each of the 6 OBS global audio channel slots.
+///
+/// Matches explicit `settings.obs_global_channel` tags first, then falls back to unreferenced
+/// `audio_output_capture` / `audio_input_capture` sources in collection order for collections
+/// migrated before channel tagging was added.
+fn find_global_audio_slot_sources(
+    engine: &StudioEngine,
+    all_referenced: &HashSet<SourceId>,
+) -> [Option<SourceId>; 6] {
+    let mut slots: [Option<SourceId>; 6] = [None; 6];
+    let mut used: HashSet<SourceId> = HashSet::new();
+
+    // Pass 1: explicit `obs_global_channel` tags.
+    for src in &engine.collection.sources {
+        let tag = src.settings.get_str("obs_global_channel");
+        if tag.is_empty() {
+            continue;
+        }
+        if let Some(idx) = OBS_GLOBAL_AUDIO_SLOTS
+            .iter()
+            .position(|slot| slot.channel_key == tag)
+        {
+            if slots[idx].is_none() {
+                slots[idx] = Some(src.id);
+                used.insert(src.id);
+            }
+        }
+    }
+
+    // Pass 2: fallback to unreferenced global audio capture sources in collection order.
+    for src in &engine.collection.sources {
+        if used.contains(&src.id) || all_referenced.contains(&src.id) {
+            continue;
+        }
+        if is_audio_output_capture_type(src.type_id.as_str()) {
+            if let Some(slot) = slots[0..=1].iter_mut().find(|s| s.is_none()) {
+                *slot = Some(src.id);
+                used.insert(src.id);
+            }
+        } else if is_audio_input_capture_type(src.type_id.as_str()) {
+            if let Some(slot) = slots[2..=5].iter_mut().find(|s| s.is_none()) {
+                *slot = Some(src.id);
+                used.insert(src.id);
+            }
+        }
+    }
+
+    slots
+}
+
+/// Returns `true` if `source` effectively produces OBS Studio 32.0.2 Audio Mixer output.
+fn source_has_effective_audio(source: &SourceRecord) -> bool {
+    match source.type_id.as_str() {
+        "browser_source" => source.settings.get_bool("reroute_audio"),
+        "game_capture" => source.settings.get_bool("capture_audio"),
+        _ => source.has_audio(),
+    }
+}
+
+/// Collects all [`SourceId`]s that should actively mix into [`AudioMixer`] on the current frame:
+/// global audio channels plus visible items inside the active Program scene and active
+/// [`robs_core::ActiveTransition`] scenes (recursing into visible groups and visible nested scenes).
+fn collect_active_audio_sources(engine: &StudioEngine) -> HashSet<SourceId> {
+    fn visit_visible(
+        engine: &StudioEngine,
+        items: &[SceneItem],
+        visited_scenes: &mut HashSet<SceneId>,
+        out: &mut HashSet<SourceId>,
+    ) {
+        for item in items {
+            if !item.visible {
+                continue;
+            }
+            out.insert(item.source_id);
+            if let Some(children) = &item.group_children {
+                visit_visible(engine, children, visited_scenes, out);
+            }
+            let target_scene_id = SceneId::from_uuid(item.source_id.as_uuid());
+            let nested_scene = engine.get_scene(target_scene_id).or_else(|| {
+                let is_scene_source = engine
+                    .get_source(item.source_id)
+                    .is_some_and(|rec| rec.kind == SourceKind::Scene || rec.type_id == "scene");
+                if is_scene_source {
+                    engine.collection.scenes.iter().find(|s| s.name == item.name)
+                } else {
+                    None
+                }
+            });
+            if let Some(nested) = nested_scene {
+                if visited_scenes.insert(nested.id) {
+                    visit_visible(engine, &nested.items, visited_scenes, out);
+                }
+            }
+        }
+    }
+
+    let all_referenced = collect_all_scene_referenced_sources(engine);
+    let mut visible_in_program = HashSet::new();
+    let mut visited_scenes = HashSet::new();
+    let mut scene_ids = Vec::with_capacity(3);
+
+    if let Some(program_id) = engine.collection.current_scene {
+        scene_ids.push(program_id);
+    }
+    if let Some(tr) = &engine.active_transition {
+        if !scene_ids.contains(&tr.from_scene) {
+            scene_ids.push(tr.from_scene);
+        }
+        if !scene_ids.contains(&tr.to_scene) {
+            scene_ids.push(tr.to_scene);
+        }
+    }
+
+    for scene_id in scene_ids {
+        if visited_scenes.insert(scene_id) {
+            if let Some(scene) = engine.get_scene(scene_id) {
+                visit_visible(engine, &scene.items, &mut visited_scenes, &mut visible_in_program);
+            }
+        }
+    }
+
+    let mut active_audio = HashSet::new();
+    for source in &engine.collection.sources {
+        if !source_has_effective_audio(source) {
+            continue;
+        }
+        let is_global = !source.settings.get_str("obs_global_channel").is_empty()
+            || !all_referenced.contains(&source.id);
+        if is_global || visible_in_program.contains(&source.id) {
+            active_audio.insert(source.id);
+        }
+    }
+
+    active_audio
+}
+
 /// Collects all [`SourceId`]s referenced by visible items in the currently rendered scenes:
 /// the Program scene, the Preview scene (when Studio Mode is enabled), both endpoints
 /// of any in-flight [`robs_core::ActiveTransition`], and any nested scene sources.
@@ -3647,8 +4339,8 @@ fn is_video_capture_type(type_id: &str) -> bool {
     )
 }
 
-/// Returns `true` if `type_id` is a platform audio capture source (or OBS legacy alias).
-fn is_audio_capture_type(type_id: &str) -> bool {
+/// Returns `true` if `type_id` is an audio input capture source (or OBS legacy alias).
+fn is_audio_input_capture_type(type_id: &str) -> bool {
     matches!(
         type_id,
         "audio_input_capture"
@@ -3656,13 +4348,28 @@ fn is_audio_capture_type(type_id: &str) -> bool {
             | "pulse_input_capture"
             | "coreaudio_input_capture"
             | "alsa_input_capture"
-            | "audio_output_capture"
+    )
+}
+
+/// Returns `true` if `type_id` is an audio output capture source (or OBS legacy alias).
+fn is_audio_output_capture_type(type_id: &str) -> bool {
+    matches!(
+        type_id,
+        "audio_output_capture"
             | "wasapi_output_capture"
             | "pulse_output_capture"
             | "coreaudio_output_capture"
-            | "process_audio_capture"
-            | "wasapi_process_output_capture"
     )
+}
+
+/// Returns `true` if `type_id` is a platform audio capture source (or OBS legacy alias).
+fn is_audio_capture_type(type_id: &str) -> bool {
+    is_audio_input_capture_type(type_id)
+        || is_audio_output_capture_type(type_id)
+        || matches!(
+            type_id,
+            "process_audio_capture" | "wasapi_process_output_capture"
+        )
 }
 
 /// Returns `true` if `type_id` is any platform video or audio capture source.
@@ -5707,6 +6414,165 @@ mod tests {
         rt.apply_scene_switcher_title("Desktop - Notepad", &mut ui.scene_switcher);
         assert_eq!(rt.engine.read().collection.current_scene, Some(scene1_id));
 
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_audio_devices_sync_bidirectional_and_inactive_audio_is_drained_without_mixing() {
+        use robs_capture::{
+            SYNTH_DESKTOP_ID, SYNTH_MIC_ID, SYNTH_WINDOW_ID, SyntheticCaptureBackend,
+        };
+
+        let dir = temp_config_dir("global_audio_sync");
+        let mut rt = StudioRuntime::new_with_config_dir(dir.clone());
+        rt.capture_backend = Box::new(SyntheticCaptureBackend::new());
+
+        // 1. Seed one tagged global desktop channel, one legacy untagged global mic,
+        //    one legacy game_capture with `capture_audio: true` (lacking SourceCaps::AUDIO),
+        //    and one browser_source with `reroute_audio: false` (having stale SourceCaps::AUDIO).
+        let (scene1_id, scene2_id, game_id, browser_id, inactive_tone_id) = {
+            let mut eng = rt.engine.write();
+            let s1 = eng.collection.current_scene.unwrap();
+            let s2 = eng.create_scene("Inactive Audio Scene").unwrap();
+
+            let mut d1 = SourceRecord::new(
+                "audio_output_capture",
+                "Desktop Audio",
+                SourceKind::Input,
+                SourceCaps::AUDIO,
+            );
+            d1.settings.set_str("obs_global_channel", "DesktopAudioDevice1");
+            d1.settings.set_str("device_id", SYNTH_DESKTOP_ID);
+            eng.collection.sources.push(d1);
+
+            let mut m1 = SourceRecord::new(
+                "audio_input_capture",
+                "Mic/Aux",
+                SourceKind::Input,
+                SourceCaps::AUDIO,
+            );
+            // Intentionally omit `obs_global_channel` to test legacy collection fallback.
+            m1.settings.set_str("device_id", "");
+            eng.collection.sources.push(m1);
+
+            let g_id = eng
+                .create_source("game_capture", "Game", SourceKind::Input, SourceCaps::VIDEO)
+                .unwrap();
+            {
+                let g_rec = eng.get_source_mut(g_id).unwrap();
+                g_rec.settings.set_str("window", SYNTH_WINDOW_ID);
+                g_rec.settings.set_bool("capture_audio", true);
+            }
+            eng.add_source_to_scene(s2, g_id).unwrap();
+
+            let b_id = eng
+                .create_source(
+                    "browser_source",
+                    "Chat Overlay",
+                    SourceKind::Input,
+                    SourceCaps::VIDEO | SourceCaps::AUDIO,
+                )
+                .unwrap();
+            eng.get_source_mut(b_id)
+                .unwrap()
+                .settings
+                .set_bool("reroute_audio", false);
+            eng.add_source_to_scene(s1, b_id).unwrap();
+
+            // Inactive scene test_pattern with tone_enabled must NOT drive mixer volmeter while inactive.
+            let tone_id = eng
+                .create_source(
+                    "test_pattern",
+                    "Inactive Tone",
+                    SourceKind::Input,
+                    SourceCaps::VIDEO | SourceCaps::AUDIO,
+                )
+                .unwrap();
+            {
+                let rec = eng.get_source_mut(tone_id).unwrap();
+                rec.settings.set_bool("tone_enabled", true);
+                rec.settings.set_f64("tone_volume", 0.5);
+            }
+            eng.add_source_to_scene(s2, tone_id).unwrap();
+
+            (s1, s2, g_id, b_id, tone_id)
+        };
+
+        rt.rebuild_all_runtimes();
+
+        // Check `sync_global_audio_devices_from_collection` populated profile.audio_devices.
+        {
+            let eng = rt.engine.read();
+            assert_eq!(eng.profile.audio_devices.desktop_audio_1, SYNTH_DESKTOP_ID);
+            assert_eq!(eng.profile.audio_devices.desktop_audio_2, "disabled");
+            assert_eq!(eng.profile.audio_devices.mic_aux_1, "default");
+            assert_eq!(eng.profile.audio_devices.mic_aux_2, "disabled");
+            assert!(eng.get_source(game_id).unwrap().has_audio());
+            assert!(!eng.get_source(browser_id).unwrap().has_audio());
+        }
+        assert!(rt.audio_captures.contains_key(&game_id));
+        assert!(rt.audio_mixer.source_config(game_id).is_some());
+        assert!(rt.audio_mixer.source_config(browser_id).is_none());
+
+        // Tick while Scene 1 is active: Inactive Tone in Scene 2 must stay silent in AudioMixer.
+        for _ in 0..8 {
+            rt.tick_and_render(1.0 / 60.0, None);
+        }
+        let inactive_snap = rt.volmeter_for(inactive_tone_id);
+        let inactive_peak = inactive_snap
+            .channels
+            .first()
+            .map_or(f32::NEG_INFINITY, |c| c.peak_db);
+        assert!(
+            inactive_peak <= -60.0,
+            "inactive scene audio must not mix into AudioMixer, got {inactive_peak} dB"
+        );
+
+        // Switch to Scene 2 -> Inactive Tone now actively mixes into AudioMixer.
+        {
+            let mut eng = rt.engine.write();
+            eng.collection.transition_duration_ms = 0;
+            eng.set_program_scene(scene2_id).unwrap();
+            eng.active_transition = None;
+        }
+        for _ in 0..8 {
+            rt.tick_and_render(1.0 / 60.0, None);
+        }
+        let active_snap = rt.volmeter_for(inactive_tone_id);
+        assert!(
+            !active_snap.channels.is_empty() && active_snap.channels[0].peak_db > -60.0,
+            "switching to Scene 2 should immediately mix its audio source"
+        );
+
+        // 2. Test `apply_global_audio_devices_to_collection`: disable Desktop 1, enable Mic 2.
+        {
+            let mut eng = rt.engine.write();
+            eng.profile.audio_devices.desktop_audio_1 = "disabled".to_owned();
+            eng.profile.audio_devices.mic_aux_2 = SYNTH_MIC_ID.to_owned();
+        }
+        rt.apply_global_audio_devices_to_collection();
+        {
+            let eng = rt.engine.read();
+            assert!(
+                !eng.collection
+                    .sources
+                    .iter()
+                    .any(|s| s.settings.get_str("obs_global_channel") == "DesktopAudioDevice1"),
+                "disabled DesktopAudioDevice1 should be removed"
+            );
+            let mic2 = eng
+                .collection
+                .sources
+                .iter()
+                .find(|s| s.settings.get_str("obs_global_channel") == "AuxAudioDevice2")
+                .expect("AuxAudioDevice2 should be created");
+            assert_eq!(mic2.settings.get_str("device_id"), SYNTH_MIC_ID);
+            assert!(rt.audio_mixer.source_config(mic2.id).is_some());
+            assert!(rt.audio_captures.contains_key(&mic2.id));
+        }
+
+        let _ = scene1_id;
         rt.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }

@@ -324,7 +324,8 @@ pub fn import_scene_collection_json(json: &Value) -> MigrateResult<CollectionImp
     // Pass 1: Global audio channels (DesktopAudioDevice1..2, AuxAudioDevice1..4).
     for channel_key in OBS_GLOBAL_AUDIO_CHANNELS {
         if let Some(obj) = root.get(channel_key).and_then(Value::as_object) {
-            let record = parse_source_record(obj, SourceKind::Input, &mut stats);
+            let mut record = parse_source_record(obj, SourceKind::Input, &mut stats);
+            record.settings.set_str("obs_global_channel", channel_key);
             let uuid = record.id.as_uuid();
             if seen_source_uuids.insert(uuid) {
                 source_by_uuid.insert(uuid, record.id);
@@ -756,6 +757,16 @@ fn parse_source_record(
         caps |= SourceCaps::AUDIO;
     }
 
+    // OBS 32 Browser Source only exposes mixer audio when "Control audio via OBS"
+    // (`settings.reroute_audio`) is enabled; remove `SourceCaps::AUDIO` otherwise.
+    if type_id == "browser_source" {
+        if settings.get_bool("reroute_audio") {
+            caps |= SourceCaps::AUDIO;
+        } else {
+            caps.remove(SourceCaps::AUDIO);
+        }
+    }
+
     let width = obj
         .get("width")
         .and_then(Value::as_u64)
@@ -864,17 +875,21 @@ fn parse_source_audio_settings(obj: &Map<String, Value>) -> SourceAudioSettings 
     if let Some(delay) = obj.get("push-to-talk-delay").and_then(Value::as_u64) {
         audio.push_to_talk_delay_ms = delay as u32;
     }
-    if let Some(hidden) = obj
-        .get("mixer_hidden")
-        .or_else(|| obj.get("hidden"))
-        .and_then(Value::as_bool)
-    {
+    let priv_settings = obj.get("private_settings").and_then(Value::as_object);
+    let read_mixer_bool = |key: &str| -> Option<bool> {
+        priv_settings
+            .and_then(|p| p.get(key))
+            .and_then(Value::as_bool)
+            .or_else(|| obj.get(key).and_then(Value::as_bool))
+    };
+
+    if let Some(hidden) = read_mixer_bool("mixer_hidden").or_else(|| read_mixer_bool("hidden")) {
         audio.hidden_in_mixer = hidden;
     }
-    if let Some(pinned) = obj.get("mixer_pinned").and_then(Value::as_bool) {
+    if let Some(pinned) = read_mixer_bool("mixer_pinned") {
         audio.pinned_in_mixer = pinned;
     }
-    if let Some(locked) = obj.get("volume_locked").and_then(Value::as_bool) {
+    if let Some(locked) = read_mixer_bool("volume_locked") {
         audio.volume_locked = locked;
     }
 
@@ -1986,6 +2001,10 @@ mod tests {
             .find(|s| s.name == "Desktop Audio")
             .expect("Desktop Audio");
         assert_eq!(desktop.type_id, "audio_output_capture");
+        assert_eq!(
+            desktop.settings.get_str("obs_global_channel"),
+            "DesktopAudioDevice1"
+        );
         assert!((desktop.audio.volume - 0.75).abs() < 1e-6);
         assert_eq!(desktop.audio.mixers_mask, 0b0000_0011);
         assert_eq!(desktop.audio.sync_offset_ms, 50);
@@ -1999,6 +2018,7 @@ mod tests {
             .iter()
             .find(|s| s.name == "Mic/Aux")
             .expect("Mic/Aux");
+        assert_eq!(mic.settings.get_str("obs_global_channel"), "AuxAudioDevice1");
         assert!(mic.audio.muted);
         assert!(mic.audio.push_to_mute);
         assert_eq!(mic.audio.push_to_mute_delay_ms, 120);
@@ -2432,5 +2452,132 @@ mod tests {
             .expect("Game Default Audio");
         assert!(default_audio.caps.contains(SourceCaps::VIDEO));
         assert!(!default_audio.caps.contains(SourceCaps::AUDIO));
+    }
+
+    #[test]
+    fn import_obs_32_audio_channels_browser_reroute_and_private_settings() {
+        let fixture = json!({
+            "name": "OBS 32 Audio Parity",
+            "version": 2,
+            "resolution": { "x": 1920, "y": 1080 },
+            "current_scene": "Main",
+            "DesktopAudioDevice1": {
+                "id": "wasapi_output_capture",
+                "name": "Desktop Audio",
+                "settings": { "device_id": "default" },
+                "private_settings": {
+                    "mixer_hidden": true,
+                    "volume_locked": true,
+                    "mixer_pinned": true
+                }
+            },
+            "DesktopAudioDevice2": {
+                "id": "wasapi_output_capture",
+                "name": "Desktop Audio 2",
+                "settings": { "device_id": "dev-out-2" },
+                "private_settings": {
+                    "hidden": true
+                }
+            },
+            "AuxAudioDevice1": {
+                "id": "wasapi_input_capture",
+                "name": "Mic/Aux",
+                "settings": { "device_id": "dev-mic-1" },
+                "mixer_hidden": true,
+                "volume_locked": true
+            },
+            "AuxAudioDevice2": {
+                "id": "wasapi_input_capture",
+                "name": "Mic/Aux 2",
+                "settings": { "device_id": "dev-mic-2" }
+            },
+            "AuxAudioDevice3": {
+                "id": "wasapi_input_capture",
+                "name": "Mic/Aux 3",
+                "settings": { "device_id": "dev-mic-3" }
+            },
+            "AuxAudioDevice4": {
+                "id": "wasapi_input_capture",
+                "name": "Mic/Aux 4",
+                "settings": { "device_id": "dev-mic-4" }
+            },
+            "sources": [
+                {
+                    "id": "browser_source",
+                    "name": "Browser Rerouted",
+                    "settings": {
+                        "url": "https://example.com/alerts",
+                        "reroute_audio": true
+                    }
+                },
+                {
+                    "id": "browser_source",
+                    "name": "Browser No Reroute",
+                    "settings": {
+                        "url": "https://example.com/chat",
+                        "reroute_audio": false
+                    }
+                },
+                {
+                    "id": "browser_source",
+                    "name": "Browser Default",
+                    "settings": {
+                        "url": "https://example.com/overlay"
+                    }
+                },
+                {
+                    "id": "scene",
+                    "name": "Main",
+                    "settings": { "items": [] }
+                }
+            ]
+        });
+
+        let result = import_scene_collection_json(&fixture).expect("import OBS 32 audio parity");
+        let sources = &result.collection.sources;
+
+        // Verify all 6 global audio slots carry exact `obs_global_channel` tags.
+        let expected_slots = [
+            ("Desktop Audio", "DesktopAudioDevice1"),
+            ("Desktop Audio 2", "DesktopAudioDevice2"),
+            ("Mic/Aux", "AuxAudioDevice1"),
+            ("Mic/Aux 2", "AuxAudioDevice2"),
+            ("Mic/Aux 3", "AuxAudioDevice3"),
+            ("Mic/Aux 4", "AuxAudioDevice4"),
+        ];
+        for (name, slot_key) in expected_slots {
+            let src = sources
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("missing global audio source '{name}'"));
+            assert_eq!(src.settings.get_str("obs_global_channel"), slot_key);
+        }
+
+        // Verify `private_settings` and top-level mixer_hidden / hidden / mixer_pinned / volume_locked.
+        let d1 = sources.iter().find(|s| s.name == "Desktop Audio").unwrap();
+        assert!(d1.audio.hidden_in_mixer);
+        assert!(d1.audio.volume_locked);
+        assert!(d1.audio.pinned_in_mixer);
+
+        let d2 = sources.iter().find(|s| s.name == "Desktop Audio 2").unwrap();
+        assert!(d2.audio.hidden_in_mixer);
+        assert!(!d2.audio.volume_locked);
+
+        let m1 = sources.iter().find(|s| s.name == "Mic/Aux").unwrap();
+        assert!(m1.audio.hidden_in_mixer);
+        assert!(m1.audio.volume_locked);
+
+        // Verify `browser_source` only gets `SourceCaps::AUDIO` when `reroute_audio == true`.
+        let br_on = sources.iter().find(|s| s.name == "Browser Rerouted").unwrap();
+        assert!(br_on.caps.contains(SourceCaps::VIDEO));
+        assert!(br_on.caps.contains(SourceCaps::AUDIO));
+
+        let br_off = sources.iter().find(|s| s.name == "Browser No Reroute").unwrap();
+        assert!(br_off.caps.contains(SourceCaps::VIDEO));
+        assert!(!br_off.caps.contains(SourceCaps::AUDIO));
+
+        let br_def = sources.iter().find(|s| s.name == "Browser Default").unwrap();
+        assert!(br_def.caps.contains(SourceCaps::VIDEO));
+        assert!(!br_def.caps.contains(SourceCaps::AUDIO));
     }
 }

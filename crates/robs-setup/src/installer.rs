@@ -800,7 +800,23 @@ pub fn execute_uninstall(install_dir: &Path) -> Result<Vec<String>, String> {
     let mut log = Vec::new();
     let current_exe = std::env::current_exe().ok();
 
-    // 1. Remove installed binary (plus any leftover `.old` backup from prior upgrades).
+    // 0. On Windows, close any running ROBS process so its binary is not locked during removal.
+    #[cfg(windows)]
+    {
+        for image_name in ["robs.exe", "robs-windows-x86_64.exe"] {
+            if let Ok(output) = hidden_command("taskkill.exe")
+                .args(["/IM", image_name, "/F"])
+                .output()
+            {
+                if output.status.success() {
+                    log.push(format!("Closed running process: {image_name}"));
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        }
+    }
+
+    // 1. Remove installed binary (plus any alternate release exe name, `.old`, or `.tmp` leftovers).
     let bin_path = install_dir.join(ROBS_BINARY_NAME);
     if bin_path.exists() {
         fs::remove_file(&bin_path)
@@ -815,6 +831,20 @@ pub fn execute_uninstall(install_dir: &Path) -> Result<Vec<String>, String> {
     let old_bin_path = backup_old_binary_path(&bin_path);
     if old_bin_path.exists() {
         let _ = fs::remove_file(&old_bin_path);
+    }
+    for extra_name in [
+        "robs-windows-x86_64.exe",
+        "robs-windows-x86_64.exe.old",
+        "robs.exe.tmp",
+        "uninstall.exe.old",
+        "uninstall.exe.tmp",
+    ] {
+        let extra = install_dir.join(extra_name);
+        if extra.is_file() {
+            if fs::remove_file(&extra).is_ok() {
+                log.push(format!("Removed leftover file: {}", extra.display()));
+            }
+        }
     }
 
     // 2. Remove native uninstaller executable and any legacy uninstaller script(s).
@@ -878,10 +908,16 @@ pub fn execute_uninstall(install_dir: &Path) -> Result<Vec<String>, String> {
         }
     }
 
-    // 5. Remove Windows Add/Remove Programs uninstall registration (both HKLM and HKCU).
+    // 5. Remove Windows Add/Remove Programs uninstall registration (HKLM, WOW6432Node, and HKCU).
     #[cfg(windows)]
     {
-        for key in [WINDOWS_UNINSTALL_REG_KEY_HKLM, WINDOWS_UNINSTALL_REG_KEY_HKCU] {
+        const WINDOWS_UNINSTALL_REG_KEY_WOW64: &str =
+            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\ROBS Studio";
+        for key in [
+            WINDOWS_UNINSTALL_REG_KEY_HKLM,
+            WINDOWS_UNINSTALL_REG_KEY_WOW64,
+            WINDOWS_UNINSTALL_REG_KEY_HKCU,
+        ] {
             match hidden_command("reg.exe")
                 .args(["delete", key, "/f"])
                 .output()
@@ -902,20 +938,29 @@ pub fn execute_uninstall(install_dir: &Path) -> Result<Vec<String>, String> {
             }
         }
 
-        // If uninstall.exe is deleting itself, spawn a hidden delayed cleanup so the
-        // locked binary and now-empty install folder are cleanly removed right after exit.
+        // Refresh Windows Explorer / Start Menu shell cache immediately.
+        notify_windows_shell_icon_change();
+
+        // If uninstall.exe is deleting itself, spawn a hidden delayed cleanup rooted in `%TEMP%`
+        // (never `install_dir`, which would lock `install_dir` from being removed) that retries
+        // until the uninstaller process exits and removes both `uninstall.exe` and `install_dir`.
         if let Some(exe_path) = self_delete_exe {
+            let exe_s = escape_powershell_single_quoted(&exe_path.to_string_lossy());
+            let dir_s = escape_powershell_single_quoted(&install_dir.to_string_lossy());
             let script = format!(
-                "Start-Sleep -Milliseconds 700; \
-                 Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue; \
-                 if ((Get-ChildItem -LiteralPath '{}' -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0) {{ \
-                     Remove-Item -LiteralPath '{}' -Force -ErrorAction SilentlyContinue \
-                 }}",
-                escape_powershell_single_quoted(&exe_path.to_string_lossy()),
-                escape_powershell_single_quoted(&install_dir.to_string_lossy()),
-                escape_powershell_single_quoted(&install_dir.to_string_lossy()),
+                "for ($i = 0; $i -lt 20; $i++) {{ \
+                     Start-Sleep -Milliseconds 250; \
+                     if (Test-Path -LiteralPath '{exe_s}') {{ \
+                         Remove-Item -LiteralPath '{exe_s}' -Force -ErrorAction SilentlyContinue \
+                     }}; \
+                     if (-not (Test-Path -LiteralPath '{exe_s}')) {{ break }} \
+                 }}; \
+                 if ((Test-Path -LiteralPath '{dir_s}') -and ((Get-ChildItem -LiteralPath '{dir_s}' -Force -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0)) {{ \
+                     Remove-Item -LiteralPath '{dir_s}' -Force -ErrorAction SilentlyContinue \
+                 }}"
             );
             let _ = hidden_command("powershell.exe")
+                .current_dir(std::env::temp_dir())
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -947,6 +992,32 @@ fn known_shortcut_paths() -> Vec<PathBuf> {
     }
     if let Some(desktop) = desktop_shortcut_path() {
         paths.push(desktop);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(roaming) = dirs::data_dir() {
+            paths.push(
+                roaming
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+                    .join("ROBS Studio")
+                    .join("ROBS Studio.lnk"),
+            );
+        }
+        if let Some(program_data) = std::env::var_os("ProgramData").filter(|v| !v.is_empty()) {
+            let programs = PathBuf::from(program_data)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs");
+            paths.push(programs.join("ROBS Studio.lnk"));
+            paths.push(programs.join("ROBS Studio").join("ROBS Studio.lnk"));
+        }
+        if let Some(public_dir) = std::env::var_os("PUBLIC").filter(|v| !v.is_empty()) {
+            paths.push(PathBuf::from(public_dir).join("Desktop").join("ROBS Studio.lnk"));
+        }
     }
     paths
 }
@@ -1284,6 +1355,7 @@ fn write_windows_uninstall_reg_key(
     let version = env!("CARGO_PKG_VERSION");
     let install_loc = install_dir.to_string_lossy().into_owned();
     let uninstall_str = format_windows_uninstall_string(uninstall_exe);
+    let quiet_uninstall_str = format!("{uninstall_str} --silent");
     let icon_str = format!("{},0", display_icon.to_string_lossy());
 
     let entries: &[(&str, &str, &str)] = &[
@@ -1292,7 +1364,7 @@ fn write_windows_uninstall_reg_key(
         ("Publisher", "REG_SZ", "ROBS Contributors"),
         ("InstallLocation", "REG_SZ", &install_loc),
         ("UninstallString", "REG_SZ", &uninstall_str),
-        ("QuietUninstallString", "REG_SZ", &uninstall_str),
+        ("QuietUninstallString", "REG_SZ", &quiet_uninstall_str),
         ("DisplayIcon", "REG_SZ", &icon_str),
         ("NoModify", "REG_DWORD", "1"),
         ("NoRepair", "REG_DWORD", "1"),

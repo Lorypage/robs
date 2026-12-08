@@ -27,7 +27,23 @@ A full, clean-room rewrite of OBS Studio in Rust, powered by **`wgpu`** for GPU 
 - **1:1 OBS Studio Parity, Dramatically Faster:** Zero-copy `wgpu` (DX12/Vulkan/Metal) compositing shared straight into `egui`, generation-tracked dirty texture upload elision, lock-free multi-track audio DSP, sub-second cold startup, and built-in fixes for upstream OBS issues (Studio Mode state desync #14217, recording timer drift #14268, start/stop leaks #13446/#13803).
 - **Automatic Legacy OBS Migration (`robs-migrate` + `robs-setup`):** Automatically detects `%APPDATA%/obs-studio` (`~/.config/obs-studio` / macOS App Support) and imports `global.ini`, `user.ini`, profiles (`basic.ini`, `service.json`, encoders, hotkeys), and v1/v2 scene collections (`basic/scenes/*.json`) non-destructively in 1 click.
 - **Native Installer (`robs-setup`):** 5-step Yami-themed `egui` wizard (plus `--silent` / `--dry-run` / `--uninstall` CLI flags) with Windows Start Menu/Desktop shortcuts, Add/Remove Programs registration, hardware Auto-Configuration, and 1-click OBS migration.
-- **OBS WebSocket v5 Built In:** OpCodes 0–9, constant-time SHA-256 challenge/salt auth, subscription bitmask filtering, 54 live requests, and request batches.
+- **OBS WebSocket v5 + Native MCP Server Built In:** Full OBS WebSocket v5 (OpCodes 0-9, SHA-256 auth, 54 requests) plus an embedded Model Context Protocol (MCP) JSON-RPC 2.0 server (`http://127.0.0.1:4456/mcp` and `robs --mcp` stdio bridge) with 26 tools and 4 resources so AI assistants can inspect, edit scenes/sources/audio/hotkeys/settings, and control recording live.
+- **Zero-Stutter Windows Graphics Capture & Hardware MP4 Recording:** Native D3D11 Windows Graphics Capture (`WGC`) eliminates OpenGL/Vulkan game capture stalls, paired with hardware-accelerated Windows Media Foundation H.264 + AAC MP4 recording (VLC-ready) and high-resolution timer frame pacing up to 240 FPS.
+
+## AI / MCP Integration
+
+ROBS starts a local Streamable HTTP MCP server on `http://127.0.0.1:4456/mcp` automatically (toggleable from **Tools -> Stop/Start MCP Server**), and also ships a stdio bridge via `robs --mcp` (which forwards to a running ROBS instance or edits your config offline):
+
+```json
+{
+  "mcpServers": {
+    "robs": {
+      "command": "C:\\Program Files\\ROBS\\robs.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
 
 ## Workspace Crate Map
 

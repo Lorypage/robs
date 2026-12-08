@@ -99,6 +99,18 @@ pub enum Icon {
     Gamepad,
     /// Meridian/latitude globe icon (`browser_source`).
     Globe,
+    /// Window frame with speaker/audio waves icon (`process_audio_capture`).
+    WindowAudio,
+    /// Artist palette icon (Settings -> Appearance).
+    Appearance,
+    /// Horizontal fader sliders icon (Settings -> Output).
+    Sliders,
+    /// Keyboard with keycaps icon (Settings -> Hotkeys).
+    Keyboard,
+    /// Universal accessibility figure icon (Settings -> Accessibility).
+    Accessibility,
+    /// Angled wrench icon (Settings -> Advanced).
+    Wrench,
 }
 
 /// Maps a ROBS or legacy OBS Studio source `type_id` to its corresponding vector [`Icon`].
@@ -122,16 +134,15 @@ pub fn icon_for_source_type(type_id: &str) -> Icon {
         "game_capture" => Icon::Gamepad,
         "browser_source" => Icon::Globe,
         "audio_input_capture"
-        | "audio_output_capture"
-        | "process_audio_capture"
         | "wasapi_input_capture"
-        | "wasapi_output_capture"
-        | "wasapi_process_output_capture"
         | "pulse_input_capture"
-        | "pulse_output_capture"
         | "coreaudio_input_capture"
-        | "coreaudio_output_capture"
         | "alsa_input_capture" => Icon::AudioSource,
+        "audio_output_capture"
+        | "wasapi_output_capture"
+        | "pulse_output_capture"
+        | "coreaudio_output_capture" => Icon::SpeakerOn,
+        "process_audio_capture" | "wasapi_process_output_capture" => Icon::WindowAudio,
         "dshow_input" | "v4l2_input" | "av_capture_input" | "av_capture_input_v2"
         | "video_capture" | "camera_capture" => Icon::Camera,
         "group" => Icon::GroupFolder,
@@ -619,6 +630,90 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([pt(0.18, 0.32), pt(0.82, 0.32)], thin_stroke);
             painter.line_segment([pt(0.18, 0.68), pt(0.82, 0.68)], thin_stroke);
         }
+
+        Icon::WindowAudio => {
+            // Application window frame with titlebar and sound wave arcs inside.
+            let frame = Rect::from_min_max(pt(0.10, 0.16), pt(0.90, 0.84));
+            painter.rect_stroke(frame, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            painter.line_segment([pt(0.10, 0.34), pt(0.90, 0.34)], thin_stroke);
+            // Compact speaker cone on the left inside the window client area.
+            painter.rect_filled(
+                Rect::from_min_max(pt(0.22, 0.52), pt(0.32, 0.66)),
+                CornerRadius::same(1),
+                color,
+            );
+            painter.add(Shape::convex_polygon(
+                vec![pt(0.31, 0.52), pt(0.46, 0.43), pt(0.46, 0.75), pt(0.31, 0.66)],
+                color,
+                Stroke::NONE,
+            ));
+            // Two compact acoustic wave arcs to the right of the speaker cone.
+            let w1 = sample_arc(origin, s, 0.49, 0.59, 0.11, 0.11, -0.85, 0.85, 10);
+            let w2 = sample_arc(origin, s, 0.49, 0.59, 0.21, 0.21, -0.85, 0.85, 12);
+            painter.add(Shape::line(w1, thin_stroke));
+            painter.add(Shape::line(w2, thin_stroke));
+        }
+
+        Icon::Appearance => {
+            // Artist palette silhouette with paint swatch dots.
+            let ring = sample_arc(origin, s, 0.50, 0.50, 0.38, 0.35, 0.35, TAU - 0.15, 24);
+            painter.add(Shape::line(ring, stroke));
+            painter.line_segment([pt(0.86, 0.45), pt(0.66, 0.58)], thin_stroke);
+            painter.line_segment([pt(0.66, 0.58), pt(0.84, 0.64)], thin_stroke);
+            let dot_r = (s * 0.055).max(1.1);
+            painter.circle_filled(pt(0.34, 0.36), dot_r, color);
+            painter.circle_filled(pt(0.52, 0.28), dot_r, color);
+            painter.circle_filled(pt(0.68, 0.36), dot_r, color);
+            painter.circle_filled(pt(0.32, 0.58), dot_r, color);
+        }
+
+        Icon::Sliders => {
+            // Three horizontal mixer/output slider tracks with circular thumb knobs.
+            let knob_r = (s * 0.085).max(1.6);
+            for (y, kx) in [(0.26, 0.36), (0.50, 0.66), (0.74, 0.44)] {
+                painter.line_segment([pt(0.12, y), pt(0.88, y)], thin_stroke);
+                painter.circle_filled(pt(kx, y), knob_r, color);
+            }
+        }
+
+        Icon::Keyboard => {
+            // Compact keyboard rectangle with two rows of keycaps and spacebar.
+            let body = Rect::from_min_max(pt(0.08, 0.24), pt(0.92, 0.76));
+            painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            for x in [0.20, 0.35, 0.50, 0.65, 0.80] {
+                painter.rect_filled(
+                    Rect::from_center_size(pt(x, 0.40), Vec2::splat((s * 0.08).max(1.4))),
+                    CornerRadius::same(1),
+                    color,
+                );
+            }
+            for x in [0.24, 0.41, 0.59, 0.76] {
+                painter.rect_filled(
+                    Rect::from_center_size(pt(x, 0.53), Vec2::splat((s * 0.08).max(1.4))),
+                    CornerRadius::same(1),
+                    color,
+                );
+            }
+            painter.line_segment([pt(0.30, 0.66), pt(0.70, 0.66)], stroke);
+        }
+
+        Icon::Accessibility => {
+            // Universal accessibility figure inside circular ring.
+            painter.circle_stroke(pt(0.50, 0.50), s * 0.40, thin_stroke);
+            painter.circle_filled(pt(0.50, 0.28), (s * 0.07).max(1.3), color);
+            painter.line_segment([pt(0.28, 0.42), pt(0.72, 0.42)], stroke);
+            painter.line_segment([pt(0.50, 0.42), pt(0.50, 0.59)], stroke);
+            painter.line_segment([pt(0.50, 0.59), pt(0.37, 0.77)], stroke);
+            painter.line_segment([pt(0.50, 0.59), pt(0.63, 0.77)], stroke);
+        }
+
+        Icon::Wrench => {
+            // Diagonal spanner wrench silhouette for Advanced settings.
+            painter.line_segment([pt(0.22, 0.78), pt(0.60, 0.40)], Stroke::new((s * 0.14).max(2.0), color));
+            let jaw = sample_arc(origin, s, 0.68, 0.32, 0.19, 0.19, 0.25, TAU - 1.05, 16);
+            painter.add(Shape::line(jaw, stroke));
+            painter.circle_filled(pt(0.22, 0.78), (s * 0.075).max(1.4), color);
+        }
     }
 }
 
@@ -781,7 +876,7 @@ pub fn inline_icon_button(
 mod tests {
     use super::*;
 
-    const ALL_ICONS: [Icon; 39] = [
+    const ALL_ICONS: [Icon; 45] = [
         Icon::Plus,
         Icon::Minus,
         Icon::ArrowUp,
@@ -821,6 +916,12 @@ mod tests {
         Icon::Undock,
         Icon::Gamepad,
         Icon::Globe,
+        Icon::WindowAudio,
+        Icon::Appearance,
+        Icon::Sliders,
+        Icon::Keyboard,
+        Icon::Accessibility,
+        Icon::Wrench,
     ];
 
     #[test]
@@ -839,13 +940,13 @@ mod tests {
         assert_eq!(icon_for_source_type("game_capture"), Icon::Gamepad);
         assert_eq!(icon_for_source_type("browser_source"), Icon::Globe);
         assert_eq!(icon_for_source_type("audio_input_capture"), Icon::AudioSource);
-        assert_eq!(icon_for_source_type("audio_output_capture"), Icon::AudioSource);
-        assert_eq!(icon_for_source_type("process_audio_capture"), Icon::AudioSource);
+        assert_eq!(icon_for_source_type("audio_output_capture"), Icon::SpeakerOn);
+        assert_eq!(icon_for_source_type("process_audio_capture"), Icon::WindowAudio);
         assert_eq!(
             icon_for_source_type("wasapi_process_output_capture"),
-            Icon::AudioSource
+            Icon::WindowAudio
         );
-        assert_eq!(icon_for_source_type("wasapi_output_capture"), Icon::AudioSource);
+        assert_eq!(icon_for_source_type("wasapi_output_capture"), Icon::SpeakerOn);
         assert_eq!(icon_for_source_type("dshow_input"), Icon::Camera);
         assert_eq!(icon_for_source_type("camera_capture"), Icon::Camera);
         assert_eq!(icon_for_source_type("group"), Icon::GroupFolder);

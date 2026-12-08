@@ -38,8 +38,72 @@ fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
-/// Initializes structured tracing logs and runs the native `eframe` desktop event loop.
+/// Builds the native `eframe` window and `wgpu` surface options.
+///
+/// Selects [`wgpu::PresentMode::AutoVsync`] so Windows DWM composition and capture APIs
+/// (`PrintWindow` / WGC) always receive clean frames without tearing or Optimus flip glitches,
+/// while ROBS's high-resolution timer wakeup thread drives smooth pacing up to 240 FPS.
+fn build_native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    wgpu_options.surface.present_mode = wgpu::PresentMode::AutoVsync;
+
+    eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options,
+        ..eframe::NativeOptions::default()
+    }
+}
+
+/// Initializes structured tracing logs and runs the native `eframe` desktop event loop
+/// (or headless MCP JSON-RPC stdio bridge when invoked with `--mcp`).
 fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--mcp") {
+        // Keep stdout 100% pure JSON-RPC 2.0 for MCP clients by routing logs to stderr
+        // and avoiding GUI/audio/Tokio initialization in the stdio bridge process.
+        let env_filter = EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new("error"));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .with_writer(std::io::stderr)
+            .try_init();
+
+        let port = args
+            .windows(2)
+            .find(|w| w[0] == "--mcp-port")
+            .and_then(|w| w[1].parse::<u16>().ok())
+            .unwrap_or(robs_websocket::DEFAULT_MCP_PORT);
+        let config_dir = robs_migrate::default_robs_config_dir();
+        let mut engine = robs_core::StudioEngine::new_default();
+        let global_path = config_dir.join("global.toml");
+        if let Ok(global) = robs_core::load_toml::<robs_core::GlobalConfig>(&global_path) {
+            let prof_path = config_dir
+                .join("profiles")
+                .join(format!("{}.toml", global.active_profile.trim()));
+            let _ = engine.load_profile(&prof_path);
+            let col_path = config_dir
+                .join("scenes")
+                .join(format!("{}.json", global.active_collection.trim()));
+            let _ = engine.load_collection(&col_path);
+            engine.global = global;
+        }
+        let engine_arc = std::sync::Arc::new(parking_lot::RwLock::new(engine));
+        robs_websocket::run_mcp_stdio_bridge(port, engine_arc, move |eng| {
+            let _ = std::fs::create_dir_all(&config_dir);
+            let _ = robs_core::save_toml_atomic(config_dir.join("global.toml"), &eng.global);
+            let prof_path = config_dir
+                .join("profiles")
+                .join(format!("{}.toml", eng.profile.name.trim()));
+            let _ = eng.save_profile(&prof_path);
+            let col_path = config_dir
+                .join("scenes")
+                .join(format!("{}.json", eng.collection.name.trim()));
+            let _ = eng.save_collection(&col_path);
+        });
+        return Ok(());
+    }
+
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,wgpu_core=warn,wgpu_hal=warn,naga=warn"));
     let _ = tracing_subscriber::fmt()
@@ -55,13 +119,8 @@ fn main() -> eframe::Result {
         viewport = viewport.with_icon(icon);
     }
 
-    let native_options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Wgpu,
-        ..eframe::NativeOptions::default()
-    };
+    let native_options = build_native_options(viewport);
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let start_studio_mode = args.iter().any(|a| a == "--studio-mode");
     let start_settings = args.iter().any(|a| a == "--settings");
 
@@ -101,6 +160,16 @@ mod tests {
             icon.rgba[center_idx + 3],
             255,
             "center pixel (128, 128) must be opaque"
+        );
+    }
+
+    #[test]
+    fn native_options_uses_wgpu_renderer_with_safe_present_mode() {
+        let options = build_native_options(egui::ViewportBuilder::default());
+        assert!(matches!(options.renderer, eframe::Renderer::Wgpu));
+        assert_eq!(
+            options.wgpu_options.surface.present_mode,
+            wgpu::PresentMode::AutoVsync
         );
     }
 }

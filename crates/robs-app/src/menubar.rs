@@ -1307,6 +1307,36 @@ fn render_tools_menu(
             ui.close();
         }
 
+        let mcp_label = if runtime.mcp_running {
+            format!(
+                "Stop MCP Server ({})",
+                runtime
+                    .mcp_addr
+                    .as_deref()
+                    .unwrap_or("127.0.0.1:4456")
+            )
+        } else {
+            "Start MCP Server (AI Control)".to_owned()
+        };
+        if ui.button(mcp_label).clicked() {
+            match runtime.toggle_mcp_server() {
+                Ok(true) => {
+                    let addr = runtime
+                        .mcp_addr
+                        .as_deref()
+                        .unwrap_or("127.0.0.1:4456");
+                    ui_state.set_status(format!("MCP server listening on http://{addr}/mcp"));
+                }
+                Ok(false) => {
+                    ui_state.set_status("MCP server stopped");
+                }
+                Err(err) => {
+                    ui_state.set_status(format!("MCP server error: {err}"));
+                }
+            }
+            ui.close();
+        }
+
         ui.separator();
 
         if ui.button("Reset Telemetry Stats").clicked() {

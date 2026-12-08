@@ -6,14 +6,19 @@
 //! with migrated OBS `DockState`, central interactive Preview/Studio Mode viewport, modal
 //! dialogs, bottom telemetry status bar, and clean RAII shutdown.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use parking_lot::{Condvar, Mutex};
 use robs_core::{DockAreaPosition, DockLayoutConfig, DockPlacement, save_toml_atomic};
 use robs_migrate::MigrationReport;
 
 use crate::dialogs::render_dialogs;
 use crate::docks::{default_dock_state, dock_kind_from_key, render_dock_by_kind};
+use crate::hotkeys::HotkeyDispatcher;
 use crate::icons::{Icon, flat_icon_button};
 use crate::menubar::{handle_global_shortcuts, render_menu_bar};
 use crate::preview::render_preview_workspace;
@@ -37,6 +42,16 @@ const MAX_DT_SEC: f32 = 0.25;
 
 /// Maximum enforced frame pacing cap in frames per second.
 const MAX_PACER_FPS: f64 = 240.0;
+
+/// Early-wakeup tolerance for [`FramePacer::should_tick`] so a timer firing fractions of a
+/// millisecond ahead of the deadline does not skip a frame and waste another OS wait cycle.
+const EARLY_WAKE_TOLERANCE: Duration = Duration::from_micros(250);
+
+/// Minimum wakeup period in nanoseconds enforced on the background pacer thread (`240.0 FPS`).
+const MIN_WAKEUP_PERIOD_NS: u64 = 4_166_666;
+
+/// Maximum wakeup period in nanoseconds enforced on the background pacer thread (`1.0 FPS`).
+const MAX_WAKEUP_PERIOD_NS: u64 = 1_000_000_000;
 
 /// Minimum width (in logical pixels) of Left/Right dock areas.
 const SIDE_DOCK_MIN_WIDTH: f32 = 160.0;
@@ -127,15 +142,370 @@ impl Drop for HighResTimerGuard {
     }
 }
 
-/// Non-blocking deadline-based FPS pacer that enforces a strict `target_fps` ceiling without
-/// ever sleeping or spinning inside the UI event loop.
+/// Minimal Win32 kernel waitable-timer and event bindings for sub-millisecond frame pacing.
+#[cfg(target_os = "windows")]
+mod win_timer {
+    use std::ffi::c_void;
+
+    /// Raw Win32 kernel object handle.
+    pub type Handle = *mut c_void;
+
+    /// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` (Windows 10 1803+).
+    pub const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+
+    /// `TIMER_ALL_ACCESS` (`STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0x3`).
+    pub const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+
+    /// `INFINITE` timeout for Win32 wait functions.
+    pub const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn CreateWaitableTimerExW(
+            lp_timer_attributes: *const c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> Handle;
+
+        pub fn SetWaitableTimer(
+            h_timer: Handle,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *const c_void,
+            lp_arg_to_completion_routine: *const c_void,
+            f_resume: i32,
+        ) -> i32;
+
+        pub fn CreateEventW(
+            lp_event_attributes: *const c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> Handle;
+
+        pub fn SetEvent(h_event: Handle) -> i32;
+
+        pub fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+
+        pub fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const Handle,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
+
+        pub fn CloseHandle(h_object: Handle) -> i32;
+    }
+}
+
+/// Thread-safe wrapper around a Win32 kernel `HANDLE`.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+struct SendHandle(win_timer::Handle);
+
+// SAFETY: Win32 kernel waitable timer and event handles are safe to share and signal across
+// threads; handle closure is strictly sequenced after the worker thread joins.
+#[cfg(target_os = "windows")]
+unsafe impl Send for SendHandle {}
+// SAFETY: Signaling an event handle via `SetEvent` is thread-safe in Win32.
+#[cfg(target_os = "windows")]
+unsafe impl Sync for SendHandle {}
+
+/// RAII guard that closes a Win32 kernel `HANDLE` when dropped.
+#[cfg(target_os = "windows")]
+struct OwnedWinHandle(win_timer::Handle);
+
+#[cfg(target_os = "windows")]
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Handle was created by `CreateWaitableTimerExW` and is owned exclusively here.
+            unsafe {
+                let _ = win_timer::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Clamps a frame period into the safe `[240 FPS, 1 FPS]` nanosecond range for the pacer thread.
+#[must_use]
+fn clamp_wakeup_period_ns(period: Duration) -> u64 {
+    let raw = u64::try_from(period.as_nanos()).unwrap_or(MAX_WAKEUP_PERIOD_NS);
+    raw.clamp(MIN_WAKEUP_PERIOD_NS, MAX_WAKEUP_PERIOD_NS)
+}
+
+/// Waits for `wait_dur` on the background pacer thread, returning `false` if shutdown was signaled.
+fn wait_pacer_duration(
+    wait_dur: Duration,
+    stop: &AtomicBool,
+    fallback_wake: &(Mutex<()>, Condvar),
+    #[cfg(target_os = "windows")] timer: win_timer::Handle,
+    #[cfg(target_os = "windows")] stop_event: Option<SendHandle>,
+) -> bool {
+    if stop.load(Ordering::Acquire) {
+        return false;
+    }
+
+    #[cfg(target_os = "windows")]
+    if !timer.is_null() {
+        let ticks_100ns = (wait_dur.as_nanos() / 100).max(1);
+        let ticks_i64 = i64::try_from(ticks_100ns).unwrap_or(i64::MAX);
+        let due_time: i64 = -ticks_i64;
+        // SAFETY: `timer` is a valid waitable timer handle owned by this thread and `due_time`
+        // points to a valid stack `i64` in relative 100 ns units.
+        let armed = unsafe {
+            win_timer::SetWaitableTimer(
+                timer,
+                &due_time,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        } != 0;
+
+        if armed {
+            if let Some(ev) = stop_event {
+                let handles = [ev.0, timer];
+                // SAFETY: Both handles remain valid until after this thread exits and is joined.
+                let wait_res = unsafe {
+                    win_timer::WaitForMultipleObjects(2, handles.as_ptr(), 0, win_timer::INFINITE)
+                };
+                return wait_res != 0 && !stop.load(Ordering::Acquire);
+            }
+            // SAFETY: `timer` is a valid waitable timer handle owned by this thread.
+            unsafe {
+                let _ = win_timer::WaitForSingleObject(timer, win_timer::INFINITE);
+            }
+            return !stop.load(Ordering::Acquire);
+        }
+    }
+
+    let mut guard = fallback_wake.0.lock();
+    if stop.load(Ordering::Acquire) {
+        return false;
+    }
+    let _ = fallback_wake.1.wait_for(&mut guard, wait_dur);
+    !stop.load(Ordering::Acquire)
+}
+
+/// Lightweight background high-resolution frame pacer thread that wakes `winit` via
+/// [`egui::Context::request_repaint`] on a drift-free deadline schedule.
+///
+/// On Windows, uses a kernel `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` waitable timer so the UI
+/// thread stays completely non-blocking (0.0 ms mouse input lag), CPU usage stays near zero, and
+/// frame wakeups achieve sub-millisecond precision for rock-solid 240.00 FPS pacing.
+struct FrameWakeupThread {
+    epoch: Instant,
+    target_period_ns: Arc<AtomicU64>,
+    next_deadline_ns: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    stop_event: Option<SendHandle>,
+    fallback_wake: Arc<(Mutex<()>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl FrameWakeupThread {
+    /// Spawns the named `"robs-frame-pacer"` background wakeup thread.
+    #[must_use]
+    fn spawn(ctx: egui::Context, initial_period: Duration) -> Self {
+        let epoch = Instant::now();
+        let target_period_ns = Arc::new(AtomicU64::new(clamp_wakeup_period_ns(initial_period)));
+        let next_deadline_ns = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let fallback_wake = Arc::new((Mutex::new(()), Condvar::new()));
+
+        #[cfg(target_os = "windows")]
+        let stop_event = {
+            // SAFETY: Creates an unnamed manual-reset Win32 event initialized to non-signaled.
+            let raw = unsafe { win_timer::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if raw.is_null() {
+                None
+            } else {
+                Some(SendHandle(raw))
+            }
+        };
+
+        let period_clone = Arc::clone(&target_period_ns);
+        let deadline_clone = Arc::clone(&next_deadline_ns);
+        let stop_clone = Arc::clone(&stop);
+        let wake_clone = Arc::clone(&fallback_wake);
+
+        let worker = thread::Builder::new()
+            .name("robs-frame-pacer".to_owned())
+            .spawn(move || {
+                #[cfg(target_os = "windows")]
+                let _timer_guard = {
+                    // SAFETY: Creates an unnamed high-resolution synchronization waitable timer.
+                    let mut raw = unsafe {
+                        win_timer::CreateWaitableTimerExW(
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            win_timer::CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                            win_timer::TIMER_ALL_ACCESS,
+                        )
+                    };
+                    if raw.is_null() {
+                        // Fall back to a standard waitable timer on older Windows builds (< 1803).
+                        // SAFETY: Standard Win32 waitable timer creation with default flags.
+                        raw = unsafe {
+                            win_timer::CreateWaitableTimerExW(
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                0,
+                                win_timer::TIMER_ALL_ACCESS,
+                            )
+                        };
+                    }
+                    OwnedWinHandle(raw)
+                };
+
+                let mut next_wake = epoch;
+                let mut last_published_ns: u64 = 0;
+
+                while !stop_clone.load(Ordering::Acquire) {
+                    let period_ns = period_clone
+                        .load(Ordering::Relaxed)
+                        .clamp(MIN_WAKEUP_PERIOD_NS, MAX_WAKEUP_PERIOD_NS);
+                    let period = Duration::from_nanos(period_ns);
+
+                    // Drift-free phase-locked accumulator.
+                    next_wake += period;
+
+                    let now = Instant::now();
+                    // Align phase with the UI thread's published FramePacer deadline whenever a
+                    // fresh future deadline is posted, eliminating inter-thread phase beating.
+                    let published_ns = deadline_clone.load(Ordering::Acquire);
+                    if published_ns != 0 && published_ns != last_published_ns {
+                        let published = epoch + Duration::from_nanos(published_ns);
+                        if published > now && published <= now + period.saturating_mul(2) {
+                            next_wake = published;
+                            last_published_ns = published_ns;
+                        }
+                    }
+
+                    // Resync cleanly after sleep/hibernate/long stalls without burst-spamming.
+                    if now > next_wake + period.saturating_mul(2) {
+                        next_wake = now + period;
+                    }
+
+                    if let Some(wait_dur) = next_wake.checked_duration_since(now) {
+                        if !wait_dur.is_zero()
+                            && !wait_pacer_duration(
+                                wait_dur,
+                                &stop_clone,
+                                &wake_clone,
+                                #[cfg(target_os = "windows")]
+                                _timer_guard.0,
+                                #[cfg(target_os = "windows")]
+                                stop_event,
+                            )
+                        {
+                            break;
+                        }
+                    }
+
+                    if stop_clone.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    ctx.request_repaint();
+                }
+            });
+
+        let worker = worker.ok();
+        #[cfg(target_os = "windows")]
+        let stop_event = if worker.is_some() {
+            stop_event
+        } else {
+            if let Some(ev) = stop_event {
+                // SAFETY: Worker never started, so close the unused event handle immediately.
+                unsafe {
+                    let _ = win_timer::CloseHandle(ev.0);
+                }
+            }
+            None
+        };
+
+        Self {
+            epoch,
+            target_period_ns,
+            next_deadline_ns,
+            stop,
+            #[cfg(target_os = "windows")]
+            stop_event,
+            fallback_wake,
+            worker,
+        }
+    }
+
+    /// Returns `true` while the background wakeup thread is active.
+    #[must_use]
+    fn is_running(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    /// Updates the target frame period shared with the wakeup thread.
+    fn set_target_period(&self, period: Duration) {
+        self.target_period_ns
+            .store(clamp_wakeup_period_ns(period), Ordering::Relaxed);
+    }
+
+    /// Publishes the UI thread's next [`FramePacer`] deadline so the wakeup thread stays in phase.
+    fn publish_next_deadline(&self, deadline: Instant) {
+        let offset_ns =
+            u64::try_from(deadline.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(0);
+        if offset_ns != 0 {
+            self.next_deadline_ns.store(offset_ns, Ordering::Release);
+        }
+    }
+
+    /// Signals shutdown, wakes the parked timer thread immediately, and joins it cleanly.
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        #[cfg(target_os = "windows")]
+        if let Some(ev) = self.stop_event {
+            // SAFETY: `stop_event` is a valid manual-reset event handle not yet closed.
+            unsafe {
+                let _ = win_timer::SetEvent(ev.0);
+            }
+        }
+        {
+            let _guard = self.fallback_wake.0.lock();
+            self.fallback_wake.1.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(ev) = self.stop_event.take() {
+            // SAFETY: Worker thread has already been joined, so no other references remain.
+            unsafe {
+                let _ = win_timer::CloseHandle(ev.0);
+            }
+        }
+    }
+}
+
+impl Drop for FrameWakeupThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Non-blocking drift-compensating phase-locked FPS pacer that enforces a strict `target_fps`
+/// ceiling without ever sleeping or spinning inside the UI event loop.
 ///
 /// Extra `WM_MOUSEMOVE` / UI repaints render immediately at full input rate without ticking
 /// `StudioRuntime::tick_and_render` early, keeping mouse responsiveness lag-free while locking
-/// compositor FPS cleanly at or below `target_fps`.
+/// average compositor cadence onto exact `target_fps` (up to `240.00 FPS`) even under OS timer
+/// wakeup jitter.
 struct FramePacer {
     _timer_guard: HighResTimerGuard,
     next_deadline: Option<Instant>,
+    last_tick: Option<Instant>,
 }
 
 impl FramePacer {
@@ -143,6 +513,7 @@ impl FramePacer {
         Self {
             _timer_guard: HighResTimerGuard::acquire(),
             next_deadline: None,
+            last_tick: None,
         }
     }
 
@@ -160,18 +531,60 @@ impl FramePacer {
     /// Returns `true` if `StudioRuntime::tick_and_render` has run at least once.
     #[must_use]
     fn has_ticked_once(&self) -> bool {
-        self.next_deadline.is_some()
+        self.last_tick.is_some()
     }
 
-    /// Returns `true` when the runtime should advance and render a new video frame.
+    /// Returns `true` when the runtime should advance and render a new video frame at `now`.
+    ///
+    /// Permits a small [`EARLY_WAKE_TOLERANCE`] (250 µs, capped to `target_period / 4`) so a
+    /// wakeup arriving slightly early does not waste an entire extra OS wait cycle, while
+    /// [`Self::mark_ticked`] preserves strict long-term phase lock.
     #[must_use]
-    fn should_tick(&self, elapsed: Duration, target_period: Duration) -> bool {
-        self.next_deadline.is_none() || elapsed >= target_period
+    fn should_tick(&self, now: Instant, target_period: Duration) -> bool {
+        let Some(deadline) = self.next_deadline else {
+            return true;
+        };
+        let tolerance = EARLY_WAKE_TOLERANCE.min(target_period / 4);
+        now + tolerance >= deadline
     }
 
-    /// Records a completed runtime tick at `now` and schedules the next deadline `target_period` ahead.
-    fn mark_ticked(&mut self, now: Instant, target_period: Duration) {
-        self.next_deadline = Some(now + target_period);
+    /// Records a completed runtime tick at `now` and advances the next deadline using
+    /// drift-compensating phase-locked scheduling.
+    ///
+    /// - Advances `prev_deadline + target_period` so positive OS wakeup jitter is absorbed on the
+    ///   next frame instead of accumulating FPS drift.
+    /// - If `now` is more than `2 * target_period` past `prev_deadline` (e.g. window drag, sleep,
+    ///   or debugger pause), resyncs cleanly to `now + target_period` without burst-flooding.
+    /// - Clamps slightly late wakeups so the deadline never lags more than `target_period` behind
+    ///   `now`.
+    fn mark_ticked(&mut self, now: Instant, target_period: Duration) -> Instant {
+        self.last_tick = Some(now);
+        let next = match self.next_deadline {
+            None => now + target_period,
+            Some(prev_deadline) => {
+                let max_stall = target_period.saturating_mul(2);
+                if now.saturating_duration_since(prev_deadline) > max_stall {
+                    now + target_period
+                } else {
+                    let advanced = prev_deadline + target_period;
+                    let earliest_allowed = now.checked_sub(target_period).unwrap_or(now);
+                    advanced.max(earliest_allowed)
+                }
+            }
+        };
+        self.next_deadline = Some(next);
+        next
+    }
+
+    /// Clamps any existing future deadline when the user increases `target_fps` at runtime so the
+    /// faster cadence takes effect immediately.
+    fn on_target_period_changed(&mut self, now: Instant, target_period: Duration) {
+        if let Some(deadline) = &mut self.next_deadline {
+            let cap = now + target_period;
+            if *deadline > cap {
+                *deadline = cap;
+            }
+        }
     }
 
     /// Returns the non-blocking delay to pass to [`egui::Context::request_repaint_after`].
@@ -214,14 +627,24 @@ pub struct RobsApp {
     pub runtime: StudioRuntime,
     /// Frontend UI state (dock visibility, preview viewport, modal dialogs, status notifications).
     pub ui_state: UiState,
+    /// Global OS-wide and in-app OBS hotkey polling and action dispatcher.
+    hotkey_dispatcher: HotkeyDispatcher,
     /// Timestamp of the previous runtime frame tick used to compute real `dt_sec`.
     last_frame: Instant,
     /// Non-blocking FPS pacer enforcing the configured `profile.video.fps()` ceiling.
     frame_pacer: FramePacer,
+    /// Background high-resolution kernel-timer thread waking `winit` right on each frame deadline.
+    wakeup_thread: FrameWakeupThread,
+    /// Most recently applied target frame period to avoid redundant atomic updates.
+    last_target_period: Duration,
     /// Tracks whether `runtime.init_gpu` has succeeded against the active `wgpu` render state.
     gpu_initialized: bool,
     /// Most recently applied UI font scale multiplier to avoid redundant theme rebuilds.
     last_font_scale: f32,
+    /// Most recently applied profile name for zero-allocation window title change detection.
+    last_profile_name: String,
+    /// Most recently applied scene collection name for zero-allocation window title checks.
+    last_collection_name: String,
     /// Most recently sent OS window title to avoid redundant `ViewportCommand::Title` updates.
     last_window_title: String,
 }
@@ -263,11 +686,18 @@ impl RobsApp {
             }
         }
 
-        let (initial_font_scale, initial_dock_layout, profile_name, collection_name) = {
+        let (
+            initial_font_scale,
+            initial_dock_layout,
+            initial_target_fps,
+            profile_name,
+            collection_name,
+        ) = {
             let eng = runtime.engine.read();
             (
                 clamp_font_scale(eng.global.ui.font_scale),
                 eng.global.ui.dock_layout.clone(),
+                eng.profile.video.fps(),
                 eng.profile.name.clone(),
                 eng.collection.name.clone(),
             )
@@ -292,22 +722,52 @@ impl RobsApp {
         ui_state.set_status(banner);
         ui_state.updater.check_for_updates(true);
 
+        let initial_target_period = FramePacer::target_period(initial_target_fps);
+        let wakeup_thread = FrameWakeupThread::spawn(cc.egui_ctx.clone(), initial_target_period);
+
         Self {
             runtime,
             ui_state,
+            hotkey_dispatcher: HotkeyDispatcher::new(),
             last_frame: Instant::now(),
             frame_pacer: FramePacer::new(),
+            wakeup_thread,
+            last_target_period: initial_target_period,
             gpu_initialized,
             last_font_scale: initial_font_scale,
+            last_profile_name: profile_name,
+            last_collection_name: collection_name,
             last_window_title: initial_title,
         }
     }
 
     /// Synchronizes dock visibility toggles modified by the `Docks` / `View` menus in
     /// `self.ui_state.dock_state` back into `engine.global.ui.dock_layout.placements`.
+    ///
+    /// Fast-paths under a read lock so steady-state frames never acquire a write lock.
     fn sync_dock_visibility_from_menu(&mut self) {
         let open_flags: [(DockKind, bool); 6] = DockKind::ALL
             .map(|kind| (kind, self.ui_state.dock_state.find_tab(&kind).is_some()));
+
+        let needs_sync = {
+            let eng = self.runtime.engine.read();
+            let placements = &eng.global.ui.dock_layout.placements;
+            if placements.is_empty() {
+                return;
+            }
+            open_flags.iter().any(|&(kind, is_open)| {
+                match placements
+                    .iter()
+                    .find(|p| dock_kind_from_key(&p.kind) == Some(kind))
+                {
+                    Some(existing) => existing.visible != is_open,
+                    None => is_open,
+                }
+            })
+        };
+        if !needs_sync {
+            return;
+        }
 
         let mut eng = self.runtime.engine.write();
         let placements = &mut eng.global.ui.dock_layout.placements;
@@ -447,25 +907,36 @@ impl eframe::App for RobsApp {
             }
         }
 
-        // Snapshot UI layout preferences, target FPS cap, and title bar metadata under one short lock.
-        let (font_scale, show_status_bar, docks_locked, target_fps, profile_name, collection_name) = {
+        // Snapshot UI layout preferences, target FPS cap, and detect title bar changes with zero
+        // per-frame String allocations in the steady state.
+        let (font_scale, show_status_bar, docks_locked, target_fps, updated_title_parts) = {
             let eng = self.runtime.engine.read();
             let ui_cfg = &eng.global.ui;
+            let title_changed = eng.profile.name.as_str() != self.last_profile_name
+                || eng.collection.name.as_str() != self.last_collection_name;
+            let title_parts = if title_changed {
+                Some((eng.profile.name.clone(), eng.collection.name.clone()))
+            } else {
+                None
+            };
             (
                 clamp_font_scale(ui_cfg.font_scale),
                 ui_cfg.show_status_bar,
                 ui_cfg.docks_locked,
                 eng.profile.video.fps(),
-                eng.profile.name.clone(),
-                eng.collection.name.clone(),
+                title_parts,
             )
         };
 
         // Keep OS window title synchronized with active Profile and Scene Collection like OBS.
-        let desired_title = format_window_title(&profile_name, &collection_name);
-        if desired_title != self.last_window_title {
-            self.last_window_title = desired_title.clone();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title));
+        if let Some((profile_name, collection_name)) = updated_title_parts {
+            let desired_title = format_window_title(&profile_name, &collection_name);
+            self.last_profile_name = profile_name;
+            self.last_collection_name = collection_name;
+            if desired_title != self.last_window_title {
+                self.last_window_title = desired_title.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title));
+            }
         }
 
         // Reapply Yami theme only when the user updates font scaling.
@@ -474,20 +945,26 @@ impl eframe::App for RobsApp {
             self.last_font_scale = font_scale;
         }
 
-        // Non-blocking FPS pacer: only advance and composite a video frame when the configured
-        // frame period has elapsed. Input-driven repaints (WM_MOUSEMOVE) execute immediately with
-        // zero sleep/spin blocking while active_fps stays strictly capped at <= target_fps.
+        // Non-blocking drift-compensating FPS pacer: only advance and composite a video frame when
+        // the phase-locked deadline arrives. Input-driven repaints (WM_MOUSEMOVE) execute
+        // immediately with zero sleep/spin blocking while average FPS locks cleanly at target_fps.
         let now = Instant::now();
         let target_period = FramePacer::target_period(target_fps);
-        let elapsed = now.saturating_duration_since(self.last_frame);
-        if self.frame_pacer.should_tick(elapsed, target_period) {
+        if target_period != self.last_target_period {
+            self.last_target_period = target_period;
+            self.frame_pacer.on_target_period_changed(now, target_period);
+            self.wakeup_thread.set_target_period(target_period);
+        }
+        if self.frame_pacer.should_tick(now, target_period) {
+            let elapsed = now.saturating_duration_since(self.last_frame);
             let dt_sec = if self.frame_pacer.has_ticked_once() {
                 clamp_dt_sec(elapsed.as_secs_f32())
             } else {
                 clamp_dt_sec(target_period.as_secs_f32())
             };
             self.last_frame = now;
-            self.frame_pacer.mark_ticked(now, target_period);
+            let next_deadline = self.frame_pacer.mark_ticked(now, target_period);
+            self.wakeup_thread.publish_next_deadline(next_deadline);
             self.runtime
                 .tick_and_render(dt_sec, frame.wgpu_render_state());
         }
@@ -504,8 +981,10 @@ impl eframe::App for RobsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        // Dispatch global Studio shortcuts (automatically suppressed during text entry).
+        // Dispatch global Studio shortcuts and OS-wide user-configured OBS hotkeys.
         handle_global_shortcuts(&ctx, &mut self.runtime, &mut self.ui_state);
+        self.hotkey_dispatcher
+            .poll_and_dispatch(&ctx, &mut self.runtime, &mut self.ui_state);
 
         // 1. Top Panel — 8-menu OBS Studio Menu Bar.
         egui::Panel::top("robs_menu_bar")
@@ -536,9 +1015,19 @@ impl eframe::App for RobsApp {
                 });
         }
 
-        // Snapshot resolved dock areas and persisted area sizes.
-        let dock_layout = self.runtime.engine.read().global.ui.dock_layout.clone();
-        let groups = resolve_dock_areas(&dock_layout, &self.ui_state.dock_state);
+        // Resolve dock areas and read persisted area sizes under one short lock without cloning
+        // `DockLayoutConfig` or its heap `String` placements every frame.
+        let (groups, layout_top_h, layout_bottom_h, layout_left_w, layout_right_w) = {
+            let eng = self.runtime.engine.read();
+            let layout = &eng.global.ui.dock_layout;
+            (
+                resolve_dock_areas(layout, &self.ui_state.dock_state),
+                layout.top_height,
+                layout.bottom_height,
+                layout.left_width,
+                layout.right_width,
+            )
+        };
         let mut pending_actions: Vec<DockCardAction> = Vec::new();
         let mut resized_top: Option<f32> = None;
         let mut resized_bottom: Option<f32> = None;
@@ -548,7 +1037,7 @@ impl eframe::App for RobsApp {
         // 3. Multi-Area OBS Rounded Dock Cards (Top -> Bottom -> Left -> Right, matching Qt QMainWindow).
         if !groups.top.is_empty() {
             let default_h = sanitize_panel_size(
-                dock_layout.top_height,
+                layout_top_h,
                 TOP_DOCK_DEFAULT_HEIGHT,
                 TOP_DOCK_MIN_HEIGHT,
                 TOP_DOCK_MAX_HEIGHT,
@@ -570,14 +1059,14 @@ impl eframe::App for RobsApp {
                     );
                 });
             let measured = resp.response.rect.height();
-            if (measured - dock_layout.top_height).abs() > 1.0 {
+            if (measured - layout_top_h).abs() > 1.0 {
                 resized_top = Some(measured);
             }
         }
 
         if !groups.bottom.is_empty() {
             let default_h = sanitize_panel_size(
-                dock_layout.bottom_height,
+                layout_bottom_h,
                 DOCKS_PANEL_DEFAULT_HEIGHT,
                 DOCKS_PANEL_MIN_HEIGHT,
                 DOCKS_PANEL_MAX_HEIGHT,
@@ -599,14 +1088,14 @@ impl eframe::App for RobsApp {
                     );
                 });
             let measured = resp.response.rect.height();
-            if (measured - dock_layout.bottom_height).abs() > 1.0 {
+            if (measured - layout_bottom_h).abs() > 1.0 {
                 resized_bottom = Some(measured);
             }
         }
 
         if !groups.left.is_empty() {
             let default_w = sanitize_panel_size(
-                dock_layout.left_width,
+                layout_left_w,
                 SIDE_DOCK_DEFAULT_WIDTH,
                 SIDE_DOCK_MIN_WIDTH,
                 SIDE_DOCK_MAX_WIDTH,
@@ -628,14 +1117,14 @@ impl eframe::App for RobsApp {
                     );
                 });
             let measured = resp.response.rect.width();
-            if (measured - dock_layout.left_width).abs() > 1.0 {
+            if (measured - layout_left_w).abs() > 1.0 {
                 resized_left = Some(measured);
             }
         }
 
         if !groups.right.is_empty() {
             let default_w = sanitize_panel_size(
-                dock_layout.right_width,
+                layout_right_w,
                 SIDE_DOCK_DEFAULT_WIDTH,
                 SIDE_DOCK_MIN_WIDTH,
                 SIDE_DOCK_MAX_WIDTH,
@@ -657,7 +1146,7 @@ impl eframe::App for RobsApp {
                     );
                 });
             let measured = resp.response.rect.width();
-            if (measured - dock_layout.right_width).abs() > 1.0 {
+            if (measured - layout_right_w).abs() > 1.0 {
                 resized_right = Some(measured);
             }
         }
@@ -699,14 +1188,18 @@ impl eframe::App for RobsApp {
         render_dialogs(&ctx, &mut self.runtime, &mut self.ui_state);
         render_updater_dialog(&ctx, &mut self.ui_state);
 
-        // 6. Schedule the next frame non-blockingly so mouse events wake immediately with zero lag.
-        let remaining = self
-            .frame_pacer
-            .remaining_until_next(Instant::now(), target_period);
-        ctx.request_repaint_after(remaining);
+        // 6. Schedule fallback repaint only if the background high-resolution pacer thread is
+        // unavailable; otherwise the pacer thread wakes winit directly at exact frame cadence.
+        if !self.wakeup_thread.is_running() {
+            let remaining = self
+                .frame_pacer
+                .remaining_until_next(Instant::now(), target_period);
+            ctx.request_repaint_after(remaining);
+        }
     }
 
     fn on_exit(&mut self) {
+        self.wakeup_thread.stop();
         self.runtime.shutdown();
     }
 }
@@ -1201,25 +1694,130 @@ mod tests {
         assert!((p60.as_secs_f64() - 1.0 / 60.0).abs() < 1e-6);
 
         // FPS clamps to [1.0, 240.0] and sanitizes non-finite/zero inputs to 60 FPS.
-        assert!((FramePacer::target_period(1000.0).as_secs_f64() - 1.0 / 240.0).abs() < 1e-6);
+        let p240 = FramePacer::target_period(1000.0);
+        assert!((p240.as_secs_f64() - 1.0 / 240.0).abs() < 1e-6);
         assert!((FramePacer::target_period(0.2).as_secs_f64() - 1.0).abs() < 1e-6);
         assert!((FramePacer::target_period(f64::NAN).as_secs_f64() - 1.0 / 60.0).abs() < 1e-6);
 
         let mut pacer = FramePacer::new();
-        assert!(!pacer.has_ticked_once());
-        assert!(pacer.should_tick(Duration::ZERO, p60));
-
         let t0 = Instant::now();
+        assert!(!pacer.has_ticked_once());
+        assert!(pacer.should_tick(t0, p60));
+
         pacer.mark_ticked(t0, p60);
         assert!(pacer.has_ticked_once());
 
         // Simulated WM_MOUSEMOVE 2ms later must NOT trigger a runtime tick.
-        assert!(!pacer.should_tick(Duration::from_millis(2), p60));
+        assert!(!pacer.should_tick(t0 + Duration::from_millis(2), p60));
         let remaining = pacer.remaining_until_next(t0 + Duration::from_millis(2), p60);
         assert!(remaining > Duration::from_millis(10) && remaining <= p60);
 
-        // Once elapsed >= target_period, tick is permitted again.
-        assert!(pacer.should_tick(p60, p60));
+        // Early wakeup within the 250us tolerance is accepted; 500us early is still gated.
+        assert!(!pacer.should_tick(t0 + p60 - Duration::from_micros(500), p60));
+        assert!(pacer.should_tick(t0 + p60 - Duration::from_micros(100), p60));
+
+        // Strict <= 240 FPS cap under high-frequency 0.2ms input-event spam over 2.0 seconds.
+        let mut pacer240 = FramePacer::new();
+        let start = Instant::now();
+        let step = Duration::from_micros(200);
+        let mut ticks = 0_u32;
+        let mut sim_now = start;
+        let sim_end = start + Duration::from_secs(2);
+        while sim_now < sim_end {
+            if pacer240.should_tick(sim_now, p240) {
+                pacer240.mark_ticked(sim_now, p240);
+                ticks += 1;
+            }
+            sim_now += step;
+        }
+        let avg_fps = f64::from(ticks) / 2.0;
+        assert!(
+            (239.5..=240.5).contains(&avg_fps),
+            "expected strict ~240.0 FPS cap under rapid input events, got {avg_fps:.2} FPS ({ticks} ticks)"
+        );
+    }
+
+    #[test]
+    fn frame_pacer_maintains_exact_240_fps_under_os_wakeup_jitter() {
+        let p240 = FramePacer::target_period(240.0);
+        let jitter = Duration::from_micros(600);
+        let mut pacer = FramePacer::new();
+        let start = Instant::now();
+        let mut sim_now = start;
+        let mut ticks = 0_u32;
+
+        // First tick at start.
+        assert!(pacer.should_tick(sim_now, p240));
+        pacer.mark_ticked(sim_now, p240);
+        ticks += 1;
+
+        // Simulate 480 wakeups where every OS timer fires +0.6ms late past the requested wait.
+        for _ in 0..480 {
+            let wait = pacer.remaining_until_next(sim_now, p240);
+            sim_now += wait + jitter;
+            assert!(
+                pacer.should_tick(sim_now, p240),
+                "expected tick after deadline + 0.6ms jitter"
+            );
+            pacer.mark_ticked(sim_now, p240);
+            ticks += 1;
+        }
+
+        let total_elapsed = sim_now.duration_since(start).as_secs_f64();
+        // Exclude the initial tick at t=0 when measuring intervals across 480 periods.
+        let avg_fps = f64::from(ticks - 1) / total_elapsed;
+        assert!(
+            (239.0..=240.5).contains(&avg_fps),
+            "expected drift-free ~240.0 FPS under +0.6ms wakeup jitter, got {avg_fps:.2} FPS"
+        );
+    }
+
+    #[test]
+    fn frame_pacer_resyncs_cleanly_after_long_stall_without_burst_flooding() {
+        let p240 = FramePacer::target_period(240.0);
+        let mut pacer = FramePacer::new();
+        let t0 = Instant::now();
+
+        assert!(pacer.should_tick(t0, p240));
+        pacer.mark_ticked(t0, p240);
+
+        // Simulate a 500ms stall (window drag / OS sleep).
+        let after_stall = t0 + Duration::from_millis(500);
+        assert!(pacer.should_tick(after_stall, p240));
+        let next_deadline = pacer.mark_ticked(after_stall, p240);
+        assert_eq!(next_deadline, after_stall + p240);
+
+        // Immediate follow-up frames must NOT burst-flood catch-up ticks.
+        for us in [100_u64, 500, 1_000, 2_000, 3_000] {
+            assert!(
+                !pacer.should_tick(after_stall + Duration::from_micros(us), p240),
+                "pacer burst-ticked {us}us after resyncing from a 500ms stall"
+            );
+        }
+
+        // Normal 240 FPS cadence resumes once a full frame period elapses.
+        assert!(pacer.should_tick(after_stall + p240, p240));
+    }
+
+    #[test]
+    fn frame_wakeup_thread_starts_updates_and_stops_cleanly() {
+        let ctx = egui::Context::default();
+        let mut pacer_thread = FrameWakeupThread::spawn(ctx, Duration::from_secs(1));
+        assert!(pacer_thread.is_running());
+
+        pacer_thread.set_target_period(FramePacer::target_period(240.0));
+        pacer_thread.publish_next_deadline(Instant::now() + FramePacer::target_period(240.0));
+        pacer_thread.set_target_period(Duration::from_secs(1));
+
+        // Dropping/stopping while parked on a 1s wait must wake and join almost immediately.
+        let stop_start = Instant::now();
+        pacer_thread.stop();
+        assert!(!pacer_thread.is_running());
+        assert!(
+            stop_start.elapsed() < Duration::from_millis(250),
+            "FrameWakeupThread took too long to shut down: {:?}",
+            stop_start.elapsed()
+        );
     }
 
     #[test]

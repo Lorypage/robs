@@ -33,9 +33,10 @@ use robs_core::{
 };
 use robs_media::ServiceRegistry;
 
+use crate::icons::{Icon, paint_icon};
 use crate::runtime::StudioRuntime;
 use crate::state::{SettingsTab, UiState};
-use crate::theme::{GREEN, PRIMARY, TEXT_MUTED, YELLOW};
+use crate::theme::{BUTTON_HOVER, GREEN, PRIMARY, TEXT, TEXT_MUTED, YELLOW};
 
 /// Standard OBS Studio resolution presets offered in the Video settings tab.
 pub const RESOLUTION_PRESETS: &[(&str, u32, u32)] = &[
@@ -509,6 +510,58 @@ pub fn egui_key_to_combo(key: egui::Key, mods: egui::Modifiers) -> KeyCombinatio
     KeyCombination::new(key.name(), modifiers)
 }
 
+/// Maps each of the 9 OBS Studio 32.0.2 Settings sidebar tabs to its exact vector icon.
+const fn settings_tab_icon(tab: SettingsTab) -> Icon {
+    match tab {
+        SettingsTab::General => Icon::Gear,
+        SettingsTab::Appearance => Icon::Appearance,
+        SettingsTab::Stream => Icon::Broadcast,
+        SettingsTab::Output => Icon::Sliders,
+        SettingsTab::Audio => Icon::SpeakerOn,
+        SettingsTab::Video => Icon::DisplayCapture,
+        SettingsTab::Hotkeys => Icon::Keyboard,
+        SettingsTab::Accessibility => Icon::Accessibility,
+        SettingsTab::Advanced => Icon::Wrench,
+    }
+}
+
+/// Renders one OBS Studio 32.0.2 Settings sidebar item with its 16x16 icon and left-aligned label.
+fn render_settings_sidebar_tab(
+    ui: &mut egui::Ui,
+    tab: SettingsTab,
+    selected: bool,
+) -> egui::Response {
+    let width = ui.available_width().max(80.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            PRIMARY
+        } else if response.hovered() {
+            BUTTON_HOVER
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        if fill != egui::Color32::TRANSPARENT {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(4), fill);
+        }
+        let icon_color = if selected { TEXT } else { TEXT_MUTED };
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + 17.0, rect.center().y),
+            Vec2::splat(16.0),
+        );
+        paint_icon(ui.painter(), icon_rect, settings_tab_icon(tab), icon_color);
+        ui.painter().text(
+            egui::pos2(rect.min.x + 32.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            tab.label(),
+            egui::FontId::proportional(13.0),
+            TEXT,
+        );
+    }
+    response
+}
+
 /// Renders the 9-tab OBS Studio Settings dialog window when `ui_state.show_settings` is `true`.
 pub fn render_settings_dialog(
     ctx: &egui::Context,
@@ -606,10 +659,7 @@ pub fn render_settings_dialog(
                         .show(ui, |ui| {
                             for &tab in &SettingsTab::ALL {
                                 let selected = ui_state.settings_tab == tab;
-                                let resp = ui.add_sized(
-                                    Vec2::new(ui.available_width(), 28.0),
-                                    egui::Button::selectable(selected, tab.label()),
-                                );
+                                let resp = render_settings_sidebar_tab(ui, tab, selected);
                                 if resp.clicked() {
                                     ui_state.settings_tab = tab;
                                     if tab != SettingsTab::Hotkeys {
@@ -709,6 +759,16 @@ pub fn render_settings_dialog(
             engine.telemetry.target_fps = engine.profile.video.fps();
         }
         ui_state.studio_swap_scenes = draft.global.studio_swap_scenes;
+        runtime.apply_global_audio_devices_to_collection();
+        if !should_close {
+            let engine = runtime.engine.read();
+            draft.hotkey_snapshot.sources = engine
+                .collection
+                .sources
+                .iter()
+                .map(|s| (s.id, s.name.clone()))
+                .collect();
+        }
         match runtime.save_all() {
             Ok(()) => ui_state.set_status("Settings saved"),
             Err(err) => ui_state.set_status(format!("Settings applied (save warning: {err})")),

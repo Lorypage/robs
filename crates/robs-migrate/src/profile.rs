@@ -12,8 +12,8 @@ use robs_core::persistence::{
     DockAreaPosition, DockLayoutConfig, DockPlacement, GlobalConfig, OutputMode, ProfileConfig,
 };
 use robs_core::types::{
-    AccessibilityPreset, ColorFormat, ColorRange, ColorSpace, FpsType, ScaleType, SpeakerLayout,
-    SplitFileMode,
+    AccessibilityPreset, ColorFormat, ColorRange, ColorSpace, FpsType, HotkeyFocusType, ScaleType,
+    SpeakerLayout, SplitFileMode,
 };
 use serde::Deserialize;
 
@@ -200,6 +200,13 @@ pub fn import_global_config(
         .or_else(|| lookup_bool(user_ini, global_ini, "BasicWindow", "WarnBeforeStoppingRecord"))
     {
         cfg.confirm_record_stop = v;
+    }
+    if let Some(raw_focus) = lookup_ini(user_ini, global_ini, "General", "HotkeyFocusType")
+        .or_else(|| lookup_ini(user_ini, global_ini, "BasicWindow", "HotkeyFocusType"))
+    {
+        if let Some(ft) = parse_hotkey_focus_type(raw_focus) {
+            cfg.hotkey_focus_type = ft;
+        }
     }
 
     cfg
@@ -1446,15 +1453,40 @@ fn map_obs_hotkey_action(obs_id: &str) -> (String, String, HotkeyAction) {
             "Stop Recording".to_owned(),
             HotkeyAction::StopRecording,
         ),
-        "OBSBasic.PauseRecording" | "OBSBasic.UnpauseRecording" => (
+        "OBSBasic.PauseRecording" => (
             "studio.pause_recording".to_owned(),
             "Pause Recording".to_owned(),
             HotkeyAction::PauseRecording,
+        ),
+        "OBSBasic.UnpauseRecording" => (
+            "studio.unpause_recording".to_owned(),
+            "Unpause Recording".to_owned(),
+            HotkeyAction::UnpauseRecording,
+        ),
+        "OBSBasic.StartReplayBuffer" => (
+            "studio.start_replay_buffer".to_owned(),
+            "Start Replay Buffer".to_owned(),
+            HotkeyAction::Custom("studio.start_replay_buffer".to_owned()),
+        ),
+        "OBSBasic.StopReplayBuffer" => (
+            "studio.stop_replay_buffer".to_owned(),
+            "Stop Replay Buffer".to_owned(),
+            HotkeyAction::Custom("studio.stop_replay_buffer".to_owned()),
         ),
         "ReplayBuffer.Save" | "OBSBasic.SaveReplayBuffer" => (
             "studio.save_replay_buffer".to_owned(),
             "Save Replay Buffer".to_owned(),
             HotkeyAction::SaveReplayBuffer,
+        ),
+        "OBSBasic.StartVirtualCam" => (
+            "studio.start_virtual_cam".to_owned(),
+            "Start Virtual Camera".to_owned(),
+            HotkeyAction::Custom("studio.start_virtual_cam".to_owned()),
+        ),
+        "OBSBasic.StopVirtualCam" => (
+            "studio.stop_virtual_cam".to_owned(),
+            "Stop Virtual Camera".to_owned(),
+            HotkeyAction::Custom("studio.stop_virtual_cam".to_owned()),
         ),
         "OBSBasic.EnableStudioMode"
         | "OBSBasic.DisableStudioMode"
@@ -1476,12 +1508,17 @@ fn map_obs_hotkey_action(obs_id: &str) -> (String, String, HotkeyAction) {
     }
 }
 
-/// Normalizes an `OBS_KEY_*` identifier to a ROBS key name (e.g. `OBS_KEY_F9` -> `"F9"`).
+/// Normalizes an `OBS_KEY_*` identifier to a ROBS key name (e.g. `OBS_KEY_F9` -> `"F9"`,
+/// `OBS_KEY_NUMPLUS` -> `"NumpadAdd"`).
 fn normalize_obs_key(raw: &str) -> String {
-    let stripped = raw.strip_prefix("OBS_KEY_").unwrap_or(raw);
-    match stripped {
-        "RETURN" => "Enter".to_owned(),
-        "ESCAPE" => "Escape".to_owned(),
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("OBS_KEY_")
+        .or_else(|| trimmed.strip_prefix("obs_key_"))
+        .unwrap_or(trimmed);
+    match stripped.to_ascii_uppercase().as_str() {
+        "RETURN" | "ENTER" | "NUMENTER" => "Enter".to_owned(),
+        "ESCAPE" | "ESC" => "Escape".to_owned(),
         "SPACE" => "Space".to_owned(),
         "TAB" => "Tab".to_owned(),
         "BACKSPACE" => "Backspace".to_owned(),
@@ -1495,6 +1532,31 @@ fn normalize_obs_key(raw: &str) -> String {
         "DOWN" => "Down".to_owned(),
         "LEFT" => "Left".to_owned(),
         "RIGHT" => "Right".to_owned(),
+        "NUMPLUS" => "NumpadAdd".to_owned(),
+        "NUMMINUS" => "NumpadSubtract".to_owned(),
+        "NUMASTERISK" => "NumpadMultiply".to_owned(),
+        "NUMSLASH" => "NumpadDivide".to_owned(),
+        "NUMPERIOD" | "NUMCOMMA" => "NumpadDecimal".to_owned(),
+        "PLUS" => "Plus".to_owned(),
+        "MINUS" => "Minus".to_owned(),
+        "ASTERISK" => "Asterisk".to_owned(),
+        "SLASH" => "Slash".to_owned(),
+        "BACKSLASH" => "Backslash".to_owned(),
+        "PERIOD" => "Period".to_owned(),
+        "COMMA" => "Comma".to_owned(),
+        "SEMICOLON" => "Semicolon".to_owned(),
+        "APOSTROPHE" => "Quote".to_owned(),
+        "EQUAL" => "Equals".to_owned(),
+        "BRACKETLEFT" => "OpenBracket".to_owned(),
+        "BRACKETRIGHT" => "CloseBracket".to_owned(),
+        "ASCIITILDE" | "QUOTELEFT" | "BACKQUOTE" => "Backtick".to_owned(),
+        "PAUSE" => "Pause".to_owned(),
+        "PRINT" | "PRINTSCREEN" => "PrintScreen".to_owned(),
+        "SCROLLLOCK" => "ScrollLock".to_owned(),
+        "CAPSLOCK" => "CapsLock".to_owned(),
+        "NUMLOCK" => "NumLock".to_owned(),
+        "CLEAR" => "Clear".to_owned(),
+        "MENU" => "Menu".to_owned(),
         s if s.starts_with("NUM") && s.len() == 4 && s.as_bytes()[3].is_ascii_digit() => {
             format!("Numpad{}", &s[3..])
         }
@@ -1837,6 +1899,16 @@ fn parse_accessibility_preset(raw: &str) -> Option<AccessibilityPreset> {
             Some(AccessibilityPreset::ColorBlind)
         }
         "2" | "custom" => Some(AccessibilityPreset::Custom),
+        _ => None,
+    }
+}
+
+/// Parses an OBS `[General] HotkeyFocusType` token into [`HotkeyFocusType`].
+fn parse_hotkey_focus_type(raw: &str) -> Option<HotkeyFocusType> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "NEVER_DISABLE" | "0" => Some(HotkeyFocusType::NeverDisable),
+        "DISABLE_HOTKEYS_IN_FOCUS" | "1" => Some(HotkeyFocusType::DisableInFocus),
+        "DISABLE_HOTKEYS_OUT_OF_FOCUS" | "2" => Some(HotkeyFocusType::DisableOutOfFocus),
         _ => None,
     }
 }
@@ -2542,6 +2614,151 @@ mod tests {
         assert_eq!(p.network.bind_ip, "10.0.0.5");
         assert!(p.network.new_socket_loop_enabled);
         assert!(!p.network.stream_delay_preserve);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_obs_recording_pause_numpad_and_all_basic_hotkeys() {
+        let dir = unique_temp_dir("obs_hotkeys_complete");
+        let basic_ini = "[General]\n\
+            Name=Gaming Profile\n\
+            [Hotkeys]\n\
+            OBSBasic.StartRecording={\"bindings\":[{\"key\":\"OBS_KEY_NUMPLUS\"}]}\n\
+            OBSBasic.StopRecording={\"bindings\":[{\"key\":\"OBS_KEY_NUMPLUS\"}]}\n\
+            OBSBasic.PauseRecording={\"bindings\":[{\"key\":\"OBS_KEY_NUMMINUS\"}]}\n\
+            OBSBasic.UnpauseRecording={\"bindings\":[{\"key\":\"OBS_KEY_NUMMINUS\"}]}\n\
+            OBSBasic.StartReplayBuffer={\"bindings\":[{\"key\":\"OBS_KEY_NUMASTERISK\"}]}\n\
+            OBSBasic.StopReplayBuffer={\"bindings\":[{\"key\":\"OBS_KEY_NUMSLASH\"}]}\n\
+            OBSBasic.SaveReplayBuffer={\"bindings\":[{\"key\":\"OBS_KEY_NUMPERIOD\"}]}\n\
+            OBSBasic.StartVirtualCam={\"bindings\":[{\"key\":\"OBS_KEY_F13\",\"ctrl\":true}]}\n\
+            OBSBasic.StopVirtualCam={\"bindings\":[{\"key\":\"OBS_KEY_F24\",\"alt\":true}]}\n\
+            OBSBasic.EnableStudioMode={\"bindings\":[{\"key\":\"OBS_KEY_PLUS\"}]}\n\
+            OBSBasic.DisableStudioMode={\"bindings\":[{\"key\":\"OBS_KEY_MINUS\"}]}\n";
+
+        fs::write(dir.join("basic.ini"), basic_ini).unwrap();
+        let imported = import_profile_dir(&dir).expect("import hotkey profile");
+        assert!(
+            imported.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            imported.warnings
+        );
+
+        let reg = &imported.profile.hotkeys;
+
+        // Recording start/stop both bound to NumpadAdd (OBS_KEY_NUMPLUS).
+        let num_add = KeyCombination::key_only("NumpadAdd");
+        let rec_start = reg
+            .get("studio.start_recording")
+            .expect("start_recording binding");
+        assert_eq!(rec_start.action, HotkeyAction::StartRecording);
+        assert_eq!(rec_start.combos, vec![num_add.clone()]);
+
+        let rec_stop = reg
+            .get("studio.stop_recording")
+            .expect("stop_recording binding");
+        assert_eq!(rec_stop.action, HotkeyAction::StopRecording);
+        assert_eq!(rec_stop.combos, vec![num_add.clone()]);
+
+        let add_matches = reg.match_combo(&num_add);
+        assert_eq!(add_matches.len(), 2);
+        assert!(add_matches.contains(&&HotkeyAction::StartRecording));
+        assert!(add_matches.contains(&&HotkeyAction::StopRecording));
+
+        // Recording pause/unpause separately registered & both bound to NumpadSubtract (OBS_KEY_NUMMINUS).
+        let num_sub = KeyCombination::key_only("NumpadSubtract");
+        let rec_pause = reg
+            .get("studio.pause_recording")
+            .expect("pause_recording binding");
+        assert_eq!(rec_pause.action, HotkeyAction::PauseRecording);
+        assert_eq!(rec_pause.combos, vec![num_sub.clone()]);
+
+        let rec_unpause = reg
+            .get("studio.unpause_recording")
+            .expect("unpause_recording binding");
+        assert_eq!(rec_unpause.action, HotkeyAction::UnpauseRecording);
+        assert_eq!(rec_unpause.combos, vec![num_sub.clone()]);
+
+        let sub_matches = reg.match_combo(&num_sub);
+        assert_eq!(sub_matches.len(), 2);
+        assert!(sub_matches.contains(&&HotkeyAction::PauseRecording));
+        assert!(sub_matches.contains(&&HotkeyAction::UnpauseRecording));
+
+        // Replay buffer + Virtual cam + Studio mode + OEM Plus/Minus + Numpad operators.
+        assert_eq!(
+            reg.get("studio.start_replay_buffer")
+                .expect("start replay")
+                .combos,
+            vec![KeyCombination::key_only("NumpadMultiply")]
+        );
+        assert_eq!(
+            reg.get("studio.stop_replay_buffer")
+                .expect("stop replay")
+                .combos,
+            vec![KeyCombination::key_only("NumpadDivide")]
+        );
+        assert_eq!(
+            reg.get("studio.save_replay_buffer")
+                .expect("save replay")
+                .combos,
+            vec![KeyCombination::key_only("NumpadDecimal")]
+        );
+        assert_eq!(
+            reg.get("studio.start_virtual_cam")
+                .expect("start vcam")
+                .combos,
+            vec![KeyCombination::new(
+                "F13",
+                KeyModifiers {
+                    ctrl: true,
+                    ..KeyModifiers::NONE
+                }
+            )]
+        );
+        assert_eq!(
+            reg.get("studio.stop_virtual_cam")
+                .expect("stop vcam")
+                .combos,
+            vec![KeyCombination::new(
+                "F24",
+                KeyModifiers {
+                    alt: true,
+                    ..KeyModifiers::NONE
+                }
+            )]
+        );
+        let studio_mode = reg
+            .get("studio.toggle_studio_mode")
+            .expect("toggle_studio_mode binding");
+        assert_eq!(studio_mode.action, HotkeyAction::ToggleStudioMode);
+        assert_eq!(studio_mode.combos.len(), 2);
+        assert!(studio_mode.combos.contains(&KeyCombination::key_only("Plus")));
+        assert!(studio_mode.combos.contains(&KeyCombination::key_only("Minus")));
+
+        // Verify all numpad digits & key normalization helpers directly.
+        for d in 0..=9 {
+            assert_eq!(
+                normalize_obs_key(&format!("OBS_KEY_NUM{d}")),
+                format!("Numpad{d}")
+            );
+        }
+        assert_eq!(normalize_obs_key("OBS_KEY_NUMPLUS"), "NumpadAdd");
+        assert_eq!(normalize_obs_key("OBS_KEY_NUMMINUS"), "NumpadSubtract");
+        assert_eq!(normalize_obs_key("OBS_KEY_NUMASTERISK"), "NumpadMultiply");
+        assert_eq!(normalize_obs_key("OBS_KEY_NUMSLASH"), "NumpadDivide");
+        assert_eq!(normalize_obs_key("OBS_KEY_NUMPERIOD"), "NumpadDecimal");
+        assert_eq!(normalize_obs_key("OBS_KEY_PLUS"), "Plus");
+        assert_eq!(normalize_obs_key("OBS_KEY_MINUS"), "Minus");
+        assert_eq!(normalize_obs_key("OBS_KEY_F1"), "F1");
+        assert_eq!(normalize_obs_key("OBS_KEY_F24"), "F24");
+
+        // Verify HotkeyFocusType migration in global config.
+        let focus_ini = ObsIni::parse_str("[General]\nHotkeyFocusType=DISABLE_HOTKEYS_IN_FOCUS\n");
+        let global_cfg = import_global_config(Some(&focus_ini), None);
+        assert_eq!(
+            global_cfg.hotkey_focus_type,
+            HotkeyFocusType::DisableInFocus
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

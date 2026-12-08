@@ -9,9 +9,19 @@ rust-version.workspace = true
 
 [dependencies]
 robs-core.workspace = true
+crossbeam-channel.workspace = true
 image.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+] }

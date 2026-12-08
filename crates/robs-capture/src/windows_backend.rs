@@ -17,8 +17,10 @@
 //!   [`crate::window_match::find_best_window`], supports OBS Game Capture `"any_fullscreen"`
 //!   mode by automatically hooking the active foreground fullscreen non-desktop window,
 //!   re-hooks when a target window closes or reopens, reports
-//!   [`CaptureStatus::WaitingForTarget`] while minimized or absent, and captures via
-//!   `PrintWindow(..., PW_RENDERFULLCONTENT)` with a `BitBlt` fallback.
+//!   [`CaptureStatus::WaitingForTarget`] while minimized or absent, and captures natively
+//!   via **Windows Graphics Capture (WGC)** backed by D3D11 (zero `WM_PRINT` / swapchain
+//!   stalls), falling back to `PrintWindow(..., PW_RENDERFULLCONTENT)` / `BitBlt` only when
+//!   WGC is unavailable for a given window.
 //! - **Audio enumeration & capture** ([`CpalAudioSession`]): enumerates input and
 //!   output endpoints via `cpal::default_host()` (marking system defaults), resolves
 //!   migrated OBS Windows MMDevice endpoint GUIDs (`{0.0.0.*}` / `{0.0.1.*}`) via Core
@@ -48,10 +50,27 @@ use cpal::{SampleFormat, Stream, StreamConfig};
 use parking_lot::Mutex;
 use robs_core::types::{ColorRange, ColorSpace, SpeakerLayout};
 use tracing::{debug, warn};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, WAIT_OBJECT_0,
+    CloseHandle, HANDLE, HMODULE, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, WAIT_OBJECT_0,
 };
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, ClientToScreen, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_STATE_FLAGS,
@@ -84,13 +103,17 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
 };
 use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR};
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, EDD_GET_DEVICE_INTERFACE_NAME, EnumWindows,
     GetClassNameW, GetClientRect, GetCursorInfo, GetForegroundWindow, GetIconInfo, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, HICON, ICONINFO, IsIconic, IsWindow, IsWindowVisible,
     MONITORINFOF_PRIMARY, PW_RENDERFULLCONTENT,
 };
-use windows::core::{BOOL, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, implement};
+use windows::core::{BOOL, HRESULT, IUnknown, Interface, PCWSTR, PWSTR, Ref, factory, implement};
 
 use crate::error::{CaptureError, CaptureResult};
 use crate::traits::{
@@ -191,6 +214,16 @@ impl Drop for ComInitGuard {
             }
         }
     }
+}
+
+/// Ensures COM/WinRT multithreaded apartment initialization on the current thread for the
+/// lifetime of the thread, cleanly calling `CoUninitialize` on thread exit only when this
+/// thread initiated COM via [`ComInitGuard::init_mta`].
+fn ensure_thread_com_mta() {
+    thread_local! {
+        static THREAD_COM_MTA: Option<ComInitGuard> = ComInitGuard::init_mta().ok();
+    }
+    THREAD_COM_MTA.with(|_| {});
 }
 
 /// RAII guard for a Win32 screen or window `HDC` acquired via `GetDC`.
@@ -433,6 +466,44 @@ fn bgra_to_opaque_rgba8(bgra: &[u8]) -> Vec<u8> {
         rgba.push(px[0]);
         rgba.push(255);
     }
+    rgba
+}
+
+/// Converts row-pitched 32-bit `BGRA8` pixels (for example from a mapped D3D11 staging texture)
+/// into tightly packed opaque `RGBA8` (`alpha = 255`).
+///
+/// Returns an empty vector if `width == 0`, `height == 0`, or `row_pitch < width * 4`.
+fn bgra_pitched_to_opaque_rgba8(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch: usize,
+) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.saturating_mul(4);
+    if w == 0 || h == 0 || row_pitch < row_bytes {
+        return Vec::new();
+    }
+
+    let total_bytes = row_bytes.saturating_mul(h);
+    let mut rgba = vec![0u8; total_bytes];
+
+    for y in 0..h {
+        let src_start = y.saturating_mul(row_pitch);
+        let Some(src_row) = src.get(src_start..src_start + row_bytes) else {
+            break;
+        };
+        let dst_start = y * row_bytes;
+        let dst_row = &mut rgba[dst_start..dst_start + row_bytes];
+        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+    }
+
     rgba
 }
 
@@ -1225,8 +1296,10 @@ impl CaptureEnumerator for WindowsEnumerator {
 
 /// Native Windows capture backend implementing [`CaptureBackend`].
 ///
-/// Uses Win32 GDI (`BitBlt` / `PrintWindow`) for display and window capture and
-/// `cpal` WASAPI for audio input and desktop loopback capture.
+/// Uses Windows Graphics Capture (WGC) via D3D11 for smooth, non-stalling window and game
+/// capture (with automatic `PrintWindow` / `BitBlt` fallback), Win32 GDI `BitBlt` for
+/// display capture, and `cpal` / native WASAPI for audio input, desktop loopback, and
+/// per-process audio capture.
 #[derive(Clone, Debug, Default)]
 pub struct WindowsCaptureBackend {
     enumerator: WindowsEnumerator,
@@ -1395,7 +1468,355 @@ impl VideoCaptureSession for WinGdiDisplaySession {
 }
 
 // ---------------------------------------------------------------------------
-// Live Window Capture Session (PrintWindow + BitBlt fallback + auto-rehook)
+// Native Windows Graphics Capture (WGC) via D3D11 (Windows 10 1903+)
+// ---------------------------------------------------------------------------
+
+/// RAII guard that calls `ID3D11DeviceContext::Unmap` on drop.
+struct MappedStagingGuard<'a> {
+    context: &'a ID3D11DeviceContext,
+    resource: &'a ID3D11Resource,
+}
+
+impl Drop for MappedStagingGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Matches the preceding successful `Map` on subresource 0.
+        unsafe {
+            self.context.Unmap(self.resource, 0);
+        }
+    }
+}
+
+/// Native Windows 10 1903+ Windows Graphics Capture (WGC) session targeting a single `HWND`.
+///
+/// Captures frames asynchronously from the Desktop Window Manager (DWM) compositor using a
+/// free-threaded `Direct3D11CaptureFramePool`, avoiding synchronous `WM_PRINT` / OpenGL /
+/// DirectX swapchain stalls on captured games and hardware-accelerated applications.
+struct WgcWindowCapture {
+    hwnd: HWND,
+    d3d_device: ID3D11Device,
+    d3d_context: ID3D11DeviceContext,
+    winrt_device: IDirect3DDevice,
+    _item: GraphicsCaptureItem,
+    frame_pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    pool_size: SizeInt32,
+    staging_tex: Option<ID3D11Texture2D>,
+    staging_size: (u32, u32),
+    device_lost: bool,
+}
+
+// SAFETY: All held interfaces (`ID3D11Device`, `ID3D11DeviceContext`, `IDirect3DDevice`,
+// `GraphicsCaptureItem`, free-threaded `Direct3D11CaptureFramePool`, `GraphicsCaptureSession`,
+// and `ID3D11Texture2D`) are free-threaded/agile Win32/WinRT objects exclusively owned by
+// `WgcWindowCapture` and accessed only via `&mut self`.
+unsafe impl Send for WgcWindowCapture {}
+
+impl WgcWindowCapture {
+    /// Creates a hardware D3D11 device with BGRA support and initializes a free-threaded
+    /// Windows Graphics Capture session for `hwnd`.
+    fn open(hwnd: HWND, capture_cursor: bool) -> Result<Self, String> {
+        ensure_thread_com_mta();
+
+        let supported = GraphicsCaptureSession::IsSupported().unwrap_or(false);
+        if !supported {
+            return Err("Windows Graphics Capture is not supported on this system".into());
+        }
+
+        let (d3d_device, d3d_context) = create_wgc_d3d11_device()?;
+
+        let dxgi_device: IDXGIDevice = d3d_device
+            .cast()
+            .map_err(|err| format!("ID3D11Device::cast(IDXGIDevice) failed: {err}"))?;
+        // SAFETY: `dxgi_device` is a valid D3D11 DXGI device.
+        let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
+            .map_err(|err| format!("CreateDirect3D11DeviceFromDXGIDevice failed: {err}"))?;
+        let winrt_device: IDirect3DDevice = inspectable
+            .cast()
+            .map_err(|err| format!("cast to WinRT IDirect3DDevice failed: {err}"))?;
+
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|err| format!("IGraphicsCaptureItemInterop factory lookup failed: {err}"))?;
+        // SAFETY: `hwnd` is a validated top-level window handle.
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
+            .map_err(|err| format!("IGraphicsCaptureItemInterop::CreateForWindow failed: {err}"))?;
+
+        let pool_size = item
+            .Size()
+            .map_err(|err| format!("GraphicsCaptureItem::Size failed: {err}"))?;
+        if pool_size.Width <= 0 || pool_size.Height <= 0 {
+            return Err(format!(
+                "GraphicsCaptureItem reported non-positive dimensions {}x{}",
+                pool_size.Width, pool_size.Height
+            ));
+        }
+
+        let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            pool_size,
+        )
+        .map_err(|err| format!("Direct3D11CaptureFramePool::CreateFreeThreaded failed: {err}"))?;
+
+        let session = frame_pool
+            .CreateCaptureSession(&item)
+            .map_err(|err| format!("CreateCaptureSession failed: {err}"))?;
+
+        // Best-effort optional Win10 2004+ / Win11 properties (ignore on older builds).
+        let _ = session.SetIsCursorCaptureEnabled(capture_cursor);
+        let _ = session.SetIsBorderRequired(false);
+
+        if let Err(err) = session.StartCapture() {
+            let _ = session.Close();
+            let _ = frame_pool.Close();
+            return Err(format!("GraphicsCaptureSession::StartCapture failed: {err}"));
+        }
+
+        Ok(Self {
+            hwnd,
+            d3d_device,
+            d3d_context,
+            winrt_device,
+            _item: item,
+            frame_pool,
+            session,
+            pool_size,
+            staging_tex: None,
+            staging_size: (0, 0),
+            device_lost: false,
+        })
+    }
+
+    /// Updates whether the live system cursor is captured into WGC frames (best-effort).
+    fn set_cursor_visible(&mut self, visible: bool) {
+        ensure_thread_com_mta();
+        let _ = self.session.SetIsCursorCaptureEnabled(visible);
+    }
+
+    /// Returns `true` if the underlying D3D11 device reported a removal/reset error.
+    fn is_device_lost(&self) -> bool {
+        self.device_lost
+    }
+
+    /// Non-blocking poll for the newest captured frame, returning `(width, height, rgba8)`
+    /// when a fresh frame has been presented, or `None` immediately if no new frame is ready.
+    fn try_grab_rgba(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        ensure_thread_com_mta();
+
+        let mut latest_frame = self.frame_pool.TryGetNextFrame().ok()?;
+        // Drain up to a bounded count so when 2 frames are queued we always present the newest
+        // frame for minimal capture latency and return stale buffer slots immediately.
+        for _ in 0..4 {
+            match self.frame_pool.TryGetNextFrame() {
+                Ok(newer) => {
+                    let _ = latest_frame.Close();
+                    latest_frame = newer;
+                }
+                Err(_) => break,
+            }
+        }
+
+        let result = self.readback_frame(&latest_frame);
+        let _ = latest_frame.Close();
+        result
+    }
+
+    /// Reads back `frame` through a cached CPU-readable D3D11 staging texture into opaque `RGBA8`.
+    fn readback_frame(
+        &mut self,
+        frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let content_size = frame.ContentSize().ok()?;
+        if content_size.Width <= 0 || content_size.Height <= 0 {
+            return None;
+        }
+
+        let needs_recreate = content_size.Width != self.pool_size.Width
+            || content_size.Height != self.pool_size.Height;
+
+        let surface = frame.Surface().ok()?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
+        // SAFETY: WGC frame surfaces are backed by `ID3D11Texture2D`.
+        let src_tex: ID3D11Texture2D = unsafe { access.GetInterface() }.ok()?;
+
+        let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: `src_desc` is valid stack storage.
+        unsafe {
+            src_tex.GetDesc(&mut src_desc);
+        }
+
+        if needs_recreate {
+            if self
+                .frame_pool
+                .Recreate(
+                    &self.winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    content_size,
+                )
+                .is_ok()
+            {
+                self.pool_size = content_size;
+            } else if unsafe { self.d3d_device.GetDeviceRemovedReason() }.is_err() {
+                self.device_lost = true;
+                return None;
+            }
+        }
+
+        let out_w = (content_size.Width as u32).min(src_desc.Width);
+        let out_h = (content_size.Height as u32).min(src_desc.Height);
+        if out_w == 0 || out_h == 0 || src_desc.Width == 0 || src_desc.Height == 0 {
+            return None;
+        }
+
+        // Reallocate staging texture only when source texture dimensions change.
+        if self.staging_tex.is_none() || self.staging_size != (src_desc.Width, src_desc.Height) {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: src_desc.Width,
+                Height: src_desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: src_desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut new_staging: Option<ID3D11Texture2D> = None;
+            // SAFETY: `staging_desc` describes a valid single-mip staging texture matching `src_tex`.
+            if unsafe {
+                self.d3d_device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut new_staging))
+            }
+            .is_err()
+            {
+                if unsafe { self.d3d_device.GetDeviceRemovedReason() }.is_err() {
+                    self.device_lost = true;
+                }
+                return None;
+            }
+            self.staging_tex = new_staging;
+            self.staging_size = (src_desc.Width, src_desc.Height);
+        }
+
+        let staging_tex = self.staging_tex.as_ref()?;
+        let staging_res: ID3D11Resource = staging_tex.cast().ok()?;
+        let src_res: ID3D11Resource = src_tex.cast().ok()?;
+
+        // SAFETY: Both textures are valid and have identical dimensions, format, and sample count.
+        unsafe {
+            self.d3d_context.CopyResource(&staging_res, &src_res);
+        }
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `staging_res` was created with `D3D11_USAGE_STAGING | D3D11_CPU_ACCESS_READ`.
+        if unsafe {
+            self.d3d_context
+                .Map(&staging_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .is_err()
+        {
+            if unsafe { self.d3d_device.GetDeviceRemovedReason() }.is_err() {
+                self.device_lost = true;
+            }
+            return None;
+        }
+        let _unmap_guard = MappedStagingGuard {
+            context: &self.d3d_context,
+            resource: &staging_res,
+        };
+
+        let row_pitch = mapped.RowPitch as usize;
+        let row_bytes = (out_w as usize).saturating_mul(4);
+        if mapped.pData.is_null() || row_pitch < row_bytes {
+            return None;
+        }
+
+        // Exact valid span covering rows `0..out_h` without over-reading trailing pitch padding
+        // on the final scanline.
+        let slice_len = (out_h as usize - 1)
+            .saturating_mul(row_pitch)
+            .saturating_add(row_bytes);
+        // SAFETY: `mapped.pData` remains mapped and readable for `slice_len` bytes while
+        // `_unmap_guard` is alive.
+        let src_bytes = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), slice_len) };
+        let rgba = bgra_pitched_to_opaque_rgba8(src_bytes, out_w, out_h, row_pitch);
+        if rgba.len() != (out_w as usize) * (out_h as usize) * 4 {
+            return None;
+        }
+
+        Some((out_w, out_h, rgba))
+    }
+}
+
+impl Drop for WgcWindowCapture {
+    fn drop(&mut self) {
+        ensure_thread_com_mta();
+        let _ = self.session.Close();
+        let _ = self.frame_pool.Close();
+    }
+}
+
+/// Creates a hardware D3D11 device and immediate context with `D3D11_CREATE_DEVICE_BGRA_SUPPORT`
+/// suitable for Windows Graphics Capture.
+fn create_wgc_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    let feature_levels = [
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_10_0,
+    ];
+
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+
+    // SAFETY: Standard D3D11 hardware device creation with BGRA support for WinRT interop.
+    let hr = unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&feature_levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    };
+
+    if hr.is_err() {
+        device = None;
+        context = None;
+        // Fallback without explicit 11_1 feature level for drivers that reject 11_1.
+        // SAFETY: Standard D3D11 hardware device creation using default feature levels.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .map_err(|err| format!("D3D11CreateDevice failed: {err}"))?;
+    }
+
+    let device = device.ok_or_else(|| "D3D11CreateDevice returned null device".to_owned())?;
+    let context = context.ok_or_else(|| "D3D11CreateDevice returned null context".to_owned())?;
+    Ok((device, context))
+}
+
+// ---------------------------------------------------------------------------
+// Live Window Capture Session (WGC primary + PrintWindow/BitBlt fallback + auto-rehook)
 // ---------------------------------------------------------------------------
 
 /// Live Windows application window capture session with automatic target re-hooking.
@@ -1403,6 +1824,9 @@ impl VideoCaptureSession for WinGdiDisplaySession {
 /// Resolves its target `HWND` via [`decode_window_id`] and [`find_best_window`], or hooks
 /// the current foreground fullscreen non-desktop window when configured with target ID
 /// `"any_fullscreen"` (OBS Game Capture "Capture any fullscreen application" mode).
+/// Prefers native **Windows Graphics Capture (WGC)** backed by D3D11 so hardware-accelerated
+/// OpenGL/DirectX/Vulkan games render smoothly without `PrintWindow` stalls, falling back to
+/// `PrintWindow` / `BitBlt` only when WGC cannot initialize for a window.
 /// If the target window is minimized or closed, the session transitions cleanly to
 /// [`CaptureStatus::WaitingForTarget`] and automatically re-acquires the window
 /// when it is restored or relaunched.
@@ -1415,13 +1839,16 @@ pub struct WinWindowSession {
     capture_cursor: bool,
     client_area: bool,
     hwnd: Option<HWND>,
+    wgc: Option<WgcWindowCapture>,
+    wgc_failed_hwnd: Option<HWND>,
     surface: Option<OwnedDibSurface>,
     start_instant: Instant,
     status: CaptureStatus,
 }
 
-// SAFETY: `WinWindowSession` owns its `HWND` value (a process-wide Win32 identifier) and its
-// `OwnedDibSurface` exclusively, accessed only via `&mut self`.
+// SAFETY: `WinWindowSession` owns its `HWND` value (a process-wide Win32 identifier), its
+// [`WgcWindowCapture`] session, and its [`OwnedDibSurface`] exclusively, accessed only via
+// `&mut self`.
 unsafe impl Send for WinWindowSession {}
 
 impl WinWindowSession {
@@ -1447,6 +1874,8 @@ impl WinWindowSession {
                 capture_cursor: cfg.capture_cursor,
                 client_area: cfg.client_area,
                 hwnd,
+                wgc: None,
+                wgc_failed_hwnd: None,
                 surface: None,
                 start_instant: Instant::now(),
                 status,
@@ -1485,6 +1914,8 @@ impl WinWindowSession {
             capture_cursor: cfg.capture_cursor,
             client_area: cfg.client_area,
             hwnd,
+            wgc: None,
+            wgc_failed_hwnd: None,
             surface: None,
             start_instant: Instant::now(),
             status,
@@ -1565,11 +1996,16 @@ impl VideoCaptureSession for WinWindowSession {
 
     fn set_cursor_visible(&mut self, visible: bool) -> CaptureResult<()> {
         self.capture_cursor = visible;
+        if let Some(wgc) = self.wgc.as_mut() {
+            wgc.set_cursor_visible(visible);
+        }
         Ok(())
     }
 
     fn try_next_frame(&mut self) -> CaptureResult<Option<CapturedVideoFrame>> {
         let Some(hwnd) = self.ensure_target_hwnd() else {
+            self.wgc = None;
+            self.wgc_failed_hwnd = None;
             self.status = CaptureStatus::WaitingForTarget;
             return Ok(None);
         };
@@ -1580,6 +2016,65 @@ impl VideoCaptureSession for WinWindowSession {
             return Ok(None);
         }
 
+        // Re-initialize WGC whenever the hooked window handle changes or the D3D11 device resets.
+        if self
+            .wgc
+            .as_ref()
+            .is_some_and(|w| w.hwnd != hwnd || w.is_device_lost())
+        {
+            self.wgc = None;
+        }
+        if self.wgc_failed_hwnd.is_some_and(|failed| failed != hwnd) {
+            self.wgc_failed_hwnd = None;
+        }
+
+        // Primary capture path: native Windows Graphics Capture (WGC) via D3D11.
+        if self.wgc.is_none() && self.wgc_failed_hwnd != Some(hwnd) {
+            match WgcWindowCapture::open(hwnd, self.capture_cursor) {
+                Ok(cap) => {
+                    debug!(
+                        hwnd = ?hwnd,
+                        "initialized native Windows Graphics Capture (WGC) for window"
+                    );
+                    self.wgc = Some(cap);
+                    self.surface = None;
+                }
+                Err(err) => {
+                    debug!(
+                        hwnd = ?hwnd,
+                        error = %err,
+                        "WGC unavailable for window; falling back to PrintWindow/BitBlt"
+                    );
+                    self.wgc_failed_hwnd = Some(hwnd);
+                }
+            }
+        }
+
+        if let Some(wgc) = self.wgc.as_mut() {
+            self.status = CaptureStatus::Active;
+            if let Some((width, height, data)) = wgc.try_grab_rgba() {
+                let timestamp_ns = self.start_instant.elapsed().as_nanos() as u64;
+                return Ok(Some(CapturedVideoFrame {
+                    timestamp_ns,
+                    width,
+                    height,
+                    format: CapturePixelFormat::Rgba8,
+                    color_space: ColorSpace::Srgb,
+                    color_range: ColorRange::Full,
+                    data,
+                    cursor: None,
+                }));
+            }
+            if wgc.is_device_lost() {
+                warn!("WGC D3D11 device lost; will re-initialize on next poll");
+                self.wgc = None;
+            }
+            // No new frame presented yet — return immediately without falling back to PrintWindow.
+            return Ok(None);
+        }
+
+        // Fallback capture path (only when WGC initialization failed for this `hwnd`):
+        // `PrintWindow(..., PW_RENDERFULLCONTENT)` with `BitBlt` fallback.
         let Some((origin_x, origin_y, width, height)) = self.query_window_geometry(hwnd) else {
             self.status = CaptureStatus::WaitingForTarget;
             return Ok(None);
@@ -1605,7 +2100,6 @@ impl VideoCaptureSession for WinWindowSession {
             flags |= PW_CLIENTONLY;
         }
 
-        // Primary capture path: `PrintWindow(..., PW_RENDERFULLCONTENT)`.
         // SAFETY: `hwnd` and `surface.mem_dc()` are valid handles.
         let printed = unsafe { PrintWindow(hwnd.0, surface.mem_dc().0, flags) } != 0;
 
@@ -1654,6 +2148,7 @@ impl VideoCaptureSession for WinWindowSession {
                 // SAFETY: Safe handle check.
                 if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
                     self.hwnd = None;
+                    self.wgc_failed_hwnd = None;
                     self.status = CaptureStatus::WaitingForTarget;
                     return Ok(None);
                 }
@@ -2623,6 +3118,66 @@ mod tests {
         let bgra = vec![10, 20, 30, 0, 255, 128, 64, 17];
         let rgba = bgra_to_opaque_rgba8(&bgra);
         assert_eq!(rgba, vec![30, 20, 10, 255, 64, 128, 255, 255]);
+    }
+
+    #[test]
+    fn bgra_pitched_to_opaque_rgba8_handles_row_pitch_padding_and_edge_cases() {
+        // 2x2 image with 12-byte row pitch (4 bytes of padding per row), and no trailing
+        // padding after the final scanline (total slice length = 12 + 8 = 20 bytes).
+        #[rustfmt::skip]
+        let src = vec![
+            // Row 0: (B=1, G=2, R=3, A=0), (B=4, G=5, R=6, A=12), 4 padding bytes
+            1, 2, 3, 0,  4, 5, 6, 12,  0xDE, 0xAD, 0xBE, 0xEF,
+            // Row 1: (B=7, G=8, R=9, A=99), (B=10, G=11, R=12, A=255)
+            7, 8, 9, 99, 10, 11, 12, 255,
+        ];
+        let rgba = bgra_pitched_to_opaque_rgba8(&src, 2, 2, 12);
+        assert_eq!(
+            rgba,
+            vec![
+                3, 2, 1, 255, 6, 5, 4, 255,
+                9, 8, 7, 255, 12, 11, 10, 255,
+            ]
+        );
+
+        // Tightly packed rows (row_pitch == width * 4).
+        let tight = vec![10, 20, 30, 0, 40, 50, 60, 0];
+        assert_eq!(
+            bgra_pitched_to_opaque_rgba8(&tight, 2, 1, 8),
+            vec![30, 20, 10, 255, 60, 50, 40, 255]
+        );
+
+        // Degenerate dimensions or insufficient row pitch return empty cleanly.
+        assert!(bgra_pitched_to_opaque_rgba8(&src, 0, 2, 12).is_empty());
+        assert!(bgra_pitched_to_opaque_rgba8(&src, 2, 0, 12).is_empty());
+        assert!(bgra_pitched_to_opaque_rgba8(&src, 2, 2, 4).is_empty());
+    }
+
+    #[test]
+    fn wgc_window_capture_opens_and_polls_live_window_cleanly_when_available() {
+        let live = enumerate_live_windows();
+        let Some(target) = live.iter().find(|w| !w.is_minimized) else {
+            return;
+        };
+
+        // On headless CI or restricted windows WGC may return Err, which is handled cleanly.
+        let Ok(mut wgc) = WgcWindowCapture::open(target.hwnd, true) else {
+            return;
+        };
+
+        wgc.set_cursor_visible(false);
+        wgc.set_cursor_visible(true);
+
+        // Poll a few times without blocking; if a frame arrives validate RGBA8 invariants.
+        for _ in 0..5 {
+            if let Some((w, h, rgba)) = wgc.try_grab_rgba() {
+                assert!(w > 0 && h > 0);
+                assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+                assert_eq!(rgba[3], 255);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
